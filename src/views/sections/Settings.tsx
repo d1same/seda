@@ -35,11 +35,15 @@ function CallApps({ settings, update }: { settings: S; update: Update }) {
   );
 }
 
-/** Current version, and a manual "Check for updates" (Seda also checks by itself every few hours). */
+/** Current version, and a manual "Check for updates" (hidden in the Microsoft Store edition). */
 function VersionRow() {
   const [version, setVersion] = useState("");
+  const [isStore, setIsStore] = useState(false);
   const [state, setState] = useState("");
-  useEffect(() => { api.appVersion().then(setVersion).catch(() => {}); }, []);
+  useEffect(() => {
+    api.appVersion().then(setVersion).catch(() => {});
+    api.isStoreBuild().then(setIsStore).catch(() => {});
+  }, []);
   const check = async () => {
     setState("Checking…");
     try {
@@ -48,9 +52,9 @@ function VersionRow() {
     } catch (e) { setState(`Couldn't check: ${e}`); }
   };
   return (
-    <Row title="Version" help={state || "Checks for signed updates automatically."}>
+    <Row title="Version" help={isStore ? "Updates are delivered automatically through the Microsoft Store." : state || "Checks for signed updates automatically."}>
       <span className="mono">{version}</span>
-      <button className="btn small" onClick={check}>Check for updates</button>
+      {!isStore && <button className="btn small" onClick={check}>Check for updates</button>}
     </Row>
   );
 }

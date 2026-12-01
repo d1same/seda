@@ -1071,6 +1071,11 @@ fn app_version(app: AppHandle) -> String {
 }
 
 #[tauri::command]
+fn is_store_build() -> bool {
+    update::is_store_managed()
+}
+
+#[tauri::command]
 fn update_status() -> Option<update::UpdateInfo> {
     update::available()
 }
@@ -2618,7 +2623,7 @@ fn tauri_main() {
             meetings_search, meeting_templates, meeting_set_template, meeting_rebuild, meetings_ask, meetings_ask_log,
             meetings_ask_clear, meeting_copy, meeting_export, meetings_export_all, exports_info, open_exports_folder,
             call_start, call_dismiss, call_hide, call_open, call_apps, local_hotkey, dot_click, dot_nudge, dot_save,
-            app_version, update_status, update_check, update_install, meeting_resume
+            app_version, is_store_build, update_status, update_check, update_install, meeting_resume
         ])
         .setup(|app| {
             let mut settings = Settings::load();

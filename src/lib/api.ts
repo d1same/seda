@@ -96,6 +96,7 @@ export const api = {
   dotNudge: (dx: number, dy: number) => invoke<void>("dot_nudge", { dx, dy }),
   dotSave: () => invoke<void>("dot_save"),
   appVersion: () => invoke<string>("app_version"),
+  isStoreBuild: () => invoke<boolean>("is_store_build"),
   updateStatus: () => invoke<UpdateInfo | null>("update_status"),
   updateCheck: () => invoke<UpdateInfo | null>("update_check"),
   updateInstall: () => invoke<void>("update_install"),

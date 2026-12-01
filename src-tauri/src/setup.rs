@@ -145,7 +145,19 @@ const LLM_LIGHT: Item = Item {
     zip_into: None,
 };
 
+/// Bundled `llama-server.exe` shipped next to `seda.exe` (used by the Microsoft Store MSIX build
+/// so no executable binaries are ever downloaded at runtime).
+pub fn bundled_server() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?.parent()?.join("llama").join("llama-server.exe");
+    p.is_file().then_some(p)
+}
+
 fn existing(item: &Item) -> Option<PathBuf> {
+    if item.id == "server" {
+        if let Some(bundled) = bundled_server() {
+            return Some(bundled);
+        }
+    }
     let local = models_dir().join(item.file);
     if local.exists() {
         return Some(local);
@@ -245,20 +257,42 @@ pub fn reconcile(s: &mut crate::settings::Settings) -> bool {
 pub fn is_local_drive_path(path: &str) -> bool {
     use std::path::{Component, Prefix};
     let normalized = path.trim().replace('/', "\\");
-    if normalized.starts_with(r"\\") {
+    let check = if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        // Allow verbatim local drive paths (`\\?\C:\...`) from canonicalize/MSIX, still reject `\\?\UNC\...`.
+        if rest.to_ascii_uppercase().starts_with("UNC\\") {
+            return false;
+        }
+        rest
+    } else if normalized.starts_with(r"\\") {
         return false;
-    }
-    matches!(Path::new(&normalized).components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    } else {
+        normalized.as_str()
+    };
+    matches!(Path::new(check).components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
 }
 
-/// True if path is an existing file inside the models folder (for the engine: llama-server.exe).
+/// True if path is an existing file inside the models folder (or for the engine, a bundled
+/// `llama-server.exe` sitting in `llama\` next to `seda.exe`).
 pub fn is_model_path(path: &str, engine: bool) -> bool {
     if !is_local_drive_path(path) {
         return false; // network or non-local path
     }
-    let (Ok(p), Ok(root)) = (std::fs::canonicalize(path), std::fs::canonicalize(models_dir())) else { return false };
+    let Ok(p) = std::fs::canonicalize(path) else { return false };
     let name_ok = !engine || p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("llama-server.exe"));
-    p.is_file() && p.starts_with(&root) && name_ok
+    if !p.is_file() || !name_ok {
+        return false;
+    }
+    if std::fs::canonicalize(models_dir()).is_ok_and(|root| p.starts_with(&root)) {
+        return true;
+    }
+    if engine {
+        if let Some(bundled_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("llama"))) {
+            if std::fs::canonicalize(bundled_dir).is_ok_and(|root| p.starts_with(&root)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Where the voice detector lives (next to the speech model, or in the models folder).
@@ -386,4 +420,18 @@ fn unzip(zip_path: &Path, into: &Path) -> Result<()> {
         std::io::copy(&mut entry, &mut out)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_drive_path_accepts_verbatim_and_rejects_unc() {
+        assert!(is_local_drive_path(r"C:\Program Files\WindowsApps\Seda\llama\llama-server.exe"));
+        assert!(is_local_drive_path(r"\\?\C:\Users\Alex\AppData\Local\SedaModels\llama\llama-server.exe"));
+        assert!(!is_local_drive_path(r"\\fileserver\share\llama-server.exe"));
+        assert!(!is_local_drive_path(r"\\?\UNC\fileserver\share\llama-server.exe"));
+        assert!(!is_local_drive_path(r"//fileserver/share/llama-server.exe"));
+    }
 }

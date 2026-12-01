@@ -17,6 +17,8 @@ tauri-build = { version = "2", features = [] }
 [features]
 # Testing aids (file-driven shortcut, paste and script triggers). Never enabled in release installers.
 test-hooks = []
+# Microsoft Store MSIX build: disables the GitHub self-updater and uses the bundled llama-server.
+store = []
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }

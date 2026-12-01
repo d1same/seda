@@ -31,8 +31,32 @@ fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     b.build().map_err(|e| e.to_string())
 }
 
+/// True when Seda is built for or running inside a Microsoft Store (MSIX) package, where
+/// updates are delivered automatically by the Store instead of GitHub Releases.
+pub fn is_store_managed() -> bool {
+    if cfg!(feature = "store") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentPackageFullName(package_full_name_length: *mut u32, package_full_name: *mut u16) -> i32;
+        }
+        const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+        let mut len: u32 = 0;
+        let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+        return rc != APPMODEL_ERROR_NO_PACKAGE;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// Ask GitHub whether there's a newer version. Never downloads anything by itself.
 pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
+    if is_store_managed() {
+        return Ok(None);
+    }
     let found = updater(app)?.check().await.map_err(|e| e.to_string())?;
     let info = found.map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone().unwrap_or_default() });
     if let Some(i) = &info {
@@ -45,6 +69,9 @@ pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
 
 /// Check now, and again every 6 hours while Seda runs.
 pub fn spawn_checker(app: AppHandle) {
+    if is_store_managed() {
+        return;
+    }
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(20)); // let the models load first
         loop {
@@ -58,6 +85,9 @@ pub fn spawn_checker(app: AppHandle) {
 
 /// Download, verify the signature, install and restart. Progress goes out as "update-progress".
 pub async fn install(app: &AppHandle) -> Result<(), String> {
+    if is_store_managed() {
+        return Err("Updates for this edition are delivered automatically through the Microsoft Store.".into());
+    }
     let Some(update) = updater(app)?.check().await.map_err(|e| e.to_string())? else {
         return Err("Seda is already up to date".into());
     };
