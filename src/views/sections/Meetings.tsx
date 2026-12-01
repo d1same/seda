@@ -23,12 +23,12 @@ const meetingName = (m: { title: string; cal?: string }) => m.title.trim() || m.
 const speaker = (who: string, me: string) => (who === "You" ? me || "You" : who);
 const SUGGESTIONS: AskSuggestion[] = [
   {
-    label: "Short ticket note",
-    prompt: "Write a short, plain-text ticket update with simple - bullets (issue, what was done, next steps) ready to copy and paste — no Markdown bold or headings.",
+    label: "Ticket note",
+    prompt: "Write a clean, professional ticket work-log update ready to copy and paste directly into a ticket time entry (no intro or closing text, no Markdown headings or **bold**). List each step taken, check verified, change made, and current status as its own clear \"- \" bullet starting with a past-tense action verb (e.g., Migrated, Configured, Updated, Verified, Investigated, Coordinated), keeping concrete technical details, system/account names, and outcomes. If there are any pending follow-ups or next steps, add a blank line at the bottom, then \"Follow-up:\" followed by \"- \" bullets for what still needs to be done (include owner and timing if mentioned). Omit \"Follow-up:\" if nothing remains.",
   },
   {
     label: "Short email",
-    prompt: "Write a short, friendly follow-up email with simple - bullets ready to copy and paste.",
+    prompt: "Write a short, friendly follow-up email with simple - bullets ready to copy and paste (no intro/outro chatter).",
   },
   "What did I agree to do?",
   {

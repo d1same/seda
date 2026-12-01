@@ -23,13 +23,54 @@ type Props = {
   startOpen?: boolean;
 };
 
+function escHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/** Converts simple `- ` / `• ` bulleted text into clean HTML (`<ul><li>` + `<p>`) so pasting into
+ *  ticketing tools, Outlook, or Teams produces real native bullets while keeping plain text intact. */
+function toRichHtml(text: string): string {
+  const out: string[] = [];
+  let inList = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const m = line.match(/^[-*•]\s+(.*)$/);
+    if (m) {
+      if (!inList) { out.push("<ul>"); inList = true; }
+      out.push(`<li>${escHtml(m[1])}</li>`);
+    } else {
+      if (inList) { out.push("</ul>"); inList = false; }
+      if (line) out.push(`<p>${escHtml(line)}</p>`);
+    }
+  }
+  if (inList) out.push("</ul>");
+  return out.join("");
+}
+
 function CopyBtn({ text }: { text: string }) {
   const [done, setDone] = useState(false);
-  const copy = () => {
-    navigator.clipboard?.writeText(text).then(() => {
-      setDone(true);
-      window.setTimeout(() => setDone(false), 1400);
-    }).catch(() => {});
+  const mark = () => {
+    setDone(true);
+    window.setTimeout(() => setDone(false), 1400);
+  };
+  const copy = async () => {
+    try {
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write && /^[-*•]\s+/m.test(text)) {
+        const html = toRichHtml(text);
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/html": new Blob([html], { type: "text/html" }),
+            "text/plain": new Blob([text], { type: "text/plain" }),
+          }),
+        ]);
+        mark();
+        return;
+      }
+      await navigator.clipboard?.writeText(text);
+      mark();
+    } catch {
+      navigator.clipboard?.writeText(text).then(mark).catch(() => {});
+    }
   };
   return (
     <button type="button" className="bubble-copy" onClick={copy}>
