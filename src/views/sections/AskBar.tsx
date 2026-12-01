@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChatTurn, Source } from "../../lib/api";
+import { textToRichHtml } from "../../lib/cleanCopy";
 import Icon from "../Icons";
 
 export type AskSuggestion = string | { label: string; prompt: string };
@@ -23,30 +24,6 @@ type Props = {
   startOpen?: boolean;
 };
 
-function escHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-/** Converts simple `- ` / `• ` bulleted text into clean HTML (`<ul><li>` + `<p>`) so pasting into
- *  ticketing tools, Outlook, or Teams produces real native bullets while keeping plain text intact. */
-function toRichHtml(text: string): string {
-  const out: string[] = [];
-  let inList = false;
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    const m = line.match(/^[-*•]\s+(.*)$/);
-    if (m) {
-      if (!inList) { out.push("<ul>"); inList = true; }
-      out.push(`<li>${escHtml(m[1])}</li>`);
-    } else {
-      if (inList) { out.push("</ul>"); inList = false; }
-      if (line) out.push(`<p>${escHtml(line)}</p>`);
-    }
-  }
-  if (inList) out.push("</ul>");
-  return out.join("");
-}
-
 function CopyBtn({ text }: { text: string }) {
   const [done, setDone] = useState(false);
   const mark = () => {
@@ -55,8 +32,9 @@ function CopyBtn({ text }: { text: string }) {
   };
   const copy = async () => {
     try {
-      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write && /^[-*•]\s+/m.test(text)) {
-        const html = toRichHtml(text);
+      const hasStructure = /^\s*(?:[-*•]\s+|#{1,6}\s+)/m.test(text) || /\*\*[^*]+\*\*/.test(text);
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write && hasStructure) {
+        const html = textToRichHtml(text);
         await navigator.clipboard.write([
           new ClipboardItem({
             "text/html": new Blob([html], { type: "text/html" }),
@@ -122,6 +100,9 @@ function Answer({ t, openMeeting, known }: { t: ChatTurn; openMeeting?: (id: num
             : <button type="button" className="link src-more" onClick={() => setMore(true)}>{restLabel}</button>)}
         </div>
       )}
+      <div className="bubble-foot">
+        <CopyBtn text={t.text} />
+      </div>
     </div>
   );
 }

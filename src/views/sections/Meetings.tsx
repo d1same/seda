@@ -76,7 +76,7 @@ function Notes({ md, mine = "", onToggleTask }: { md: string; mine?: string; onT
         if (task) {
           const checked = task[1] !== " ";
           return (
-            <div key={i} className={`task${checked ? " done" : ""}${who(l)}`} style={style} dir="auto">
+            <div key={i} className={`task${checked ? " done" : ""}${who(l)}`} data-depth={depth} style={style} dir="auto">
               <button
                 type="button"
                 className={`box ${checked ? "on" : ""}`}
@@ -89,7 +89,7 @@ function Notes({ md, mine = "", onToggleTask }: { md: string; mine?: string; onT
             </div>
           );
         }
-        if (/^[-*]\s/.test(l)) return <div key={i} className={`bullet ${depth ? "sub" : ""}${who(l)}`} style={style} dir="auto">{inline(l.slice(2))}</div>;
+        if (/^[-*]\s/.test(l)) return <div key={i} className={`bullet ${depth ? "sub" : ""}${who(l)}`} data-depth={depth} style={style} dir="auto">{inline(l.slice(2))}</div>;
         return <p key={i} className={who(l).trim()} style={style} dir="auto">{inline(l)}</p>;
       })}
     </div>

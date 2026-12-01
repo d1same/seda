@@ -9,10 +9,13 @@ import "@fontsource/vazirmatn/400.css";
 import "@fontsource/vazirmatn/500.css";
 import "@fontsource/vazirmatn/600.css";
 import "./styles.css";
+import { installCleanCopy } from "./lib/cleanCopy";
 import Main from "./views/Main";
 import Pill from "./views/Pill";
 import Fix from "./views/Fix";
 import Call from "./views/Call";
+
+installCleanCopy();
 
 const view = new URLSearchParams(location.search).get("view");
 document.documentElement.classList.add(`view-${view ?? "main"}`);

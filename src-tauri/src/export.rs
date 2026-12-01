@@ -126,7 +126,7 @@ fn rtl(s: &str) -> &'static str {
 }
 
 /// Exactly the Markdown Seda writes, as HTML for the clipboard: headings, "- " bullets nested by
-/// two spaces, task boxes, **bold** and paragraphs. No classes; a gray meta line under the title.
+/// two spaces, task boxes, **bold** and paragraphs. No classes or inline styles.
 pub fn html(md: &str) -> String {
     let mut out = String::new();
     // One entry per open <ul>: whether its last <li> is still open.
@@ -139,7 +139,6 @@ pub fn html(md: &str) -> String {
             out.push_str("</ul>");
         }
     };
-    let mut after_title = false;
     for raw in md.lines() {
         let line = raw.trim_end();
         let text = line.trim_start();
@@ -151,7 +150,6 @@ pub fn html(md: &str) -> String {
             close_lists(&mut out, &mut lists);
             let t = text[hashes..].trim();
             out.push_str(&format!("<h{hashes}{}>{}</h{hashes}>", rtl(t), inline(t)));
-            after_title = hashes == 1;
             continue;
         }
         if let Some(item) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
@@ -180,13 +178,10 @@ pub fn html(md: &str) -> String {
             if let Some(last) = lists.last_mut() {
                 *last = true;
             }
-            after_title = false;
             continue;
         }
         close_lists(&mut out, &mut lists);
-        let style = if after_title { " style=\"color:#666666\"" } else { "" };
-        out.push_str(&format!("<p{}{style}>{}</p>", rtl(text), inline(text)));
-        after_title = false;
+        out.push_str(&format!("<p{}>{}</p>", rtl(text), inline(text)));
     }
     close_lists(&mut out, &mut lists);
     out
@@ -390,7 +385,7 @@ Wednesday, 11 November 2026 · 09:44 · 31 min · with Sam
         let h = html("# Title\n\nWednesday · 09:44\n\n## Release\n- Ships **Thursday**\n  - QA <today>\n  - [x] done\n- Next\n\nسلام دنیا\n\n- [ ] open");
         assert_eq!(
             h,
-            "<h1>Title</h1><p style=\"color:#666666\">Wednesday · 09:44</p><h2>Release</h2><ul><li>Ships <b>Thursday</b><ul><li>QA &lt;today&gt;</li><li>☑ done</li></ul></li><li>Next</li></ul><p dir=\"rtl\">سلام دنیا</p><ul><li>☐ open</li></ul>"
+            "<h1>Title</h1><p>Wednesday · 09:44</p><h2>Release</h2><ul><li>Ships <b>Thursday</b><ul><li>QA &lt;today&gt;</li><li>☑ done</li></ul></li><li>Next</li></ul><p dir=\"rtl\">سلام دنیا</p><ul><li>☐ open</li></ul>"
         );
         assert_eq!(html("- تست\n- **bold"), "<ul dir=\"rtl\"><li dir=\"rtl\">تست</li><li>**bold</li></ul>");
         assert_eq!(html("[00:02] **Sam:** سلام"), "<p dir=\"rtl\">[00:02] <b>Sam:</b> سلام</p>");
