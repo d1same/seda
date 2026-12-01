@@ -199,6 +199,7 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   const [copied, setCopied] = useState(false);
   // The template being applied (its name), shown in the writing state until the new notes arrive.
   const [rewriting, setRewriting] = useState("");
+  const [splitting, setSplitting] = useState(false);
   const templates = useTemplates();
   const caret = usePopover();
   const titleRef = useRef<HTMLInputElement>(null);
@@ -245,6 +246,19 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
     api.meetingSaveNotes(id, t, m.notes);
   };
   const remove = async () => { if (confirm("Delete this meeting, its notes and recording?")) { await api.meetingDelete(id); back(); } };
+  const splitCalls = async () => {
+    if (splitting) return;
+    setSplitting(true);
+    try {
+      const ids = await api.meetingSplit(id);
+      alert(`Split into ${ids.length} separate conversations — writing fresh notes for each.`);
+      load();
+    } catch (e) {
+      alert(String(e));
+    } finally {
+      setSplitting(false);
+    }
+  };
   const pick = (t: typeof tab) => { setTab(t); if (t !== "notes") setEditing(false); };
   const applyTemplate = async (tid: string) => {
     caret.setOpen(false);
@@ -282,6 +296,7 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
                 : [
                     { icon: "edit", label: "Edit notes", run: edit },
                     { icon: "rewrite", label: "Rewrite from transcript", run: () => api.meetingRenotes(id) },
+                    ...(segs.length >= 4 ? [{ icon: "spark", label: splitting ? "Splitting calls…" : "Split into separate calls", run: splitCalls }] : []),
                     "rule",
                     { icon: "save", label: "Save as Markdown", run: exportMd },
                     { icon: "copy", label: "Copy with transcript", run: () => copy("all") },

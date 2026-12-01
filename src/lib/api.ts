@@ -135,6 +135,7 @@ export const api = {
   meetingGet: (id: number) => invoke<Meeting | null>("meeting_get", { id }),
   meetingDelete: (id: number) => invoke<void>("meeting_delete", { id }),
   meetingRenotes: (id: number) => invoke<void>("meeting_renotes", { id }),
+  meetingSplit: (id: number) => invoke<number[]>("meeting_split", { id }),
   meetingSetMyNotes: (text: string) => invoke<void>("meeting_set_my_notes", { text }),
   meetingUpdateMyNotes: (id: number, text: string) => invoke<void>("meeting_update_my_notes", { id, text }),
   meetingSaveNotes: (id: number, title: string, notes: string) => invoke<void>("meeting_save_notes", { id, title, notes }),

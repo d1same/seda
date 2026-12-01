@@ -559,6 +559,44 @@ impl Llm {
         self.chat_with(KEYWORDS, question, 60, Duration::from_secs(20))
     }
 
+    /// Separate a recording into 2+ distinct conversations when multiple calls happened in one
+    /// recording (e.g., putting Call 1 on hold to answer Call 2, then returning to Call 1).
+    /// Returns an empty Vec if the recording is a single conversation.
+    pub fn split_conversations(&mut self, segs: &[crate::meeting::Segment]) -> Result<Vec<(String, Vec<crate::meeting::Segment>)>> {
+        if segs.len() < 4 {
+            return Ok(Vec::new());
+        }
+        let turns = build_split_turns(segs);
+        if turns.len() < 4 {
+            return Ok(Vec::new());
+        }
+        let transcript = turns
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("[{i}] [{:02}:{:02}] {}: {}", t.start as u32 / 60, t.start as u32 % 60, t.who, t.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw = self.chat_with(SPLIT_CONVERSATIONS, &transcript, 900, Duration::from_secs(120))?;
+        let groups = parse_split_plan(&raw, turns.len());
+        if groups.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        for (title, turn_idxs) in groups {
+            let mut group_segs = Vec::new();
+            for ti in turn_idxs {
+                for &si in &turns[ti].seg_idxs {
+                    group_segs.push(segs[si].clone());
+                }
+            }
+            group_segs.sort_by(|a, b| a.start.total_cmp(&b.start));
+            if !group_segs.is_empty() {
+                out.push((title, group_segs));
+            }
+        }
+        if out.len() < 2 { Ok(Vec::new()) } else { Ok(out) }
+    }
+
     /// Shared instructions for meeting notes: language, who "You" is, vocab spellings, the user's own notes.
     fn meeting_extra(language: Option<&str>, user: &str, vocab: &[String], has_mine: bool) -> String {
         let mut s = language.map(|l| format!("\n\nMost of the transcript is {l}. Still write each point in the language it was spoken. Do not translate English into Persian or Persian into English.")).unwrap_or_default();
@@ -864,6 +902,134 @@ pub(crate) fn collect_items(parts: &[String], names: &[&str]) -> Vec<String> {
     }
     items}
 
+const SPLIT_CONVERSATIONS: &str = r#"You analyze a numbered transcript to detect if two or more separate phone calls or conversations happened in the same recording (for example: starting Call 1, putting Call 1 on hold to answer Call 2, hanging up Call 2, and returning to Call 1).
+
+Rules:
+- Read EVERY numbered turn from start to finish.
+- If the speaker put Call 1 on hold, talked to Call 2, and then returned to Call 1, put BOTH parts of Call 1 into the SAME conversation object (in chronological order).
+- Only split when there are clearly 2 or more separate calls with different callers/conversations. Do NOT split a single call just because the topic changed.
+- Return ONLY valid JSON with no extra text or commentary:
+  {"conversations":[{"title":"Short descriptive title","turns":[0,1,2,7,8]},{"title":"Short descriptive title","turns":[3,4,5,6]}]}
+- If the entire recording is clearly just ONE conversation, return: {"conversations":[]}"#;
+
+struct SplitTurn {
+    who: String,
+    start: f32,
+    end: f32,
+    text: String,
+    seg_idxs: Vec<usize>,
+}
+
+fn build_split_turns(segs: &[crate::meeting::Segment]) -> Vec<SplitTurn> {
+    let mut max_chars = 350usize;
+    loop {
+        let mut turns: Vec<SplitTurn> = Vec::new();
+        for (idx, s) in segs.iter().enumerate() {
+            let text = s.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let end = s.end.max(s.start);
+            let merge = turns.last().is_some_and(|last| {
+                last.who == s.who && (s.start - last.end) <= 6.0 && last.text.chars().count() + text.chars().count() + 1 <= max_chars
+            });
+            if merge {
+                let last = turns.last_mut().unwrap();
+                last.end = last.end.max(end);
+                last.text.push(' ');
+                last.text.push_str(text);
+                last.seg_idxs.push(idx);
+            } else {
+                turns.push(SplitTurn { who: s.who.clone(), start: s.start, end, text: text.to_string(), seg_idxs: vec![idx] });
+            }
+        }
+        if turns.len() <= 120 || max_chars >= 1600 {
+            return turns;
+        }
+        max_chars *= 2;
+    }
+}
+
+/// Parse the LLM's split JSON into 2+ disjoint, chronological `(title, turn_indices)` groups.
+/// Any omitted turn index is attached to its nearest assigned neighbor so no transcript lines are lost.
+pub(crate) fn parse_split_plan(raw: &str, turn_count: usize) -> Vec<(String, Vec<usize>)> {
+    if turn_count < 2 {
+        return Vec::new();
+    }
+    let start = match raw.find('{') {
+        Some(i) => i,
+        None => return Vec::new(),
+    };
+    let end = match raw.rfind('}') {
+        Some(i) if i > start => i,
+        _ => return Vec::new(),
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw[start..=end]) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("conversations").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    if arr.len() < 2 {
+        return Vec::new();
+    }
+    let mut owner: Vec<Option<usize>> = vec![None; turn_count];
+    let mut titles: Vec<String> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for item in arr {
+        let Some(turns) = item.get("turns").and_then(|v| v.as_array()) else { continue };
+        let gid = groups.len();
+        let mut kept = Vec::new();
+        for t in turns {
+            if let Some(idx) = t.as_u64().map(|n| n as usize) {
+                if idx < turn_count && owner[idx].is_none() {
+                    owner[idx] = Some(gid);
+                    kept.push(idx);
+                }
+            }
+        }
+        if !kept.is_empty() {
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            titles.push(title);
+            groups.push(kept);
+        }
+    }
+    if groups.len() < 2 {
+        return Vec::new();
+    }
+    // Attach any omitted turn to the nearest assigned turn so zero transcript content is dropped.
+    for i in 0..turn_count {
+        if owner[i].is_some() {
+            continue;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (j, g) in owner.iter().enumerate() {
+            if let Some(gid) = *g {
+                let d = i.abs_diff(j);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, gid));
+                }
+            }
+        }
+        if let Some((_, gid)) = best {
+            owner[i] = Some(gid);
+            groups[gid].push(i);
+        }
+    }
+    let mut result: Vec<(String, Vec<usize>)> = titles
+        .into_iter()
+        .zip(groups)
+        .map(|(t, mut idxs)| {
+            idxs.sort_unstable();
+            idxs.dedup();
+            (t, idxs)
+        })
+        .filter(|(_, idxs)| !idxs.is_empty())
+        .collect();
+    result.sort_by_key(|(_, idxs)| idxs[0]);
+    if result.len() < 2 { Vec::new() } else { result }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,5 +1104,19 @@ mod tests {
         sneaky.about = "Says {SECTIONS} and {RULES}".into();
         let p = Llm::single_system(&sneaky, None, "", &[], false, 10);
         assert!(p.contains("This meeting is: Says {SECTIONS} and {RULES}\n"));
+    }
+
+    #[test]
+    fn parse_split_plan_rejoins_hold_and_preserves_every_turn() {
+        // Call 1 (0,1,2), put on hold -> Call 2 (3,4,5) -> returned to Call 1 (6,7), with turn 4 omitted by LLM.
+        let raw = "```json\n{\"conversations\":[{\"title\":\"Vendor follow-up\",\"turns\":[0,1,2,6,7]},{\"title\":\"Printer ticket\",\"turns\":[3,5]}]}\n```";
+        let plan = parse_split_plan(raw, 8);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].0, "Vendor follow-up");
+        assert_eq!(plan[0].1, vec![0, 1, 2, 6, 7]);
+        assert_eq!(plan[1].0, "Printer ticket");
+        assert_eq!(plan[1].1, vec![3, 4, 5]);
+        // Single conversation returns empty.
+        assert!(parse_split_plan("{\"conversations\":[]}", 8).is_empty());
     }
 }

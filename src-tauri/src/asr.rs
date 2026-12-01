@@ -281,9 +281,9 @@ fn looping(text: &str) -> bool {
     tri.len() * 4 < total
 }
 
-/// Whisper sometimes gets stuck mid-sentence ("هایتهایتهایت…"). Keep one copy of any piece of 2–12
-/// characters that repeats 4+ times in a row.
-fn collapse_repeats(text: &str) -> String {
+/// Whisper sometimes gets stuck repeating either short character chunks ("هایتهایتهایت…") or whole
+/// clauses/sentences 2–3+ times in a row on trailing silence. Collapse both cleanly to one copy.
+pub(crate) fn collapse_repeats(text: &str) -> String {
     let c: Vec<char> = text.chars().collect();
     let mut out = Vec::with_capacity(c.len());
     let mut i = 0;
@@ -302,7 +302,75 @@ fn collapse_repeats(text: &str) -> String {
         out.push(c[i]);
         i += 1;
     }
-    out.into_iter().collect()
+    let char_clean: String = out.into_iter().collect();
+    collapse_phrase_repeats(&char_clean)
+}
+
+fn norm_word(w: &str) -> String {
+    w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\u{200c}').to_lowercase()
+}
+
+fn has_terminal_punct(w: &str) -> bool {
+    w.ends_with(['.', '!', '?', '؟'])
+}
+
+/// Collapse consecutive repeated word sequences produced by Whisper greedy decoding loops:
+/// - 3+ word phrases repeated 2+ times back-to-back (case/punctuation-insensitive), plus any
+///   truncated trailing echo of the same phrase (3+ matching words hitting the end of the text).
+/// - 1–2 word stutters repeated 3+ times back-to-back (preserving natural "very very" / "no, no").
+fn collapse_phrase_repeats(text: &str) -> String {
+    let mut words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    if words.len() < 3 {
+        return text.to_string();
+    }
+    for _pass in 0..3 {
+        let norms: Vec<String> = words.iter().map(|w| norm_word(w)).collect();
+        let n = words.len();
+        let mut out: Vec<String> = Vec::with_capacity(n);
+        let mut i = 0usize;
+        let mut changed = false;
+        'walk: while i < n {
+            let max_len = ((n - i) / 2).min(32);
+            for len in 1..=max_len {
+                if norms[i..i + len].iter().all(String::is_empty) {
+                    continue;
+                }
+                let mut reps = 1usize;
+                while i + (reps + 1) * len <= n && norms[i..i + len] == norms[i + reps * len..i + (reps + 1) * len] {
+                    reps += 1;
+                }
+                let min_reps = if len >= 3 { 2 } else { 3 };
+                if reps >= min_reps {
+                    // Keep the first copy; if the final copy carried terminal punctuation ('.', '?', '!')
+                    // that the first lacked, preserve it on the last kept word.
+                    let last_idx = i + reps * len - 1;
+                    for k in 0..len {
+                        if k + 1 == len && !has_terminal_punct(&words[i + k]) && has_terminal_punct(&words[last_idx]) {
+                            out.push(words[last_idx].clone());
+                        } else {
+                            out.push(words[i + k].clone());
+                        }
+                    }
+                    let mut next_i = i + reps * len;
+                    // Also drop a truncated trailing echo of a 4+ word looped phrase (e.g. hit max_tokens).
+                    let tail = n - next_i;
+                    if len >= 4 && tail >= 3 && tail < len && norms[next_i..n] == norms[i..i + tail] {
+                        next_i = n;
+                    }
+                    i = next_i;
+                    changed = true;
+                    continue 'walk;
+                }
+            }
+            out.push(words[i].clone());
+            i += 1;
+        }
+        words = out;
+        if !changed {
+            break;
+        }
+    }
+    words.join(" ")
 }
 
 pub struct Decoded {
@@ -341,5 +409,30 @@ mod tests {
     fn a_sure_persian_sentence_stays_persian() {
         let picked = prefer_english(heard("سلام جلسه داریم", 0.98), heard("hello", 0.70));
         assert_eq!(picked.text, "سلام جلسه داریم");
+    }
+
+    #[test]
+    fn phrase_repeat_loops_collapse_cleanly() {
+        assert_eq!(
+            collapse_repeats("Let me know if I can help with anything though Let me know if I can help with anything though Let me know if I can help with anything though."),
+            "Let me know if I can help with anything though."
+        );
+        assert_eq!(
+            collapse_repeats("We can check that tomorrow morning. We can check that tomorrow morning."),
+            "We can check that tomorrow morning."
+        );
+        assert_eq!(
+            collapse_repeats("Check the backup job first. Check the backup job first. Check the backup"),
+            "Check the backup job first."
+        );
+        assert_eq!(
+            collapse_repeats("سلام خوبید ممنون از تماستون سلام خوبید ممنون از تماستون"),
+            "سلام خوبید ممنون از تماستون"
+        );
+        // Natural 2x short words stay untouched; 3x stutters collapse.
+        assert_eq!(collapse_repeats("that is very very good"), "that is very very good");
+        assert_eq!(collapse_repeats("no, no, that is fine"), "no, no, that is fine");
+        assert_eq!(collapse_repeats("I know, I know"), "I know, I know");
+        assert_eq!(collapse_repeats("we should we should we should go"), "we should go");
     }
 }

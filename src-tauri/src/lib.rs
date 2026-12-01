@@ -645,7 +645,7 @@ impl Core {
             None => return Err("Speech model not loaded".into()),
         };
         parts.push(tail);
-        let raw = parts.into_iter().filter(|p| !p.trim().is_empty()).collect::<Vec<_>>().join(" ");
+        let raw = asr::collapse_repeats(&parts.into_iter().filter(|p| !p.trim().is_empty()).collect::<Vec<_>>().join(" "));
         if start > 0 {
             log::log(format!("live: {:.1}s already done while talking, {:.1}s left", start as f32 / audio::RATE as f32, (samples.len() - start) as f32 / audio::RATE as f32));
         }
@@ -2154,6 +2154,78 @@ fn meeting_renotes(core: CoreState, id: i64) {
     std::thread::spawn(move || write_meeting_notes(&c, id, None));
 }
 
+fn seg_duration(segs: &[meeting::Segment]) -> f64 {
+    let total: f32 = segs.iter().map(|s| (s.end - s.start).max(1.0)).sum();
+    let span = segs
+        .first()
+        .zip(segs.last())
+        .map(|(a, b)| (b.end.max(b.start) - a.start).max(1.0))
+        .unwrap_or(0.0);
+    // For split calls (which may have a hold gap in the middle), spoken duration is cleaner than raw span.
+    total.min(span).max(1.0) as f64
+}
+
+/// Detect and split multiple conversations inside one recording (e.g. Call 1 put on hold for Call 2,
+/// then resumed) into separate meetings, regenerating fresh notes for each. Returns all meeting IDs.
+#[tauri::command]
+async fn meeting_split(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow, id: i64) -> Result<Vec<i64>, String> {
+    only(&window, "main")?;
+    if core.meeting.lock().as_ref().is_some_and(|r| r.id == id) {
+        return Err("Stop the recording first before splitting it.".into());
+    }
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let m = core.store.meeting(id).ok_or("Meeting not found")?;
+        let segs: Vec<meeting::Segment> = serde_json::from_str(&m.transcript).unwrap_or_default();
+        if segs.len() < 4 {
+            return Err("This recording is too short to split into separate calls.".into());
+        }
+        let groups = {
+            let mut guard = core.llm.try_lock_for(Duration::from_secs(3)).ok_or(AI_BUSY)?;
+            let llm = guard.as_mut().ok_or("The writing AI isn't running yet.")?;
+            llm.split_conversations(&segs).map_err(|e| format!("Could not analyze conversations: {e}"))?
+        };
+        if groups.len() < 2 {
+            return Err("Seda only found one conversation in this recording.".into());
+        }
+        let mut ids = Vec::with_capacity(groups.len());
+        for (idx, (hint_title, gsegs)) in groups.into_iter().enumerate() {
+            let secs = seg_duration(&gsegs);
+            let transcript = serde_json::to_string(&gsegs).unwrap_or_else(|_| "[]".into());
+            let target_id = if idx == 0 {
+                core.store.update_meeting_recording(id, secs, &transcript, &m.my_notes);
+                core.store.set_meeting_parts(id, "");
+                core.store.set_meeting_notes(id, "", "");
+                id
+            } else {
+                let new_id = core.store.begin_meeting(&m.ts);
+                core.store.set_meeting_live(new_id, false);
+                core.store.update_meeting_recording(new_id, secs, &transcript, "");
+                if !m.template.is_empty() {
+                    core.store.set_meeting_template(new_id, &m.template);
+                }
+                if !hint_title.is_empty() {
+                    core.store.set_meeting_meta(new_id, "", &hint_title);
+                }
+                new_id
+            };
+            ids.push(target_id);
+        }
+        log::log(format!("meeting {id}: split into {} conversations ({:?})", ids.len(), ids));
+        let _ = core.app.emit("meetings-changed", ());
+        let c = core.clone();
+        let write_ids = ids.clone();
+        std::thread::spawn(move || {
+            for mid in write_ids {
+                write_meeting_notes(&c, mid, None);
+            }
+        });
+        Ok(ids)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // ---------- export ----------
 
 fn template_name(core: &Core, m: &store::Meeting) -> String {
@@ -2541,7 +2613,7 @@ fn tauri_main() {
             delete_history, vocab_list, vocab_add, vocab_remove, fixes_list, fix_add, fix_remove, training_stats,
             open_data_folder, test_file, fix_rewrite, fix_accept, fix_cancel, setup_info, setup_download, setup_cancel,
             mic_test_start, mic_test_stop, list_mics, open_mic_privacy, test_pill, finish_onboarding, diagnostics, open_log,
-            meeting_start, meeting_stop, meeting_status, meetings_list, meeting_get, meeting_delete, meeting_renotes,
+            meeting_start, meeting_stop, meeting_status, meetings_list, meeting_get, meeting_delete, meeting_renotes, meeting_split,
             meeting_set_my_notes, meeting_update_my_notes, meeting_save_notes, meeting_ask, meeting_clear_chat,
             meetings_search, meeting_templates, meeting_set_template, meeting_rebuild, meetings_ask, meetings_ask_log,
             meetings_ask_clear, meeting_copy, meeting_export, meetings_export_all, exports_info, open_exports_folder,
