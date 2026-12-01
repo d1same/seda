@@ -98,54 +98,54 @@ pub fn rewrite_prompt(mode: &str) -> &'static str {
 
 /// Shared rules for Auto meeting and phone-call notes.
 const NOTE_RULES: &str = "Rules:
-- Read the ENTIRE transcript from start to finish, especially the final minutes. Outcomes, final numbers, and agreements often happen at the very end—never stop at the opening context.
-- Capture real substance like an executive note-taker: keep every concrete fact, number, dollar amount, date, deadline, reference/order/account number, name, trade-off, concern, and reason (\"why\"). Never compress a substantive topic into vague filler like \"discussed pricing\" or \"talked about the timeline\".
-- Write the fact directly, not meta-commentary about the conversation. Write \"Launch moves to Nov 21 while Stripe finishes compliance review\" — never \"the user said\", \"they discussed\", \"participants noted\", or \"they confirmed\".
-- Organise cleanly by topic: one descriptive ## section per major subject (in logical or chronological order). Never use generic headings like \"Summary\", \"Discussion\", \"Overview\", or \"Session\".
-- Use crisp hierarchy: each main point is a \"- \" bullet, and supporting details, numbers, context, or rationale go underneath as 2-space indented sub-bullets (\"  - \").
+- Read the ENTIRE transcript from start to finish, especially the final minutes. Outcomes, resolutions, final numbers, and agreements often happen at the very end—never stop at the opening context.
+- Write crisp, active, scannable, outcome-first bullets—not bureaucratic reports. Write \"Moved stuck messages from Outbox to Drafts and resent; recipient confirmed delivery\" or \"Added work account to phone Mail app via Exchange; resolved sign-in prompt manually\". NEVER write passive or robotic wording like \"the user\", \"the other party\", \"participants\", \"guidance was provided\", \"instructions were given\", \"attempted to\", \"issues were noted\", \"they discussed\", or \"the user said\".
+- Capture real substance: keep every concrete fact, system/app name, number, dollar amount, date, deadline, reference/order/account number, name, trade-off, recommendation, and reason (\"why\"). Never compress a topic into vague filler like \"discussed pricing\" or \"encountered difficulties\".
+- Close every loop: for every issue, setup step, or question discussed, always state the final outcome or resolution (fixed, verified, resolved manually, or still open)—never stop at \"encountered difficulties\" if it was resolved later in the call.
+- Organise cleanly by distinct topic: give each separate issue, tool, or subject its own specific ## heading (in logical or chronological order). Never lump unrelated issues under one heading, never use generic headings like \"Summary\", \"Discussion\", \"Overview\", \"Session\", \"General\", or \"Business Updates\", and never add filler wrapper bullets like \"Troubleshooting steps taken for…\".
+- Keep bullets clean and flat: use top-level \"- \" bullets for main points, and use 2-space indented sub-bullets (\"  - \") only for tight supporting details (numbers, steps, context, or rationale). Never nest 3 levels deep.
 - Skip small talk, greetings, hold music, filler, and repeated speech-recognition mishears.
-- If the call is strictly an IT/technical troubleshooting session where something broke and people stepped through fixes, use ## Problem, ## What we tried, and ## Solution (with what fixed it, or \"Still broken:\" and what remains). For all other phone calls and meetings, use natural topic headings.
-- ## Decisions: concrete agreements, approvals, or choices settled on the call (only if any were made).
-- ## Next steps: ONLY work still NOT done when the call ends. Format every item as a checkbox with a bold imperative verb and the owner (and deadline if mentioned) in parentheses:
+- If the call is strictly a single focused IT troubleshooting incident where one thing broke and people stepped through fixes, you may use ## Problem, ## What we tried, and ## Solution (with what fixed it, or \"Still broken:\" and what remains). When a call covers multiple separate issues or topics, use specific topic headings instead.
+- ## Decisions: ONLY concrete agreements, approvals, or choices explicitly settled on the call. If none were made, OMIT the ## Decisions heading completely—never write \"No decisions were made\" or \"None\".
+- ## Next steps: ONLY work or ongoing habits still open when the call ends. Format every item as a checkbox with a bold imperative verb and the owner (and timing/deadline if mentioned) in parentheses:
   - [ ] **Send the revised quote** (Sam — by Wednesday)
-  Include every open commitment (\"I'll email you\", \"Can you check with…\", \"Let's follow up Thursday\"). Never list something already completed on the call, and never list call chatter (\"hold on\", \"share your screen\", \"can you hear me\", \"let me check\").
-- ## Open questions: genuinely unanswered questions left at the end of the call (omit anything answered later in the call or already listed under Next steps).
-- Never invent facts, names, dates, or numbers that were not said.
-- \"You\" in the transcript is the user; \"Them\" is the other speaker(s). Speech recognition occasionally mishears words: write the clearly intended meaning, or leave an unintelligible word out—never keep a garbled word with a guess in parentheses.
+  Include every open commitment, follow-up, or agreed recurring action (\"I'll follow up with Alex\", \"sign out and back in every other day\", \"prep for Monday's meeting\"). Never list something already finished on the call, and never list call chatter (\"hold on\", \"share your screen\", \"can you hear me\", \"let me check\").
+- ## Open questions: ONLY genuine questions still unanswered at the end of the call (not general observations like \"root cause remains unclear\", and omit anything answered later or already in Next steps). If none remain, OMIT the heading completely.
+- Real names: \"You\" in the transcript is the speaker running Seda and \"Them\" is the other speaker(s). Whenever a speaker's actual first name is spoken in the call, use their real name everywhere (including title and Next steps)—never write \"Them\", \"the user\", or \"the other party\" when a name was spoken.
+- Never invent facts, names, dates, or numbers that were not said. Speech recognition occasionally mishears words: write the clearly intended meaning, or leave an unintelligible word out—never keep a garbled word with a guess in parentheses.
 - Preserve spoken languages: each bullet stays in the language it was spoken. Never translate English into Persian or Persian into English. English words that arrived in Persian letters (یس، فرسی، دیپلوی) are English—write them in English letters.
 
 Example of the target depth, structure, and tone:
-# Q4 Renewal & Staging Rollout with Acme
+# Q4 Renewal & Staging Rollout with Jordan
 ## Renewal Pricing & Contract Terms
-- Acme plans to renew for 12 months at 45 seats (up from 30), starting December 1
+- Renewing for 12 months at 45 seats (up from 30), starting December 1
   - Annual total increases from $18,000 to $25,500 with a 15% volume discount
   - Procurement requested net-45 payment terms instead of net-30
-- Security questionnaire must be completed before Acme can issue a PO
+- Security questionnaire must be completed before issuing a PO
 ## Staging Rollout & Timeline
-- Launch moves from November 14 to November 21
-  - Payment provider compliance review requires five more business days
-  - Staging database still hits intermittent timeouts under peak load
+- Launch moves from November 14 to November 21 while Stripe finishes compliance review (five business days)
+- Staging database still hits intermittent timeouts under peak load; infra team to investigate
 - Existing EU customers will have zero downtime during the rollout
 ## Decisions
 - Approved the 15% volume discount on the 45-seat annual renewal
 - Confirmed November 21 as the new launch date
 ## Next steps
 - [ ] **Send the revised $25,500 renewal quote with net-45 terms** (Sam — by Wednesday)
-- [ ] **Complete and return Acme's security questionnaire** (Alex — by Friday)
+- [ ] **Complete and return the security questionnaire** (Jordan — by Friday)
 - [ ] **Investigate staging database timeouts with the infra team** (Alex)
 ## Open questions
-- Whether Acme's EU subsidiary will bill under the same contract or separately";
+- Whether the EU subsidiary will bill under the same contract or separately";
 
-const MEETING: &str = "You are an expert note-taker for phone calls and meetings. Turn this transcript (lines start with [mm:ss] and the speaker) into thorough, crisp, scannable Markdown notes that someone can rely on weeks later without re-reading the transcript. Output Markdown only:
-# <specific, informative title capturing the call's subject or outcome, 4-9 words>
-One ## section per major topic (up to {N} topic sections), each with concrete \"- \" bullets and indented \"  - \" sub-bullets for numbers, dates, context, and reasons.
+const MEETING: &str = "You are an expert note-taker for phone calls and meetings. Turn this transcript (lines start with [mm:ss] and the speaker) into crisp, direct, scannable Markdown notes that someone can rely on weeks later without re-reading the transcript. Output Markdown only:
+# <specific title naming the key subject/systems and the other person when mentioned, 4-9 words>
+One ## section per distinct topic or issue (up to {N} topic sections), each with direct \"- \" bullets (and 2-space \"  - \" sub-bullets only when needed for tight details).
 ## Decisions
-- <decision>   (only if decisions were made)
+- <concrete decision>   (OMIT this entire section if no real decisions were made)
 ## Next steps
-- [ ] **<imperative task>** (<owner, plus due date if mentioned>)   (only open work still not done)
+- [ ] **<imperative task>** (<owner, plus timing/due date if mentioned>)   (only open work or agreed follow-ups still not done)
 ## Open questions
-- <unanswered question>   (only if any remain unanswered at the end)
-Leave out empty sections. Never miss the final outcome, key numbers, decisions, or commitments.
+- <genuinely unanswered question>   (OMIT this entire section if none remain unanswered)
+Leave out empty sections completely—never write \"None\" or \"No decisions were made\". Always capture final resolutions, key numbers, decisions, and commitments.
 {RULES}";
 
 const MEETING_PART: &str = "You take thorough, structured notes on one ~10-minute segment of a longer call or meeting (lines start with [mm:ss] and the speaker). Later parts continue the same call. Output Markdown only:
@@ -222,17 +222,17 @@ Merge sections about the same subject into ONE section (at most 6 topic sections
 /// NOTE_RULES for the template path: the content rules, without the topic-choosing rule
 /// or Auto examples that would pull the model away from the template's sections.
 const TEMPLATE_RULES: &str = "Rules:
-- Read the ENTIRE transcript from start to finish, especially the final minutes. Outcomes, final numbers, and agreements often happen at the very end.
-- Capture real substance: keep every concrete fact, number, dollar amount, date, deadline, reference number, name, trade-off, concern, and reason (\"why\"). Never write vague filler like \"participants discussed issues\".
-- Write the fact directly, not the conversation. \"Launch moves to Nov 21 while Stripe finishes review.\" Never \"the user said\", \"they noted\", \"they discussed\", or \"they confirmed\".
+- Read the ENTIRE transcript from start to finish, especially the final minutes. Outcomes, resolutions, final numbers, and agreements often happen at the very end.
+- Write crisp, active, outcome-first bullets. NEVER write passive or robotic wording like \"the user\", \"the other party\", \"participants\", \"guidance was provided\", \"instructions were given\", \"attempted to\", \"they discussed\", or \"the user said\".
+- Capture real substance: keep every concrete fact, system/app name, number, dollar amount, date, deadline, reference number, name, trade-off, resolution, and reason (\"why\"). Always state the final outcome of any issue or setup step.
 - Skip greetings, hold music, small talk, and repeated speech-recognition mishears.
-- Use crisp hierarchy: top-level \"- \" bullets for main points, and 2-space indented \"  - \" sub-bullets for supporting numbers, context, or reasons.
-- Next steps are ONLY work still NOT done when the call ends, formatted as checkboxes:
-  - [ ] **<imperative task>** (<owner, plus due date if mentioned>)
+- Keep bullets clean and flat: top-level \"- \" bullets for main points, and 2-space indented \"  - \" sub-bullets only for tight supporting details (never 3 levels deep).
+- Next steps are ONLY open commitments or agreed follow-ups still not done when the call ends, formatted as checkboxes:
+  - [ ] **<imperative task>** (<owner, plus timing/due date if mentioned>)
   Include every open commitment (\"I'll send the photo\", \"Sam, can you…\"). Never list something already finished, and never list chatter (\"wait a moment\", \"share your screen\", \"can you hear me\", \"let me check\").
-- Leave out an open question that was answered later or is already a next step.
-- Never invent anything that was not said. Do not guess a verdict, a price, or a date.
-- \"You\" in the transcript is the user; \"Them\" is the other speaker(s). Speech recognition mishears words: write the clearly intended meaning, or leave the word out. Never keep the bad word with a guess in parentheses.
+- Omit any section that has nothing concrete—never write \"None\" or \"No decisions were made\". Leave out an open question that was answered later or is already a next step.
+- Use speakers' real first names whenever spoken in the transcript instead of \"Them\", \"the user\", or \"the other party\".
+- Never invent anything that was not said. Speech recognition mishears words: write the clearly intended meaning, or leave the word out. Never keep the bad word with a guess in parentheses.
 - Preserve spoken languages: each bullet stays in the language it was spoken. Never translate English into Persian or Persian into English. English written in Persian letters (یس، فرسی) is English—write it in English letters.
 - Section headings stay exactly as given, in the language they are given in, even when the bullets under them are in another language.
 
@@ -240,8 +240,7 @@ Example (for sections Updates, Blockers, Next steps):
 # Q3 Report Finalised & Launch Moves to Nov 21
 ## Updates
 - Q3 financial report is complete and sent to finance ($1.42M revenue, 6% above forecast)
-- Launch moves from November 14 to November 21
-  - Payment provider's compliance review needs five more business days
+- Launch moves from November 14 to November 21 while payment provider finishes compliance review (five business days)
 ## Blockers
 - Staging server is still offline, blocking QA sign-off on the new login flow
 ## Next steps
@@ -274,11 +273,48 @@ pub fn clean_notes_markdown(raw: &str) -> String {
     drop_empty_sections(cleaned.trim()).trim().to_string()
 }
 
-/// The model sometimes writes "## Open questions" followed by just "None". Remove such sections.
+/// The model sometimes writes "## Decisions" followed by "None" or "No formal decisions were made…".
+/// Remove any section whose bullets are all empty placeholders.
 pub fn drop_empty_sections(md: &str) -> String {
+    const FILLER_PREFIXES: &[&str] = &[
+        "no decision",
+        "no formal decision",
+        "no concrete decision",
+        "no specific decision",
+        "no explicit decision",
+        "no major decision",
+        "no final decision",
+        "no action item",
+        "no next step",
+        "no follow-up",
+        "no follow up",
+        "no open question",
+        "no unanswered question",
+        "no remaining question",
+        "no outstanding question",
+        "nothing remaining",
+        "nothing left",
+        "there were no decision",
+        "there are no open question",
+        "there are no next step",
+        "there were no action item",
+        "تصمیمی گرفته نشد",
+        "هیچ تصمیمی",
+        "سوالی باقی نماند",
+        "موردی باقی نماند",
+    ];
     let empty = |l: &str| {
-        let l = l.trim().trim_start_matches(['-', '*', ' ']).trim().trim_end_matches('.').to_lowercase();
-        l.is_empty() || (l.starts_with('(') && l.ends_with(')')) || ["none", "n/a", "nothing", "ندارد", "هیچ", "هیچ‌کدام", "-"].contains(&l.as_str())
+        let l = l
+            .trim()
+            .trim_start_matches(['-', '*', ' ', '[', ']', 'x', 'X'])
+            .trim()
+            .trim_end_matches(['.', '!'])
+            .to_lowercase();
+        l.is_empty()
+            || (l.starts_with('(') && l.ends_with(')'))
+            || ["none", "n/a", "nothing", "not applicable", "none mentioned", "none discussed", "none identified", "ندارد", "هیچ", "هیچ‌کدام", "-"]
+                .contains(&l.as_str())
+            || FILLER_PREFIXES.iter().any(|p| l.starts_with(p))
     };
     let mut out: Vec<&str> = Vec::new();
     let lines: Vec<&str> = md.lines().collect();
@@ -1070,8 +1106,8 @@ mod tests {
 
     #[test]
     fn clean_notes_markdown_strips_fences_preambles_and_empty_sections() {
-        let raw = "Sure, here are the notes:\n```markdown\n# Q4 Renewal with Acme\n\n## Pricing\n- $25,500 for 45 seats\n\n## Open questions\n- None\n```\n";
-        assert_eq!(clean_notes_markdown(raw), "# Q4 Renewal with Acme\n\n## Pricing\n- $25,500 for 45 seats");
+        let raw = "Sure, here are the notes:\n```markdown\n# Q4 Renewal with Acme\n\n## Pricing\n- $25,500 for 45 seats\n- No downtime expected during rollout\n\n## Decisions\n- No formal decisions were made regarding business strategy or scope during this session.\n\n## Open questions\n- None\n```\n";
+        assert_eq!(clean_notes_markdown(raw), "# Q4 Renewal with Acme\n\n## Pricing\n- $25,500 for 45 seats\n- No downtime expected during rollout");
     }
 
     #[test]
