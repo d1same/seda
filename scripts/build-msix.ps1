@@ -17,9 +17,9 @@
     -PublisherDisplayName "Your Publisher Name"
 #>
 param(
-  [string]$IdentityName = "d1same.Seda",
-  [string]$Publisher = "CN=00000000-0000-0000-0000-000000000000",
-  [string]$PublisherDisplayName = "d1same",
+  [string]$IdentityName = "Disame.Seda",
+  [string]$Publisher = "CN=CC350014-1964-4C3C-BCF7-6D4262F0EC93",
+  [string]$PublisherDisplayName = "Disame",
   [string]$LlamaDir = (Join-Path $env:LOCALAPPDATA "SedaModels\llama"),
   [string]$OutDir = "Z:\Projects\Whisper\installer",
   [switch]$SkipBuild
