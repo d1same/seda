@@ -173,7 +173,6 @@ jobs:
             ProductId  = $env:STORE_PRODUCT_ID
             MsixPath   = $env:MSIX_PATH
             SkipBuild  = $true
-            ResetAfter = $true
           }
           if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_BODY)) {
             $pubArgs.ReleaseNotes = $env:RELEASE_BODY

@@ -290,6 +290,10 @@ try {
   }
 } finally {
   if ($ResetAfter) {
-    $null = Invoke-MsStore $Msstore @("reconfigure", "--reset")
+    # msstore reconfigure --reset prompts interactively in non-TTY CI; clear its local config folder directly
+    $msstoreDir = Join-Path $env:LOCALAPPDATA "Microsoft\MSStore.CLI"
+    if (Test-Path -LiteralPath $msstoreDir) {
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $msstoreDir
+    }
   }
 }
