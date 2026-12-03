@@ -129,6 +129,13 @@ export default function AskBar({ initial, ask, clear, placeholder, label, sugges
   };
   const answers = chat.filter((t) => t.role === "ai").length;
 
+  // Map long chip prompts (e.g. "Ticket note") to their short chip labels in user bubbles.
+  const promptLabels = new Map<string, string>();
+  for (const s of suggestions) {
+    if (typeof s !== "string") promptLabels.set(s.prompt.trim(), s.label);
+  }
+  const displayUserText = (t: string) => promptLabels.get(t.trim()) ?? t;
+
   return (
     <div className="askbar-dock">
       {open && (chat.length > 0 || busy) && (
@@ -147,7 +154,7 @@ export default function AskBar({ initial, ask, clear, placeholder, label, sugges
               ? <Answer key={i} t={t} openMeeting={openMeeting} known={known} />
               : (
                 <div key={i} className={`bubble ${t.role}`} dir="auto">
-                  {t.text}
+                  {t.role === "you" ? displayUserText(t.text) : t.text}
                   {t.role === "ai" && (
                     <div className="bubble-foot">
                       {t.edited && <span className="edited"><Icon name="check" size={12} />Notes updated</span>}

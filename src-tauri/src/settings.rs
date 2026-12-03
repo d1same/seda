@@ -63,6 +63,10 @@ pub struct Settings {
     pub meeting_detect: String,
     /// Ids from detect::APPS that count as calls.
     pub meeting_apps: Vec<String>,
+    /// Ids from detect::APPS already migrated into `meeting_apps`, so newly added default_on apps
+    /// auto-enable once on upgrade without overriding apps the user explicitly disabled.
+    #[serde(default)]
+    pub known_meeting_apps: Vec<String>,
     /// What Seda calls the user: greeting, "You" in transcripts, owner of tasks in meeting notes.
     pub user_name: String,
     /// Pasted when you say "my email".
@@ -101,6 +105,7 @@ impl Default for Settings {
             onboarded: false,
             meeting_detect: "ask".into(),
             meeting_apps: crate::detect::APPS.iter().filter(|a| a.default_on).map(|a| a.id.to_string()).collect(),
+            known_meeting_apps: crate::detect::APPS.iter().map(|a| a.id.to_string()).collect(),
             user_name: String::new(),
             email: String::new(),
             snippets: Vec::new(),
@@ -118,10 +123,30 @@ pub fn data_dir() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read_to_string(data_dir().join("settings.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let path = data_dir().join("settings.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+        // Existing installs before v0.4.14 lack `known_meeting_apps`: seed it with the original
+        // 14 apps so disabled legacy apps stay off, then auto-enable newly added default_on apps.
+        if s.known_meeting_apps.is_empty() {
+            s.known_meeting_apps = crate::detect::LEGACY_APP_IDS.iter().map(|id| (*id).to_string()).collect();
+        }
+        let mut added = false;
+        for app in crate::detect::APPS {
+            if !s.known_meeting_apps.iter().any(|k| k == app.id) {
+                s.known_meeting_apps.push(app.id.to_string());
+                if app.default_on && !s.meeting_apps.iter().any(|m| m == app.id) {
+                    s.meeting_apps.push(app.id.to_string());
+                }
+                added = true;
+            }
+        }
+        if added {
+            let _ = s.save();
+        }
+        s
     }
     pub fn save(&self) -> anyhow::Result<()> {
         std::fs::write(data_dir().join("settings.json"), serde_json::to_string_pretty(self)?)?;

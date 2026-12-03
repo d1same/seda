@@ -16,21 +16,34 @@ const MODE_HELP: Record<S["dictate_mode"], string> = {
   toggle: "Tap to start. Tap again to finish and paste.",
 };
 
-/** Which apps count as calls: the ones found on this PC first. */
+/** Which apps count as calls: installed ones first, with uninstalled apps neatly collapsible. */
 function CallApps({ settings, update }: { settings: S; update: Update }) {
   const [apps, setApps] = useState<CallApp[]>([]);
+  const [showAll, setShowAll] = useState(false);
   useEffect(() => { api.callApps().then((a) => setApps([...a].sort((x, y) => Number(y.installed) - Number(x.installed)))); }, []);
   const on = new Set(settings.meeting_apps);
   const toggle = (id: string) => update("meeting_apps", on.has(id) ? settings.meeting_apps.filter((a) => a !== id) : [...settings.meeting_apps, id]);
+  const installed = apps.filter((a) => a.installed);
+  const rest = apps.filter((a) => !a.installed);
+  const visible = showAll || installed.length === 0 ? apps : installed;
   return (
-    <div className="app-toggles">
-      {apps.map((a) => (
-        <button key={a.id} className={`app-toggle ${on.has(a.id) ? "on" : ""} ${a.installed ? "" : "missing"}`} onClick={() => toggle(a.id)} role="switch" aria-checked={on.has(a.id)}>
-          <span className="tick" />
-          {a.name}
-          {!a.installed && <span className="faint"> · not found</span>}
-        </button>
-      ))}
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div className="app-toggles">
+        {visible.map((a) => (
+          <button key={a.id} className={`app-toggle ${on.has(a.id) ? "on" : ""} ${a.installed ? "" : "missing"}`} onClick={() => toggle(a.id)} role="switch" aria-checked={on.has(a.id)}>
+            <span className="tick" />
+            {a.name}
+            {!a.installed && <span className="faint"> · not found</span>}
+          </button>
+        ))}
+      </div>
+      {installed.length > 0 && rest.length > 0 && (
+        <div>
+          <button type="button" className="link" onClick={() => setShowAll(!showAll)}>
+            {showAll ? "Hide apps not on this PC" : `Show ${rest.length} more supported apps`}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -140,8 +153,11 @@ const DETECT_HELP: Record<S["meeting_detect"], string> = {
   off: "Start meetings yourself from the Meetings page.",
 };
 
-export default function Settings({ settings, update, status, go }: { settings: S; update: Update; status: Status; go: (s: SectionId) => void }) {
-  const [advanced, setAdvanced] = useState(false);
+export default function Settings({ settings, update, status, go, startAdvanced }: { settings: S; update: Update; status: Status; go: (s: SectionId) => void; startAdvanced?: boolean }) {
+  const [advanced, setAdvanced] = useState(!!startAdvanced);
+  const [isStore, setIsStore] = useState(false);
+  useEffect(() => { if (startAdvanced) setAdvanced(true); }, [startAdvanced]);
+  useEffect(() => { api.isStoreBuild().then(setIsStore).catch(() => {}); }, []);
 
   return (
     <>
@@ -163,9 +179,9 @@ export default function Settings({ settings, update, status, go }: { settings: S
         <MicPicker settings={settings} update={update} />
       </Row>
       <Row title="Language" help="Auto-detect covers 99+ languages; Persian uses a dedicated Farsi + English model.">
-        <select className="field" style={{ width: 240 }} value={settings.language} onChange={(e) => update("language", e.target.value)}>
+        <select className="field" style={{ width: 280 }} value={settings.language} onChange={(e) => update("language", e.target.value)}>
           {LANGUAGES.map((l) => (
-            <option key={l.code} value={l.code}>{l.native} — {l.name}</option>
+            <option key={l.code} value={l.code}>{l.native === l.name ? l.name : `${l.native} — ${l.name}`}</option>
           ))}
         </select>
       </Row>
@@ -214,7 +230,13 @@ export default function Settings({ settings, update, status, go }: { settings: S
         <ShortcutPicker which="fix" settings={settings} update={update} />
       </Row>
       <ToggleRow title="Sounds" on={settings.sounds} onChange={(v) => update("sounds", v)} />
-      <ToggleRow title="Start with Windows" help="Opens quietly in the tray so your shortcut always works." on={settings.autostart} onChange={(v) => update("autostart", v)} />
+      {isStore ? (
+        <Row title="Start with Windows" help="Managed by Windows for Microsoft Store apps (Settings → Apps → Startup).">
+          <span className="faint" style={{ fontSize: 13 }}>Windows Startup Apps</span>
+        </Row>
+      ) : (
+        <ToggleRow title="Start with Windows" help="Opens quietly in the tray so your shortcut always works." on={settings.autostart} onChange={(v) => update("autostart", v)} />
+      )}
       <VersionRow />
 
       <button className="advanced-toggle" onClick={() => setAdvanced(!advanced)} aria-expanded={advanced}>
@@ -239,7 +261,7 @@ export default function Settings({ settings, update, status, go }: { settings: S
           </Row>
           <ToggleRow title="Match the app" help="Email layout in Outlook/Gmail, bullets in Jira, casual in Teams/Slack." on={settings.app_styles} onChange={(v) => update("app_styles", v)} />
           <ToggleRow title="English words in English letters" help="Keeps words like “deploy” in English letters instead of your language's script." on={settings.latin_tech_terms} onChange={(v) => update("latin_tech_terms", v)} />
-          <div className="group-label">Voice training</div>
+          <div className="group-label">Accent & self-learning</div>
           <Training settings={settings} update={update} go={go} embedded />
           <div className="group-label">Engine</div>
           <Engine settings={settings} update={update} status={status} embedded />

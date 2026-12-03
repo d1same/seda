@@ -9,6 +9,7 @@ const STYLE_TAG: Record<string, string> = { email: "Email", ticket: "Ticket", ch
 export default function HistoryDetail({ item, back }: { item: HistoryItem; back: () => void }) {
   const text = item.corrected ?? item.cleaned;
   const [shown, setShown] = useState(text);
+  const [corrected, setCorrected] = useState(!!item.corrected);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(text);
   const [learned, setLearned] = useState<[string, string][] | null>(null);
@@ -16,8 +17,10 @@ export default function HistoryDetail({ item, back }: { item: HistoryItem; back:
 
   const save = async () => {
     const t = draft.trim();
+    if (!t) return;
     setLearned(await api.correctHistory(item.id, t));
     setShown(t);
+    setCorrected(true);
     setEditing(false);
   };
   const copy = async () => {
@@ -26,6 +29,7 @@ export default function HistoryDetail({ item, back }: { item: HistoryItem; back:
     setTimeout(() => setCopied(false), 1200);
   };
   const remove = async () => {
+    if (!confirm("Delete this dictation and its saved audio?")) return;
     await api.deleteHistory(item.id);
     back();
   };
@@ -57,14 +61,27 @@ export default function HistoryDetail({ item, back }: { item: HistoryItem; back:
         <span className="meta-chip"><Icon name="clock" size={13} />{dayOf(item.ts)}, {time}</span>
         <span className="meta-chip"><Icon name="app" size={13} />{item.app || "Unknown app"}{STYLE_TAG[item.style] ? ` · ${STYLE_TAG[item.style]}` : ""}</span>
         <span className="meta-chip">{words} words · {item.secs.toFixed(0)} s spoken · {((item.asr_ms + item.llm_ms) / 1000).toFixed(1)} s wait</span>
-        {item.corrected && <span className="meta-chip ok"><Icon name="check" size={13} />Corrected · used for training</span>}
+        {corrected && <span className="meta-chip ok"><Icon name="check" size={13} />Corrected · saved</span>}
       </div>
 
       {editing
-        ? <textarea className="detail-edit" dir="auto" value={draft} onChange={(e) => setDraft(e.target.value)} autoFocus />
+        ? <textarea className="detail-edit" dir="auto" value={draft} onChange={(e) => setDraft(e.target.value)} autoFocus onKeyDown={(e) => {
+            if (e.key === "Escape") { setEditing(false); setDraft(shown); }
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
+          }} />
         : <div className="detail-text" dir="auto">{shown}</div>}
-      {editing && <p className="detail-hint">Fix any word Seda got wrong. It remembers the correction for next time.</p>}
-      {learned && learned.length > 0 && <div className="learned" dir="auto"><Icon name="check" size={13} /> Learned: {learned.map(([w, r]) => `${w} → ${r}`).join(" · ")}</div>}
+      {editing && <p className="detail-hint">Fix any word Seda got wrong (Ctrl+Enter to save). Seda learns misheard names, accents, and terms automatically.</p>}
+      {learned && learned.length > 0 && (
+        <div className="learned">
+          <Icon name="check" size={13} /> Learned:{" "}
+          {learned.map(([w, r], idx) => (
+            <span key={`${w}-${r}`}>
+              {idx > 0 && " · "}
+              <bdi>{w}</bdi> → <bdi>{r}</bdi>
+            </span>
+          ))}
+        </div>
+      )}
 
       {item.raw !== shown && !editing && (
         <div className="detail-raw">

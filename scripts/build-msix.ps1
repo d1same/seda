@@ -21,18 +21,19 @@ param(
   [string]$Publisher = "CN=CC350014-1964-4C3C-BCF7-6D4262F0EC93",
   [string]$PublisherDisplayName = "Disame",
   [string]$LlamaDir = (Join-Path $env:LOCALAPPDATA "SedaModels\llama"),
-  [string]$OutDir = "Z:\Projects\Whisper\installer",
+  [string]$OutDir = "",
   [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $CargoDir = Join-Path $RepoRoot "src-tauri"
+if (-not $OutDir) { $OutDir = Join-Path $RepoRoot "dist-msix" }
 $PkgJson = Get-Content -Raw (Join-Path $RepoRoot "package.json") | ConvertFrom-Json
 $Version = $PkgJson.version
 $MsixVersion = "$Version.0"
 
-# Locate Windows SDK makeappx.exe
+# Locate Windows SDK makeappx.exe and makepri.exe
 $MakeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "makeappx.exe" -Recurse -ErrorAction SilentlyContinue |
   Where-Object { $_.FullName -like "*\x64\makeappx.exe" } |
   Sort-Object FullName -Descending |
@@ -40,6 +41,7 @@ $MakeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "
 if (-not $MakeAppx) {
   throw "makeappx.exe not found in Windows Kits. Install the Windows 10/11 SDK."
 }
+$MakePri = Join-Path (Split-Path -Parent $MakeAppx) "makepri.exe"
 
 # Verify llama-server runtime directory exists
 if (-not (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
@@ -48,13 +50,13 @@ if (-not (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
 
 # Build Store binary (`npx tauri build --no-bundle --features store` embeds dist/ and disables GitHub self-updater)
 if (-not $SkipBuild) {
-  & "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -SkipAutomaticLocation | Out-Null
-  if (-not $env:CARGO_TARGET_DIR) {
-    $env:CARGO_TARGET_DIR = "Z:/Projects/Whisper/b"
+  $VsDevShell = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1"
+  if (Test-Path $VsDevShell) {
+    & $VsDevShell -Arch amd64 -SkipAutomaticLocation | Out-Null
   }
   Push-Location $RepoRoot
   try {
-    npx tauri build --no-bundle --features store
+    & npx.cmd tauri build --no-bundle --features store
     if ($LASTEXITCODE -ne 0) {
       throw "tauri build failed with exit code $LASTEXITCODE"
     }
@@ -102,7 +104,7 @@ if (-not (Test-Path (Join-Path $StageLlama "llama-server.exe"))) {
   throw "Failed to stage llama-server.exe"
 }
 
-# 3. Visual tile assets
+# 3. Visual tile assets (base + scale-200 high-DPI + unplated taskbar/Start target sizes)
 $IconsDir = Join-Path $CargoDir "icons"
 $RequiredAssets = @(
   "StoreLogo.png",
@@ -116,6 +118,41 @@ foreach ($a in $RequiredAssets) {
   Copy-Item -LiteralPath $src -Destination (Join-Path $AssetsDir $a) -Force
 }
 
+$MasterIcon = Join-Path $IconsDir "icon.png"
+if ((Test-Path $MasterIcon) -and (Test-Path $MakePri)) {
+  Add-Type -AssemblyName System.Drawing
+  $srcImg = [System.Drawing.Image]::FromFile($MasterIcon)
+  try {
+    $saveResized = {
+      param([string]$Name, [int]$Px)
+      $bmp = New-Object System.Drawing.Bitmap($Px, $Px, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+      $g = [System.Drawing.Graphics]::FromImage($bmp)
+      try {
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $g.Clear([System.Drawing.Color]::Transparent)
+        $g.DrawImage($srcImg, 0, 0, $Px, $Px)
+        $bmp.Save((Join-Path $AssetsDir $Name), [System.Drawing.Imaging.ImageFormat]::Png)
+      } finally {
+        $g.Dispose()
+        $bmp.Dispose()
+      }
+    }
+    # High-DPI (200%) visual assets + crisp unplated taskbar/Start icons
+    & $saveResized "StoreLogo.scale-200.png" 100
+    & $saveResized "Square44x44Logo.scale-200.png" 88
+    & $saveResized "Square71x71Logo.scale-200.png" 142
+    & $saveResized "Square150x150Logo.scale-200.png" 300
+    foreach ($sz in @(16, 24, 32, 48, 256)) {
+      & $saveResized "Square44x44Logo.targetsize-$sz.png" $sz
+      & $saveResized "Square44x44Logo.targetsize-${sz}_altform-unplated.png" $sz
+    }
+  } finally {
+    $srcImg.Dispose()
+  }
+}
+
 # 4. Generate AppxManifest.xml
 $Template = Get-Content -Raw (Join-Path $RepoRoot "store\AppxManifest.template.xml")
 $Manifest = $Template `
@@ -123,11 +160,25 @@ $Manifest = $Template `
   -replace "__PUBLISHER__", $Publisher `
   -replace "__PUBLISHER_DISPLAY_NAME__", $PublisherDisplayName `
   -replace "__VERSION__", $MsixVersion
+$ManifestPath = Join-Path $StageDir "AppxManifest.xml"
 [System.IO.File]::WriteAllText(
-  (Join-Path $StageDir "AppxManifest.xml"),
+  $ManifestPath,
   $Manifest,
   [System.Text.UTF8Encoding]::new($false)
 )
+
+# 4b. Generate a single unified resources.pri (no split scale PRI files for single-MSIX Store packages)
+if (Test-Path $MakePri) {
+  $PriCfg = Join-Path $env:TEMP "seda-priconfig-$Version.xml"
+  & $MakePri createconfig /cf $PriCfg /dq en-US /o | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed with exit code $LASTEXITCODE" }
+  # Strip <packaging> autoResourcePackage splits so all scale/targetsize variants stay in one resources.pri
+  $cfgXml = [System.IO.File]::ReadAllText($PriCfg) -replace '(?s)<packaging>.*?</packaging>', ''
+  [System.IO.File]::WriteAllText($PriCfg, $cfgXml, [System.Text.UTF8Encoding]::new($false))
+  & $MakePri new /pr $StageDir /cf $PriCfg /mn $ManifestPath /of (Join-Path $StageDir "resources.pri") /o | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "makepri new failed with exit code $LASTEXITCODE" }
+  Remove-Item -Force -ErrorAction SilentlyContinue $PriCfg
+}
 
 # 5. Pack MSIX
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

@@ -345,6 +345,11 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
       </div>
 
       <div className="mdoc-body">
+        {splitting && (
+          <div className="writing" style={{ marginBottom: 14 }}>
+            <span className="sweep-bar" />Analyzing transcript to separate calls…
+          </div>
+        )}
         {tab === "notes" && (editing
           ? <textarea className="notes-edit" dir="auto" aria-label="Notes" value={draft} onChange={(e) => setDraft(e.target.value)} />
           : writing ? <div className="writing"><span className="sweep-bar" />{rewriting ? <>Rewriting the notes as <span dir="auto">{rewriting}</span>…</> : "Reading the transcript — about a minute per half hour."}</div>
@@ -364,6 +369,8 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
 /** While recording: a notepad as the page, a small recording chip, the live transcript docked below. */
 function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; stop: () => void; busy: boolean; me: string; setTemplate: (t: string) => void; go: Go }) {
   const [mine, setMine] = useState(st.my_notes);
+  const mineDirty = useRef(false);
+  const mineRef = useRef(st.my_notes);
   const [showAll, setShowAll] = useState(false);
   // When this session started (a resumed meeting's clock includes the earlier part).
   const [startedAt] = useState(() => (st.resuming ? Date.now() : Date.now() - st.secs * 1000));
@@ -372,6 +379,18 @@ function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; s
   const pad = useRef<HTMLTextAreaElement>(null);
   const templates = useTemplates();
   const chip = usePopover();
+  // Sync notepad if status arrives after mount (e.g. Resume) before the user types.
+  useEffect(() => {
+    if (!mineDirty.current && st.my_notes && st.my_notes !== mineRef.current) {
+      mineRef.current = st.my_notes;
+      setMine(st.my_notes);
+    }
+  }, [st.my_notes]);
+  // Flush pending keystrokes if the user navigates away while still recording.
+  useEffect(() => () => {
+    clearTimeout(timer.current);
+    if (mineDirty.current) api.meetingSetMyNotes(mineRef.current).catch(() => {});
+  }, []);
   // "/" at the start of a line opens the template list from the dock; `at` is where it was typed.
   const at = useRef(0);
   // After the render that closes the menu (and, on Esc, puts the "/" back).
@@ -383,6 +402,8 @@ function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; s
     focusPad(pos + 1);
   });
   const change = (v: string) => {
+    mineDirty.current = true;
+    mineRef.current = v;
     setMine(v);
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => api.meetingSetMyNotes(v), 400);
@@ -472,9 +493,15 @@ const localMatch = (m: Meeting, words: string[]) => {
 /** A snippet is cut from the stored text: drop the bold marks so "**Send it**" reads as "Send it". */
 const plain = (s: string) => s.replace(/\*\*/g, "");
 
-export default function Meetings({ me, go }: { me: string; go: Go }) {
+export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { me: string; go: Go; initialOpenId?: number | null; onOpenedHandled?: () => void }) {
   const [list, setList] = useState<Meeting[]>([]);
-  const [openId, setOpenId] = useState<number | null>(null);
+  const [openId, setOpenId] = useState<number | null>(initialOpenId ?? null);
+  useEffect(() => {
+    if (initialOpenId != null) {
+      setOpenId(initialOpenId);
+      onOpenedHandled?.();
+    }
+  }, [initialOpenId]); // eslint-disable-line react-hooks/exhaustive-deps
   const [st, setSt] = useState<MeetingStatus>(IDLE);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -531,11 +558,16 @@ export default function Meetings({ me, go }: { me: string; go: Go }) {
   };
   const stop = async () => {
     setBusy(true);
-    const id = await api.meetingStop();
-    setBusy(false);
-    setSt(IDLE);
-    loadList();
-    if (id) { setAskReopen(false); setOpenId(id); }
+    try {
+      const id = await api.meetingStop();
+      setSt(IDLE);
+      loadList();
+      if (id) { setAskReopen(false); setOpenId(id); }
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
   };
   const open = (id: number) => { setAskReopen(false); setOpenId(id); };
   const openCited = (id: number) => { setAskReopen(true); setOpenId(id); };

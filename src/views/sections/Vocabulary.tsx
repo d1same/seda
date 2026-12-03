@@ -37,7 +37,7 @@ export default function Vocabulary() {
       <div className="add-row">
         <input className="field" dir="auto" placeholder="e.g. Alex Morgan, Jira, Kubernetes, staging" value={term}
           onChange={(e) => setTerm(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addTerm()} />
-        <button className="btn primary" onClick={addTerm}>Add</button>
+        <button className="btn primary" disabled={!term.trim()} onClick={addTerm}>Add</button>
       </div>
       <div className="chips">
         {terms.map((t) => (
@@ -56,13 +56,14 @@ export default function Vocabulary() {
 
       <div className="group-label">Learned fixes</div>
       <p className="muted" style={{ margin: "10px 0 0", fontSize: 13 }}>
-        Always replace one phrase with another. Seda adds these automatically when you correct a dictation in History.
+        Case-insensitive replacements that also guide speech recognition and writing cleanup. Seda learns these safely when you correct dictations in History or fix names in meeting notes.
       </p>
       <div className="add-row">
-        <input className="field" dir="auto" placeholder="When it writes…" value={wrong} onChange={(e) => setWrong(e.target.value)} />
+        <input className="field" dir="auto" placeholder="When it writes…" value={wrong} onChange={(e) => setWrong(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && addFix()} />
         <input className="field" dir="auto" placeholder="…write this instead" value={right} onChange={(e) => setRight(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && addFix()} />
-        <button className="btn primary" onClick={addFix}>Add</button>
+        <button className="btn primary" disabled={!wrong.trim() || !right.trim()} onClick={addFix}>Add</button>
       </div>
       <table className="fix-table">
         <tbody>

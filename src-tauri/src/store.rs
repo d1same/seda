@@ -76,10 +76,12 @@ impl Store {
     /// Migrates the database to the current schema. Every step is idempotent, so a 0.3.0 database
     /// opens too; a failure to create the search index is logged and never fails the open.
     pub fn from_connection(conn: Connection) -> anyhow::Result<Self> {
+        // WAL lets meeting checkpoints, dictations, and UI reads run concurrently without stalling.
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         // Deleted dictations and meetings are overwritten in the file, not just unlinked.
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
         // A meeting checkpoint and a dictation may write at the same moment: wait, don't drop one.
-        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS history(
                 id INTEGER PRIMARY KEY, ts TEXT NOT NULL, app TEXT, style TEXT, raw TEXT, cleaned TEXT,
@@ -142,18 +144,20 @@ impl Store {
 
     pub fn history(&self, limit: i64) -> Vec<HistoryItem> {
         let c = self.conn.lock();
-        let mut st = c
-            .prepare("SELECT id,ts,app,style,raw,cleaned,corrected,audio,secs,asr_ms,llm_ms FROM history ORDER BY id DESC LIMIT ?")
-            .unwrap();
-        st.query_map([limit], |r| {
+        let Ok(mut st) = c.prepare(
+            "SELECT id,ts,app,style,raw,cleaned,corrected,audio,secs,asr_ms,llm_ms FROM history ORDER BY id DESC LIMIT ?",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([limit], |r| {
             Ok(HistoryItem {
                 id: r.get(0)?, ts: r.get(1)?, app: r.get(2)?, style: r.get(3)?, raw: r.get(4)?, cleaned: r.get(5)?,
                 corrected: r.get(6)?, audio: r.get(7)?, secs: r.get(8)?, asr_ms: r.get(9)?, llm_ms: r.get(10)?,
             })
-        })
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
 
     pub fn delete_history(&self, id: i64) {
@@ -164,12 +168,42 @@ impl Store {
         let _ = c.execute("DELETE FROM history WHERE id=?", [id]);
     }
 
-    /// Save the user's corrected text and learn word-level substitutions from it.
+    /// Save the user's corrected text and learn safe word-level mishearings from it.
     pub fn correct(&self, id: i64, text: &str) -> Vec<(String, String)> {
         let c = self.conn.lock();
-        let before: String = c.query_row("SELECT cleaned FROM history WHERE id=?", [id], |r| r.get(0)).unwrap_or_default();
+        let before: String = c.query_row("SELECT COALESCE(corrected, cleaned) FROM history WHERE id=?", [id], |r| r.get(0)).unwrap_or_default();
         let _ = c.execute("UPDATE history SET corrected=? WHERE id=?", params![text, id]);
         let learned = diff_substitutions(&before, text);
+        for (w, r) in &learned {
+            let _ = c.execute(
+                "INSERT INTO fixes(wrong,right,hits) VALUES(?,?,0) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right",
+                params![w, r],
+            );
+        }
+        learned
+    }
+
+    /// Learn high-confidence proper-noun, acronym, or cross-script spelling fixes when a user edits
+    /// meeting notes. Capped and strict so ordinary note rewriting never creates unwanted rules.
+    pub fn learn_from_meeting_edit(&self, before: &str, after: &str) -> Vec<(String, String)> {
+        if before.trim().is_empty() || after.trim().is_empty() || before == after {
+            return Vec::new();
+        }
+        let mut learned: Vec<(String, String)> = diff_substitutions(before, after)
+            .into_iter()
+            .filter(|(w, r)| {
+                w.split_whitespace().count() <= 2
+                    && r.split_whitespace().count() <= 2
+                    && (looks_like_name_or_term(r) || is_cross_script(w, r))
+            })
+            .take(5)
+            .collect();
+        learned.sort();
+        learned.dedup();
+        if learned.is_empty() {
+            return learned;
+        }
+        let c = self.conn.lock();
         for (w, r) in &learned {
             let _ = c.execute(
                 "INSERT INTO fixes(wrong,right,hits) VALUES(?,?,0) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right",
@@ -206,8 +240,13 @@ impl Store {
     /// Meetings still marked as recording, with the seconds since their last checkpoint.
     pub fn live_meetings(&self) -> Vec<(i64, i64)> {
         let c = self.conn.lock();
-        let mut st = c.prepare("SELECT id, strftime('%s','now') - live FROM meetings WHERE live > 0").unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
+        let Ok(mut st) = c.prepare("SELECT id, strftime('%s','now') - live FROM meetings WHERE live > 0") else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
 
     pub fn update_my_notes(&self, id: i64, my_notes: &str) {
@@ -270,18 +309,20 @@ impl Store {
     /// Newest first. The list leaves out transcript and notes (they can be long).
     pub fn meetings(&self) -> Vec<Meeting> {
         let c = self.conn.lock();
-        let mut st = c
-            .prepare("SELECT id,ts,secs,title,COALESCE(people,''),COALESCE(cal,''),COALESCE(template,'') FROM meetings WHERE COALESCE(live,0)=0 ORDER BY id DESC")
-            .unwrap();
-        st.query_map([], |r| {
+        let Ok(mut st) = c.prepare(
+            "SELECT id,ts,secs,title,COALESCE(people,''),COALESCE(cal,''),COALESCE(template,'') FROM meetings WHERE COALESCE(live,0)=0 ORDER BY id DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| {
             Ok(Meeting {
                 id: r.get(0)?, ts: r.get(1)?, secs: r.get(2)?, title: r.get(3)?, transcript: String::new(), notes: String::new(),
                 my_notes: String::new(), chat: String::new(), parts: String::new(), people: r.get(4)?, cal: r.get(5)?, template: r.get(6)?,
             })
-        })
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
 
     pub fn meeting(&self, id: i64) -> Option<Meeting> {
@@ -339,8 +380,13 @@ impl Store {
             if let Err(e) = c.execute("INSERT INTO meeting_fts(meeting_fts) VALUES('delete-all')", []) {
                 return self.fts_failed("backfill", e);
             }
-            let mut st = c.prepare("SELECT id FROM meetings ORDER BY id").unwrap();
-            st.query_map([], |r| r.get(0)).unwrap().filter_map(Result::ok).collect()
+            let Ok(mut st) = c.prepare("SELECT id FROM meetings ORDER BY id") else {
+                return;
+            };
+            let Ok(rows) = st.query_map([], |r| r.get(0)) else {
+                return;
+            };
+            rows.filter_map(Result::ok).collect()
         };
         for batch in ids.chunks(5) {
             let c = self.conn.lock();
@@ -402,47 +448,124 @@ impl Store {
 
     pub fn vocab(&self) -> Vec<String> {
         let c = self.conn.lock();
-        let mut st = c.prepare("SELECT term FROM vocab ORDER BY term").unwrap();
-        st.query_map([], |r| r.get(0)).unwrap().filter_map(Result::ok).collect()
+        let Ok(mut st) = c.prepare("SELECT term FROM vocab ORDER BY term") else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| r.get(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
     pub fn add_vocab(&self, term: &str) {
-        let _ = self.conn.lock().execute("INSERT OR IGNORE INTO vocab(term) VALUES(?)", [term.trim()]);
+        let term = term.trim();
+        if !term.is_empty() {
+            let _ = self.conn.lock().execute("INSERT OR IGNORE INTO vocab(term) VALUES(?)", [term]);
+        }
     }
     pub fn remove_vocab(&self, term: &str) {
         let _ = self.conn.lock().execute("DELETE FROM vocab WHERE term=?", [term]);
     }
 
-    pub fn fixes(&self) -> Vec<Fix> {
+    /// Top learned right-hand terms from `fixes` to bias Whisper's initial_prompt toward the user's
+    /// real names, jargon, and spelling preferences.
+    pub fn learned_terms(&self, limit: usize) -> Vec<String> {
         let c = self.conn.lock();
-        let mut st = c.prepare("SELECT wrong,right,hits FROM fixes ORDER BY hits DESC, wrong").unwrap();
-        st.query_map([], |r| Ok(Fix { wrong: r.get(0)?, right: r.get(1)?, hits: r.get(2)? }))
-            .unwrap()
-            .filter_map(Result::ok)
+        let Ok(mut st) = c.prepare("SELECT right FROM fixes ORDER BY hits DESC, rowid DESC LIMIT ?") else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([limit as i64], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok)
+            .filter(|t| {
+                let trimmed = t.trim();
+                trimmed.chars().count() >= 2 && trimmed.split_whitespace().count() <= 3
+            })
             .collect()
     }
+
+    /// Distinct attendee names from recent meetings so Whisper recognizes recurring coworkers.
+    pub fn recent_people(&self, limit: usize) -> Vec<String> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare(
+            "SELECT COALESCE(people,'') FROM meetings WHERE COALESCE(people,'')<>'' ORDER BY id DESC LIMIT 20",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows.filter_map(Result::ok) {
+            for name in row.split(" | ").map(str::trim).filter(|n| n.chars().count() >= 2) {
+                let key = name.to_lowercase();
+                if seen.insert(key) {
+                    out.push(name.to_string());
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Most-used learned (wrong, right) pairs so the LLM cleanup step knows user-specific accent corrections.
+    pub fn top_fixes(&self, limit: usize) -> Vec<(String, String)> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare("SELECT wrong, right FROM fixes ORDER BY hits DESC, rowid DESC LIMIT ?") else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn fixes(&self) -> Vec<Fix> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare("SELECT wrong,right,hits FROM fixes ORDER BY hits DESC, wrong") else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| Ok(Fix { wrong: r.get(0)?, right: r.get(1)?, hits: r.get(2)? })) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
     pub fn add_fix(&self, wrong: &str, right: &str) {
+        let (w, r) = (wrong.trim(), right.trim());
+        if w.is_empty() || r.is_empty() {
+            return;
+        }
         let _ = self.conn.lock().execute(
             "INSERT INTO fixes(wrong,right,hits) VALUES(?,?,0) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right",
-            params![wrong.trim(), right.trim()],
+            params![w, r],
         );
     }
     pub fn remove_fix(&self, wrong: &str) {
         let _ = self.conn.lock().execute("DELETE FROM fixes WHERE wrong=?", [wrong]);
     }
 
-    /// Replace every learned wrong→right phrase (whole words only) and count the hits.
+    /// Replace every learned wrong→right phrase in a single longest-first, case-insensitive pass
+    /// (never cascading) and record hit counts once.
     pub fn apply_fixes(&self, text: &str) -> String {
         let fixes = self.fixes();
-        let mut out = text.to_string();
-        let c = self.conn.lock();
-        for f in fixes {
-            let (next, n) = replace_words(&out, &f.wrong, &f.right);
-            if n > 0 {
-                out = next;
-                let _ = c.execute("UPDATE fixes SET hits=hits+? WHERE wrong=?", params![n as i64, f.wrong]);
+        let (out, counts) = apply_fixes_single_pass(text, &fixes);
+        if !counts.is_empty() {
+            let c = self.conn.lock();
+            for (wrong, n) in counts {
+                let _ = c.execute("UPDATE fixes SET hits=hits+? WHERE wrong=?", params![n as i64, wrong]);
             }
         }
         out
+    }
+
+    /// Same single-pass replacement as `apply_fixes`, without incrementing DB hit counters (safe
+    /// to run on live preview chunks or a post-LLM polish pass).
+    pub fn apply_fixes_preview(&self, text: &str) -> String {
+        let fixes = self.fixes();
+        apply_fixes_single_pass(text, &fixes).0
     }
 
     pub fn training_stats(&self) -> TrainingStats {
@@ -487,37 +610,251 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '\u{200c}' || c == '\''
 }
 
-/// Whole-word, case-sensitive replacement that works for Persian and English.
-fn replace_words(text: &str, wrong: &str, right: &str) -> (String, usize) {
-    if wrong.is_empty() {
-        return (text.to_string(), 0);
+fn fold_fix_char(c: char) -> char {
+    match c {
+        '\u{064A}' | '\u{0649}' => '\u{06CC}',
+        '\u{0643}' => '\u{06A9}',
+        _ => c.to_lowercase().next().unwrap_or(c),
     }
-    let mut out = String::with_capacity(text.len());
-    let mut n = 0;
-    let mut i = 0;
-    while let Some(pos) = text[i..].find(wrong) {
-        let start = i + pos;
-        let end = start + wrong.len();
-        let before_ok = text[..start].chars().next_back().is_none_or(|c| !is_word_char(c));
-        let after_ok = text[end..].chars().next().is_none_or(|c| !is_word_char(c));
-        out.push_str(&text[i..start]);
-        if before_ok && after_ok {
-            out.push_str(right);
-            n += 1;
-        } else {
-            out.push_str(wrong);
+}
+
+fn preserve_case(orig_first: char, replacement: &str) -> String {
+    if orig_first.is_uppercase()
+        && !replacement.chars().any(char::is_uppercase)
+        && replacement.chars().next().is_some_and(char::is_lowercase)
+    {
+        let mut chars = replacement.chars();
+        if let Some(first) = chars.next() {
+            let mut s = first.to_uppercase().to_string();
+            s.push_str(chars.as_str());
+            return s;
         }
-        i = end;
     }
-    out.push_str(&text[i..]);
+    replacement.to_string()
+}
+
+/// Single-pass, longest-first, case-insensitive, Arabic/Persian `ك/ي` folded whole-word replacement.
+/// Never re-scans already-emitted replacements, preventing cascading / double-expansion bugs.
+fn apply_fixes_single_pass(text: &str, fixes: &[Fix]) -> (String, Vec<(String, usize)>) {
+    if text.is_empty() || fixes.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+    let mut prepared: Vec<(&Fix, Vec<char>)> = fixes
+        .iter()
+        .filter(|f| !f.wrong.trim().is_empty())
+        .map(|f| (f, f.wrong.chars().map(fold_fix_char).collect::<Vec<_>>()))
+        .collect();
+    prepared.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| b.0.hits.cmp(&a.0.hits)));
+
+    let chars: Vec<char> = text.chars().collect();
+    let folded: Vec<char> = chars.iter().map(|&c| fold_fix_char(c)).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut hits: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let before_ok = i == 0 || !is_word_char(chars[i - 1]);
+        let mut matched = false;
+        if before_ok {
+            for (f, wchars) in &prepared {
+                let wlen = wchars.len();
+                if i + wlen <= chars.len() && folded[i..i + wlen] == wchars[..] {
+                    let after_ok = i + wlen == chars.len() || !is_word_char(chars[i + wlen]);
+                    if after_ok {
+                        out.push_str(&preserve_case(chars[i], &f.right));
+                        *hits.entry(f.wrong.clone()).or_insert(0) += 1;
+                        i += wlen;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    let mut counts: Vec<(String, usize)> = hits.into_iter().collect();
+    counts.sort_by(|a, b| a.0.cmp(&b.0));
+    (out, counts)
+}
+
+/// Whole-word, case-insensitive single-rule helper (kept for targeted tests and callers).
+#[cfg(test)]
+fn replace_words(text: &str, wrong: &str, right: &str) -> (String, usize) {
+    let f = Fix { wrong: wrong.to_string(), right: right.to_string(), hits: 0 };
+    let (out, counts) = apply_fixes_single_pass(text, &[f]);
+    let n = counts.into_iter().map(|(_, c)| c).sum();
     (out, n)
 }
 
+/// Tokenize text into words, preserving internal dots and hyphens inside technical tokens like
+/// `Node.js`, `ASP.NET`, or `gpt-4o`, while stripping outer punctuation.
 fn words(s: &str) -> Vec<String> {
-    s.split(|c: char| !is_word_char(c)).filter(|w| !w.is_empty()).map(str::to_string).collect()
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let internal_join = (c == '.' || c == '-')
+            && !cur.is_empty()
+            && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
+        if is_word_char(c) || internal_join {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            let trimmed = cur.trim_matches(|ch: char| ch == '\'' || ch == '.' || ch == '-');
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        let trimmed = cur.trim_matches(|ch: char| ch == '\'' || ch == '.' || ch == '-');
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
-/// Word-level LCS diff; every replaced run of 1–3 words becomes a (wrong, right) pair.
+const LEARN_STOPWORDS: &[&str] = &[
+    "a", "an", "the", "to", "of", "in", "on", "at", "is", "are", "was", "were", "be", "been",
+    "and", "or", "but", "not", "for", "with", "this", "that", "it", "he", "she", "we", "they",
+    "you", "i", "my", "our", "your", "his", "her", "their", "do", "does", "did", "has", "have",
+    "had", "can", "will", "would", "could", "should", "from", "by", "as", "if", "so", "no", "yes",
+    "me", "us", "him", "them", "all", "one", "two", "new", "now", "get", "go", "up", "out", "just",
+    "like", "what", "when", "where", "who", "how", "why", "about", "into", "over", "also", "then",
+    "و", "در", "به", "از", "که", "را", "رو", "با", "این", "آن", "اون", "برای", "تا", "است", "هست",
+    "بود", "شد", "من", "ما", "تو", "شما", "او", "هم", "یا", "اما", "ولی", "یک", "هر", "همه",
+    "el", "la", "los", "las", "de", "del", "en", "que", "por", "para", "con", "un", "una",
+    "le", "les", "des", "du", "dans", "pour", "avec", "sur", "est", "une",
+    "der", "die", "das", "ein", "eine", "und", "oder", "mit", "von", "zu",
+    "في", "من", "على", "إلى", "عن", "مع", "هذا", "هذه",
+];
+
+fn script_bits(s: &str) -> u8 {
+    let mut bits = 0u8;
+    for c in s.chars() {
+        if c.is_ascii_alphabetic() {
+            bits |= 1;
+        } else if ('\u{0600}'..='\u{06FF}').contains(&c) {
+            bits |= 2;
+        } else if c.is_alphabetic() {
+            bits |= 4;
+        }
+    }
+    bits
+}
+
+fn is_cross_script(a: &str, b: &str) -> bool {
+    let (sa, sb) = (script_bits(a), script_bits(b));
+    sa != 0 && sb != 0 && sa != sb
+}
+
+fn looks_like_name_or_term(s: &str) -> bool {
+    let mut has_upper = false;
+    let mut has_tech = false;
+    for c in s.chars() {
+        if c.is_uppercase() {
+            has_upper = true;
+        }
+        if c.is_ascii_digit() || c == '.' || c == '-' || c == '_' {
+            has_tech = true;
+        }
+    }
+    has_upper || has_tech
+}
+
+fn levenshtein_sim(a: &str, b: &str) -> f32 {
+    let ac: Vec<char> = a.chars().filter(|c| !c.is_whitespace() && *c != '\u{200c}' && *c != '.' && *c != '-').map(fold_fix_char).collect();
+    let bc: Vec<char> = b.chars().filter(|c| !c.is_whitespace() && *c != '\u{200c}' && *c != '.' && *c != '-').map(fold_fix_char).collect();
+    let max_len = ac.len().max(bc.len());
+    if max_len == 0 {
+        return 1.0;
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut cur = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    1.0 - (prev[bc.len()] as f32 / max_len as f32)
+}
+
+/// Rough consonant skeleton so accent-driven phonetic substitutions ("bison"→"Python", "vork"→"work",
+/// "seeda"→"Seda") are recognized as mishearings while unrelated edits ("store"→"office") are rejected.
+fn phonetic_skeleton(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev = '\0';
+    for c in s.chars().flat_map(char::to_lowercase) {
+        let mapped = match c {
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'h' | ' ' | '.' | '-' | '\'' => continue,
+            'b' | 'p' => 'p',
+            'c' | 'k' | 'q' => 'k',
+            'd' | 't' => 't',
+            'f' | 'v' | 'w' => 'f',
+            'g' | 'j' => 'g',
+            's' | 'z' | 'x' => 's',
+            'm' | 'n' => 'n',
+            'l' | 'r' => 'r',
+            _ if c.is_alphanumeric() => fold_fix_char(c),
+            _ => continue,
+        };
+        if mapped != prev {
+            out.push(mapped);
+            prev = mapped;
+        }
+    }
+    out
+}
+
+fn should_auto_learn(wrong: &str, right: &str) -> bool {
+    let (w, r) = (wrong.trim(), right.trim());
+    if w.is_empty() || r.is_empty() || w == r {
+        return false;
+    }
+    let wl = w.to_lowercase();
+    let rl = r.to_lowercase();
+    let w_words: Vec<&str> = w.split_whitespace().collect();
+    let r_words: Vec<&str> = r.split_whitespace().collect();
+    // Never learn pure stopword rewrites ("a" → "the", "و" → "یا").
+    if w_words.len() == 1 && (LEARN_STOPWORDS.contains(&wl.as_str()) || (w.is_ascii() && w.chars().count() < 3)) {
+        return false;
+    }
+    if w_words.iter().all(|t| LEARN_STOPWORDS.contains(&t.to_lowercase().as_str())) {
+        return false;
+    }
+    // Reject pure word-expansion edits ("AI" → "AI assistant") that add words around an unchanged term.
+    if r_words.len() > w_words.len() && r_words.iter().any(|rw| rw.eq_ignore_ascii_case(w)) {
+        return false;
+    }
+    // Case-only fix ("seda" → "Seda", "postgres" → "PostgreSQL"): keep if target adds capitalization.
+    if wl == rl {
+        return looks_like_name_or_term(r);
+    }
+    // Cross-script fix (e.g. Persian phonetic spelling → English word or mixed): always valuable!
+    if is_cross_script(w, r) {
+        return true;
+    }
+    // High edit similarity (catches accents, compound splits like "node js"→"Node.js", typos).
+    let sim = levenshtein_sim(w, r);
+    if sim >= 0.44 {
+        return true;
+    }
+    // Phonetic skeleton similarity (catches heavy accent consonant shifts like "bison"→"Python").
+    let (pw, pr) = (phonetic_skeleton(w), phonetic_skeleton(r));
+    if pw.chars().count() >= 2 && pr.chars().count() >= 2 && levenshtein_sim(&pw, &pr) >= 0.60 {
+        return true;
+    }
+    false
+}
+
+/// Word-level LCS diff; every replaced run of 1–3 words that looks like an actual mishearing,
+/// accent substitution, or casing/script fix becomes a `(wrong, right)` pair.
 fn diff_substitutions(a: &str, b: &str) -> Vec<(String, String)> {
     let (a, b) = (words(a), words(b));
     let (n, m) = (a.len(), b.len());
@@ -532,7 +869,11 @@ fn diff_substitutions(a: &str, b: &str) -> Vec<(String, String)> {
     let (mut da, mut db): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
     let flush = |da: &mut Vec<&str>, db: &mut Vec<&str>, out: &mut Vec<(String, String)>| {
         if !da.is_empty() && !db.is_empty() && da.len() <= 3 && db.len() <= 3 {
-            out.push((da.join(" "), db.join(" ")));
+            let wrong = da.join(" ");
+            let right = db.join(" ");
+            if should_auto_learn(&wrong, &right) {
+                out.push((wrong, right));
+            }
         }
         da.clear();
         db.clear();
@@ -688,5 +1029,58 @@ mod tests {
     #[test]
     fn replaces_whole_words_only() {
         assert_eq!(replace_words("cat category cat.", "cat", "dog"), ("dog category dog.".to_string(), 2));
+        // Case-insensitive + preserves sentence-initial capitalization & brand casing.
+        assert_eq!(replace_words("Cat and cat", "cat", "dog"), ("Dog and dog".to_string(), 2));
+        assert_eq!(replace_words("use iphone with seda", "iphone", "iPhone"), ("use iPhone with seda".to_string(), 1));
+    }
+
+    #[test]
+    fn self_learning_filters_poison_and_keeps_accents() {
+        // Rejects stopwords & unrelated everyday rephrasing.
+        assert!(diff_substitutions("I went to a store", "I went to the office").is_empty());
+        assert!(diff_substitutions("Use AI for notes", "Use AI assistant for notes").is_empty());
+        // Learns accented mishearings, compound technical names, and brand casing.
+        assert_eq!(
+            diff_substitutions("We run node js on post gress", "We run Node.js on Postgres"),
+            vec![("node js".to_string(), "Node.js".to_string()), ("post gress".to_string(), "Postgres".to_string())]
+        );
+        assert_eq!(
+            diff_substitutions("Write it in bison please", "Write it in Python please"),
+            vec![("bison".to_string(), "Python".to_string())]
+        );
+        assert_eq!(
+            diff_substitutions("open seda today", "open Seda today"),
+            vec![("seda".to_string(), "Seda".to_string())]
+        );
+    }
+
+    #[test]
+    fn single_pass_fixes_longest_first_without_cascading() {
+        let store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        store.add_fix("AI", "AI assistant");
+        store.add_fix("node", "Node");
+        store.add_fix("node js", "Node.js");
+        assert_eq!(store.apply_fixes("We use NODE JS with ai."), "We use Node.js with AI assistant.");
+        // Preview mode doesn't inflate hit counters.
+        let before_hits = store.fixes().into_iter().find(|f| f.wrong == "AI").unwrap().hits;
+        assert_eq!(before_hits, 1);
+        assert_eq!(store.apply_fixes_preview("ai works"), "AI assistant works");
+        let after_hits = store.fixes().into_iter().find(|f| f.wrong == "AI").unwrap().hits;
+        assert_eq!(after_hits, 1);
+    }
+
+    #[test]
+    fn cjk_meeting_search_works() {
+        let store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let id = store.begin_meeting("2026-11-12T10:00:00+09:00");
+        let t = segs(&[("Them", "明日の会議予算について確認しましょう")]);
+        store.update_meeting_recording(id, 120.0, &t, "");
+        store.set_meeting_live(id, false);
+        store.set_meeting_notes(id, "予算会議", "## 決定事項\n- 来週リリース");
+        assert_eq!(find(&store, "予算"), vec![id]);
+        assert_eq!(find(&store, "会議"), vec![id]);
+        assert_eq!(find(&store, "リリース"), vec![id]);
+        let snip = crate::search::snippet("明日の会議予算について確認しましょう", &crate::search::terms("会議")).unwrap();
+        assert_eq!(snip[1], "会議");
     }
 }

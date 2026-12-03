@@ -38,7 +38,7 @@ pub fn hardware() -> Hardware {
     let ram_gb = if unsafe { GetPhysicallyInstalledSystemMemory(&mut installed_kb) }.is_ok() && installed_kb > 0 {
         installed_kb as f32 / (1024.0 * 1024.0)
     } else {
-        unsafe { GlobalMemoryStatusEx(&mut ms) }.map(|_| ms.ullTotalPhys as f32 / 1e9).unwrap_or(0.0)
+        unsafe { GlobalMemoryStatusEx(&mut ms) }.map(|_| ms.ullTotalPhys as f32 / (1024.0 * 1024.0 * 1024.0)).unwrap_or(0.0)
     };
 
     // Pick the adapter with the most dedicated memory, ignoring software renderers.
@@ -239,7 +239,11 @@ pub fn reconcile(s: &mut crate::settings::Settings) -> bool {
             s.whisper_model = String::new();
         }
     }
-    if !exists(&s.llm_server) {
+    if let Some(bundled) = bundled_server() {
+        // Always prefer the MSIX-bundled llama-server when present so Store upgrades never point
+        // at an older sideloaded engine in SedaModels.
+        s.llm_server = bundled.to_string_lossy().into_owned();
+    } else if !exists(&s.llm_server) {
         if let Some(p) = existing(&SERVER) {
             s.llm_server = p.to_string_lossy().into_owned();
         }
@@ -310,6 +314,9 @@ pub fn download_missing(pack: &str, language: &str, progress: &dyn Fn(&str, u64,
         if existing(it).is_some() {
             continue;
         }
+        if cfg!(feature = "store") && it.id == "server" {
+            bail!("AI engine binary is missing from this Microsoft Store installation — repair or reinstall Seda");
+        }
         if it.url.is_empty() {
             bail!("{} has no download source", it.name);
         }
@@ -334,9 +341,10 @@ pub fn download_missing(pack: &str, language: &str, progress: &dyn Fn(&str, u64,
 
 fn fetch_and_verify(url: &str, dest: &Path, expected_sha256: &str, progress: &dyn Fn(u64, u64)) -> Result<()> {
     let part = dest.with_file_name(format!("{}.part", dest.file_name().unwrap().to_string_lossy()));
-    let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
         .timeout(None)
         .user_agent("Seda/0.4")
         .build()?;
@@ -344,7 +352,20 @@ fn fetch_and_verify(url: &str, dest: &Path, expected_sha256: &str, progress: &dy
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-")); // resume
     }
-    let mut resp = req.send()?.error_for_status()?;
+    let mut resp = req.send()?;
+    // If a prior download finished writing all bytes to `.part` before crashing/restarting, the
+    // server answers 416 Range Not Satisfiable: verify the complete `.part` or restart cleanly.
+    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
+        if verify(&part, expected_sha256).is_ok() {
+            progress(have, have);
+            std::fs::rename(&part, dest)?;
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&part);
+        have = 0;
+        resp = client.get(url).send()?;
+    }
+    let mut resp = resp.error_for_status()?;
     let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
     let mut done = if resumed { have } else { 0 };
     let total = done + resp.content_length().unwrap_or(0);

@@ -51,7 +51,15 @@ export type Snippet = { say: string; paste: string };
 export type CallApp = { id: string; name: string; installed: boolean };
 export type UpdateInfo = { version: string; notes: string };
 
-export type Status = { asr: string; asr_error: string | null; llm: string; llm_error: string | null };
+export type Status = {
+  asr: string;
+  asr_error: string | null;
+  asr_model?: string;
+  asr_gpu?: boolean | null;
+  llm: string;
+  llm_error: string | null;
+  llm_model?: string;
+};
 
 export type HistoryItem = {
   id: number; ts: string; app: string; style: string; raw: string; cleaned: string;

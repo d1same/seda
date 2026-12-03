@@ -30,7 +30,19 @@ export function Row({ title, help, children, top }: { title: string; help?: Reac
 
 export function ToggleRow({ title, help, on, onChange }: { title: string; help?: ReactNode; on: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div className="row toggle-row" onClick={() => onChange(!on)} role="switch" aria-checked={on}>
+    <div
+      className="row toggle-row"
+      tabIndex={0}
+      onClick={() => onChange(!on)}
+      onKeyDown={(e) => {
+        if (e.key === " " || e.key === "Enter") {
+          e.preventDefault();
+          onChange(!on);
+        }
+      }}
+      role="switch"
+      aria-checked={on}
+    >
       <div>
         <h3>{title}</h3>
         {help && <p className="help">{help}</p>}

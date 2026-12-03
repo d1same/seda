@@ -17,11 +17,12 @@ Both Windows and Android share matching versions on the **[Latest Release](https
 
 ### Windows
 - **Dictation anywhere.** Hold or tap a shortcut (any key or mouse button) and talk. Words appear live and paste right at your cursor. Say *"no wait…"* and Seda keeps only your final thought.
-- **Auto-detect & multilingual.** Automatically detects 99+ languages, or lock to English or a second language (with a dedicated Persian + English model).
+- **Auto-detect & 99+ languages.** Automatically detects 99+ languages or picks from 23 direct languages (plus a dedicated fine-tuned Persian + English model), with audio normalization and GPU beam-search rescue for diverse accents and quiet microphones.
+- **Self-learning as you go.** Fix a misheard word in History or a name in meeting notes and Seda learns it safely — feeding your vocabulary, learned fixes, and recent attendees directly back into speech recognition and writing cleanup.
 - **Local writing cleanup.** Optional on-device punctuation, cleanup, and app-aware formatting (email layout in Outlook/Gmail, bullets in issue trackers, casual in chat).
 - **Fix selected text.** Select text anywhere and press a shortcut to fix grammar, rewrite tone, shorten, or translate locally.
 - **Snippets & personal vocabulary.** Add custom spoken shortcuts (like *"my email"*) and names or terms Seda should always spell right.
-- **Bot-free meeting notes.** Captures your mic and system audio locally, detects calls in Teams, Zoom, Meet, and more, writes structured notes with decisions and action items, and lets you search or ask questions across all meetings.
+- **Bot-free meeting notes (30+ call apps).** Automatically detects calls across Microsoft Teams, Zoom, Google Meet & browser calls, Webex, Slack, RingCentral, Amazon Chime, 8x8, Vonage, Dialpad, Aircall, Nextiva, 3CX, Cisco Jabber, Mitel, Avaya, Skype, SIP softphones, and more — capturing your mic and system audio locally with echo cancellation, structured notes, call splitting, and cited Q&A across all meetings.
 
 ### Android
 - **100% on-device call & meeting notes.** Runs ARM64-optimized `whisper.cpp` (FP16 + dotprod, with Fast 181 MB and Best accuracy 548 MB speech modes) + Silero VAD + on-demand `llama.cpp` directly on your phone, streaming transcript lines live as they finish with zero cloud upload.

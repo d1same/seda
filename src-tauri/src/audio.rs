@@ -67,11 +67,18 @@ impl Recording {
             if self.loopback {
                 b.fill_gap(self.started, self.rate);
             }
-            // Only whole output samples: the device samples left over stay for the next drain, so
-            // nothing is lost between drains and the mic and speaker tracks never drift apart.
-            let step = self.rate as f64 / RATE as f64;
-            let out = (b.data.len() as f64 / step) as usize;
-            let take = ((out as f64 * step).ceil() as usize).min(b.data.len());
+            // Only take whole exact resampling blocks when possible (e.g. 441 in = 160 out for 44.1 kHz,
+            // 3 in = 1 out for 48 kHz) so leftover device samples stay for the next drain and mic/speaker
+            // tracks never drift apart over long meetings.
+            let g = gcd(self.rate, RATE);
+            let block_in = (self.rate / g) as usize;
+            let take = if block_in > 0 && block_in <= 2048 {
+                (b.data.len() / block_in) * block_in
+            } else {
+                let step = self.rate as f64 / RATE as f64;
+                let out = (b.data.len() as f64 / step) as usize;
+                ((out as f64 * step).round() as usize).min(b.data.len())
+            };
             b.data.drain(..take).collect::<Vec<f32>>()
         };
         resample(&raw, self.rate, RATE)
@@ -129,11 +136,49 @@ pub fn silence_reason(samples: &[f32]) -> Option<&'static str> {
     if peak == 0.0 {
         // Exactly zero: Windows hands apps silence when "Let desktop apps access your microphone" is off.
         Some("Windows is blocking the mic: Settings → Privacy → Microphone → allow desktop apps")
-    } else if rms(samples) < 0.003 {
+    } else if peak < 0.004 && rms(samples) < 0.0015 {
         Some("Mic is almost silent — pick another microphone in Seda's Settings")
     } else {
         None
     }
+}
+
+/// Gently normalize quiet microphone / speaker audio before VAD and Whisper so soft-spoken voices,
+/// laptop mic arrays, and distant call participants transcribe accurately without clipping clicks.
+pub fn normalize_for_asr(samples: &[f32]) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    // Measure 50 ms window RMS values so a single mouse click or key tap doesn't mask quiet speech.
+    let win = (RATE as usize / 20).max(1);
+    let mut top1 = 0.0f32;
+    let mut top2 = 0.0f32;
+    for chunk in samples.chunks(win) {
+        let r = rms(chunk);
+        if r > top1 {
+            top2 = top1;
+            top1 = r;
+        } else if r > top2 {
+            top2 = r;
+        }
+    }
+    let speech_rms = if samples.len() >= win * 4 && top2 > 0.0 { top2 } else { top1 };
+    // Leave true silence / noise floor alone, and leave already-healthy audio untouched.
+    if speech_rms < 0.0025 || speech_rms >= 0.08 {
+        return samples.to_vec();
+    }
+    let gain = (0.12 / speech_rms).min(12.0);
+    samples
+        .iter()
+        .map(|&s| {
+            let y = s * gain;
+            if y.abs() > 0.95 {
+                y.signum() * (0.95 + 0.04 * ((y.abs() - 0.95) / 0.04).tanh())
+            } else {
+                y
+            }
+        })
+        .collect()
 }
 
 pub fn start(device: &str) -> Result<Recording> {
@@ -189,7 +234,13 @@ fn build_stream(name: &str, buf: Arc<Mutex<Buf>>, level: Arc<AtomicU32>) -> Resu
         device.name().unwrap_or_default(),
         config.sample_format()
     ));
-    let err = |e| eprintln!("audio stream error: {e}");
+    let err_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let err_label = if loopback { "system audio" } else { "mic" };
+    let err = move |e| {
+        if !err_logged.swap(true, Ordering::Relaxed) {
+            crate::log::log(format!("{err_label} stream error: {e}"));
+        }
+    };
 
     // Windows sends loopback audio only while something is playing. Fill the gaps with silence so
     // the track stays in step with the clock (and with the mic track).
@@ -243,6 +294,12 @@ fn build_stream(name: &str, buf: Arc<Mutex<Buf>>, level: Arc<AtomicU32>) -> Resu
             err,
             None,
         )?,
+        cpal::SampleFormat::I32 => device.build_input_stream(
+            &cfg,
+            move |d: &[i32], _: &_| push(to_mono(&mut d.iter().map(|s| *s as f32 / 2_147_483_648.0), d.len())),
+            err,
+            None,
+        )?,
         f => return Err(anyhow!("Unsupported microphone format {f:?}")),
     };
     stream.play()?;
@@ -265,6 +322,15 @@ pub fn load_wav(path: &str) -> Result<Vec<f32>> {
     Ok(resample(&mono, spec.sample_rate, RATE))
 }
 
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == 0 || to == 0 || input.is_empty() {
         return Vec::new();
@@ -273,7 +339,19 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
         return input.to_vec();
     }
     let ratio = from as f64 / to as f64;
-    let n = (input.len() as f64 / ratio) as usize;
+    let n = ((input.len() as u64 * to as u64) / from as u64) as usize;
+    if from < to {
+        // Linear interpolation when upsampling (e.g. 8 kHz Bluetooth HFP → 16 kHz) to avoid staircase noise.
+        return (0..n)
+            .map(|i| {
+                let pos = i as f64 * ratio;
+                let lo = (pos as usize).min(input.len() - 1);
+                let hi = (lo + 1).min(input.len() - 1);
+                let frac = (pos - lo as f64) as f32;
+                input[lo] * (1.0 - frac) + input[hi] * frac
+            })
+            .collect();
+    }
     // Average over the source span of each output sample (cheap anti-aliasing for downsampling).
     (0..n)
         .map(|i| {

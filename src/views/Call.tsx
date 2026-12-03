@@ -13,25 +13,31 @@ const LINGER: Record<string, number> = { detected: 45_000, recording: 5_000, end
 export default function Call() {
   const [card, setCard] = useState<Card>({ state: "hidden", app: "" });
   const [err, setErr] = useState("");
+  const [hovered, setHovered] = useState(false);
 
   useEffect(() => {
-    const un = on<Card>("call", setCard);
-    if (!inTauri) setTimeout(() => emitLocal("call", { state: "detected", app: "Microsoft Teams" }), 300);
+    const un = on<Card>("call", (next) => {
+      setErr("");
+      setCard(next);
+    });
+    if (!inTauri) setTimeout(() => emitLocal("call", { state: "detected", app: "Microsoft Teams call" }), 300);
     return un;
   }, []);
   useEffect(() => {
+    if (hovered) return;
     const ms = LINGER[card.state];
     if (!ms) return;
     const t = setTimeout(() => (card.state === "detected" ? api.callDismiss() : api.callHide()), ms);
     return () => clearTimeout(t);
-  }, [card]);
+  }, [card, hovered]);
 
   if (card.state === "hidden") return <div className="call-card" />;
-  // "Microsoft Teams" reads as "Teams" on a card this small.
-  const app = card.app.replace(/^Microsoft\s+/i, "").trim();
-  const via = app ? ` · ${app}` : "";
+  // "Microsoft Teams call" reads as "Teams call" on a card this small.
+  const phrase = card.app.replace(/^Microsoft\s+/i, "").trim();
+  const shortApp = phrase.replace(/\s+(call|meeting|huddle)$/i, "").trim();
+  const via = shortApp && shortApp.toLowerCase() !== "call" ? ` · ${shortApp}` : "";
   const text = {
-    detected: [app ? `${app} call started` : "Call started", "Take notes with Seda?"],
+    detected: [phrase ? `${phrase} started` : "Call started", "Take notes with Seda?"],
     starting: [`Starting notes${via}`, "Opening the microphone…"],
     recording: [`Taking notes${via}`, "Stops by itself when the call ends"],
     ended: ["Call ended", "Writing your notes…"],
@@ -52,7 +58,7 @@ export default function Call() {
   };
 
   return (
-    <div className={`call-card ${card.state}`}>
+    <div className={`call-card ${card.state}`} onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}>
       <Logo size={32} pulse={card.state === "recording" || card.state === "starting"} outline={false} />
       <div className="call-text">
         <b>{text[0]}</b>

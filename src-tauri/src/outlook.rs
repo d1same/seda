@@ -14,15 +14,18 @@ $ol = New-Object -ComObject Outlook.Application
 $ns = $ol.GetNamespace('MAPI')
 $cal = $ns.GetDefaultFolder(9)
 $items = $cal.Items
-$items.IncludeRecurrences = $true
 $items.Sort('[Start]')
+$items.IncludeRecurrences = $true
 $now = Get-Date
-$from = $now.AddHours(-8)
-$to = $now.AddHours(8)
+$from = $now.AddHours(-12)
+$to = $now.AddHours(12)
+$filter = "[End] >= '" + $from.ToString('g') + "' AND [Start] <= '" + $to.ToString('g') + "'"
+$window = $null
+try { $window = $items.Restrict($filter) } catch { $window = $items }
 $count = 0
-foreach ($item in $items) {
+foreach ($item in $window) {
   $count++
-  if ($count -gt 400) { break }
+  if ($count -gt 200) { break }
   try {
     if ($item.Start -gt $to) { break }
     if ($item.End -lt $from) { continue }

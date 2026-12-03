@@ -91,13 +91,15 @@ export default function Pill() {
   const phase = useRef(st.state);
 
   useEffect(() => {
-    const un1 = on<PillState>("pill", async (s) => {
+    const syncSounds = () => { api.getSettings().then((s) => { sounds.current = s.sounds; }).catch(() => {}); };
+    syncSounds();
+    const unSettings = on("settings-changed", syncSounds);
+    const un1 = on<PillState>("pill", (s) => {
       phase.current = s.state;
       if (s.state === "listening") {
         levels.current = new Array(BARS).fill(0);
         setSecs(0);
         setLive("");
-        sounds.current = (await api.getSettings().catch(() => null))?.sounds ?? true;
         if (sounds.current) blip([740, 1110], 0.04);
       } else if (s.state === "transcribing" && sounds.current) blip([880, 590], 0.04);
       else if (s.state === "done" && sounds.current) blip([1320], 0.025);
@@ -114,7 +116,7 @@ export default function Pill() {
       force((x) => x + 1);
     });
     const stopDemo = !inTauri && new URLSearchParams(location.search).get("demo") === "1" ? runDemo() : () => {};
-    return () => { un1(); unLive(); un2(); stopDemo(); };
+    return () => { unSettings(); un1(); unLive(); un2(); stopDemo(); };
   }, []);
 
   // Browser preview has no microphone, so the clock runs on its own after a click.
@@ -265,12 +267,12 @@ function IdleCircle({ listening, secs, onToggle }: { listening: boolean; secs: n
     el.style.top = `${d.top}px`;
   }
 
-  function up() {
+  function up(cancelled = false) {
     const d = drag.current;
     drag.current = null;
     if (!d) return;
     if (d.moved) {
-      swallowClick.current = true;
+      if (!cancelled) swallowClick.current = true;
       if (inTauri) d.chain.then(() => api.dotSave()).catch(() => {});
     }
   }
@@ -284,8 +286,8 @@ function IdleCircle({ listening, secs, onToggle }: { listening: boolean; secs: n
       aria-label={listening ? "Stop dictation" : "Start dictation. Drag to move."}
       onPointerDown={down}
       onPointerMove={move}
-      onPointerUp={up}
-      onPointerCancel={up}
+      onPointerUp={() => up(false)}
+      onPointerCancel={() => up(true)}
       onClick={() => {
         if (swallowClick.current) {
           swallowClick.current = false;

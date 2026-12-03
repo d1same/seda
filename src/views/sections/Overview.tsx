@@ -13,7 +13,7 @@ const greeting = () => {
   return h < 5 ? "Good evening" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
 };
 
-export default function Overview({ settings, status, go, open }: { settings: Settings; status: Status; go: (s: SectionId) => void; open: (item: HistoryItem) => void }) {
+export default function Overview({ settings, status, go, open, openMeeting, openSettingsAdvanced }: { settings: Settings; status: Status; go: (s: SectionId) => void; open: (item: HistoryItem) => void; openMeeting?: (id: number) => void; openSettingsAdvanced?: () => void }) {
   const startMeeting = async () => { await api.meetingStart().catch(() => {}); go("meetings"); };
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [meetings, setMeetings] = useState<Meeting[]>([]);
@@ -51,7 +51,7 @@ export default function Overview({ settings, status, go, open }: { settings: Set
       {problem && (
         <div className="notice err">
           <span>{problem}</span>
-          <span style={{ display: "flex", gap: 8 }}><button className="btn small" onClick={() => go("settings")}>Settings</button><CopyDiagnostics small /></span>
+          <span style={{ display: "flex", gap: 8 }}><button className="btn small" onClick={() => (openSettingsAdvanced ? openSettingsAdvanced() : go("settings"))}>Settings</button><CopyDiagnostics small /></span>
         </div>
       )}
 
@@ -86,7 +86,7 @@ export default function Overview({ settings, status, go, open }: { settings: Set
         {meetings.slice(0, 3).map((m) => {
           const writing = !m.title && !m.notes;
           return (
-            <button key={m.id} className="mrow" onClick={() => go("meetings")}>
+            <button key={m.id} className="mrow" onClick={() => (openMeeting ? openMeeting(m.id) : go("meetings"))}>
               {writing
                 ? <span className="ttl"><span className="writing-ttl"><span className="lamp busy" />Writing notes…</span></span>
                 : <span className="ttl" dir="auto">{m.title || m.cal || "Untitled meeting"}</span>}

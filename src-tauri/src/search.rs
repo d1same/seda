@@ -5,28 +5,53 @@ use chrono::{DateTime, Duration, Local};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-pub const SEARCH_VERSION: &str = "1";
+pub const SEARCH_VERSION: &str = "2";
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
 
 /// The search form of a text: lower case, Persian and Arabic letter forms unified, harakat and
-/// invisible marks removed, ZWNJ as a space, Persian and Arabic digits as 0-9.
+/// invisible marks removed, ZWNJ as a space, CJK characters separated so FTS5 unicode61 indexes
+/// Chinese and Japanese cleanly, Persian and Arabic digits as 0-9.
 pub fn fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    let mut prev_cjk = false;
     for c in s.chars() {
+        if is_cjk(c) {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push(c);
+            prev_cjk = true;
+            continue;
+        }
         match c {
             // ZWNJ: می‌کنم is indexed as می + کنم (this also works as a stemmer: تصمیم‌ها finds تصمیم).
-            '\u{200C}' => out.push(' '),
+            '\u{200C}' => {
+                out.push(' ');
+                prev_cjk = false;
+            }
             // Harakat, superscript alef, tatweel: unicode61 would split the word at them.
             '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{0640}' => {}
             // Invisible joiners and direction marks.
             '\u{200B}' | '\u{200D}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{00AD}' => {}
-            '\u{064A}' | '\u{0649}' | '\u{0626}' => out.push('\u{06CC}'),
-            '\u{0643}' => out.push('\u{06A9}'),
-            '\u{0629}' | '\u{06C0}' | '\u{06D5}' | '\u{06BE}' | '\u{06C1}' => out.push('\u{0647}'),
-            '\u{0623}' | '\u{0625}' | '\u{0671}' | '\u{0622}' => out.push('\u{0627}'),
-            '\u{0624}' => out.push('\u{0648}'),
-            '\u{06F0}'..='\u{06F9}' => out.push(char::from(b'0' + (c as u32 - 0x06F0) as u8)),
-            '\u{0660}'..='\u{0669}' => out.push(char::from(b'0' + (c as u32 - 0x0660) as u8)),
-            _ => out.extend(c.to_lowercase()),
+            other => {
+                if prev_cjk && !other.is_whitespace() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                prev_cjk = false;
+                match other {
+                    '\u{064A}' | '\u{0649}' | '\u{0626}' => out.push('\u{06CC}'),
+                    '\u{0643}' => out.push('\u{06A9}'),
+                    '\u{0629}' | '\u{06C0}' | '\u{06D5}' | '\u{06BE}' | '\u{06C1}' => out.push('\u{0647}'),
+                    '\u{0623}' | '\u{0625}' | '\u{0671}' | '\u{0622}' => out.push('\u{0627}'),
+                    '\u{0624}' => out.push('\u{0648}'),
+                    '\u{06F0}'..='\u{06F9}' => out.push(char::from(b'0' + (other as u32 - 0x06F0) as u8)),
+                    '\u{0660}'..='\u{0669}' => out.push(char::from(b'0' + (other as u32 - 0x0660) as u8)),
+                    _ => out.extend(other.to_lowercase()),
+                }
+            }
         }
     }
     out
@@ -72,27 +97,36 @@ const STOP_FA: &[&str] = &[
     "تو", "شما", "او", "هم", "یا", "اما", "ولی", "است", "هست", "بود", "شد", "شده", "کرد", "کردیم", "گفت", "گفتیم", "درباره", "مورد",
     "جلسه", "آیا", "هر", "همه", "یک",
 ];
+const STOP_MULTI: &[&str] = &[
+    // Spanish, French, German, Arabic common function words for Ask queries
+    "el", "la", "los", "las", "un", "una", "del", "que", "por", "para", "con", "sobre", "como", "fue", "son",
+    "le", "les", "des", "une", "dans", "pour", "avec", "sur", "est", "sont", "nous", "vous", "qui",
+    "der", "die", "das", "ein", "eine", "und", "oder", "mit", "von", "für", "über", "wie", "was", "wir",
+    "في", "من", "على", "إلى", "عن", "مع", "هذا", "هذه", "التي", "الذي", "ماذا", "متى", "أين", "كيف",
+];
 /// Not stopwords for search, but they carry no topic in a question to Ask ("What is still open
 /// this week?"): left out of `content_words` so such a question reads the recent meetings.
 const FILLER: &[&str] = &[
     "still", "yet", "again", "also", "just", "now", "left", "please", "ever", "so", "far", "up", "can", "could", "would", "should",
     "will", "need", "today", "yesterday", "week", "weeks", "month", "last", "past", "recent", "recently", "lately", "latest",
     "هنوز", "الان", "امروز", "دیروز", "هفته", "ماه", "پیش", "قبل", "گذشته", "اخیر", "اخیرا", "تازگی",
+    "hoy", "ayer", "semana", "mes", "aujourd'hui", "hier", "semaine", "mois", "heute", "gestern", "woche", "monat",
+    "اليوم", "أمس", "أسبوع", "شهر",
 ];
 const INTENT_NEXT: &[&str] = &[
     "agree", "agreed", "promise", "promised", "todo", "to-do", "task", "tasks", "action", "actions", "owe", "follow", "باید", "قول", "کار",
-    "وظیفه",
+    "وظیفه", "tareas", "pendientes", "tâches", "aufgaben", "مهام",
 ];
-const INTENT_DECISIONS: &[&str] = &["decide", "decided", "decision", "decisions", "تصمیم"];
-const INTENT_OPEN: &[&str] = &["open", "unresolved", "pending", "unanswered", "باز", "مانده"];
+const INTENT_DECISIONS: &[&str] = &["decide", "decided", "decision", "decisions", "تصمیم", "decisión", "décision", "entscheidung", "قرار"];
+const INTENT_OPEN: &[&str] = &["open", "unresolved", "pending", "unanswered", "باز", "مانده", "abierto", "ouvert", "offen", "مفتوح"];
 
 fn folded_set(lists: &[&[&str]]) -> HashSet<String> {
     lists.iter().flat_map(|l| l.iter()).map(|w| fold(w)).collect()
 }
 
-static STOPWORDS: LazyLock<HashSet<String>> = LazyLock::new(|| folded_set(&[STOP_EN, STOP_FA]));
+static STOPWORDS: LazyLock<HashSet<String>> = LazyLock::new(|| folded_set(&[STOP_EN, STOP_FA, STOP_MULTI]));
 static NOT_CONTENT: LazyLock<HashSet<String>> =
-    LazyLock::new(|| folded_set(&[STOP_EN, STOP_FA, FILLER, INTENT_NEXT, INTENT_DECISIONS, INTENT_OPEN]));
+    LazyLock::new(|| folded_set(&[STOP_EN, STOP_FA, STOP_MULTI, FILLER, INTENT_NEXT, INTENT_DECISIONS, INTENT_OPEN]));
 
 fn is_arabic_letter(c: char) -> bool {
     ('\u{0600}'..='\u{06FF}').contains(&c) && c.is_alphabetic()
@@ -207,9 +241,9 @@ fn query_terms(query: &str, mode: Mode) -> Vec<Vec<String>> {
         if mode == Mode::Any {
             alts = dedup(alts.into_iter().map(|a| if a.chars().all(|c| c.is_ascii_alphabetic()) { stem(&a) } else { a }).collect());
         }
-        // Nothing searchable left ("(", "-") or a 1-character word: dropped. An empty phrase in
+        // Nothing searchable left ("(", "-") or a 1-character non-CJK word: dropped. An empty phrase in
         // an AND would match nothing at all.
-        alts.retain(|a| alnum_count(a) >= 2);
+        alts.retain(|a| alnum_count(a) >= 2 || a.chars().any(is_cjk));
         if !alts.is_empty() {
             out.push(alts);
         }
@@ -226,10 +260,12 @@ pub fn match_expr(query: &str, mode: Mode) -> Option<String> {
             let quoted: Vec<String> = alts
                 .iter()
                 .map(|a| {
-                    let star = match mode {
-                        Mode::All => alnum_count(a) >= 2,
-                        Mode::Any => a.chars().count() >= 4,
-                    };
+                    let has_cjk = a.chars().any(is_cjk);
+                    let star = !has_cjk
+                        && match mode {
+                            Mode::All => alnum_count(a) >= 2,
+                            Mode::Any => a.chars().count() >= 4,
+                        };
                     format!("\"{a}\"{}", if star { "*" } else { "" })
                 })
                 .collect();
@@ -261,6 +297,20 @@ fn tail(s: &str, n: usize) -> String {
 pub fn snippet(line: &str, terms: &[String]) -> Option<[String; 3]> {
     if terms.is_empty() || line.trim().is_empty() {
         return None;
+    }
+    // CJK queries fold with spaces between characters ("会 議"): match directly against the raw line
+    // so the exact CJK substring is highlighted rather than a whole spaceless sentence.
+    for t in terms {
+        if t.chars().any(is_cjk) {
+            let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+            if !compact.is_empty() {
+                if let Some(pos) = line.find(&compact) {
+                    let end = pos + compact.len();
+                    let after: String = line[end..].chars().take(90).collect();
+                    return Some([tail(&line[..pos], 60), line[pos..end].to_string(), after]);
+                }
+            }
+        }
     }
     let folded_line = fold(line);
     let singles: Vec<&str> = terms.iter().filter(|t| !t.contains(' ')).map(String::as_str).collect();
@@ -323,22 +373,22 @@ pub fn date_cue(question: &str, now: DateTime<Local>) -> Option<(DateTime<Local>
     let has = |cues: &[&str]| cues.iter().any(|c| q.contains(&format!(" {} ", fold(c))));
     let midnight = local_midnight(now);
     let days = Duration::days;
-    if has(&["last week", "هفته پیش", "هفته قبل", "هفته گذشته"]) {
+    if has(&["last week", "هفته پیش", "هفته قبل", "هفته گذشته", "semana pasada", "semaine dernière", "letzte woche", "الأسبوع الماضي"]) {
         return Some((now - days(14), now - days(7)));
     }
-    if has(&["this week", "این هفته"]) {
+    if has(&["this week", "این هفته", "esta semana", "cette semaine", "diese woche", "هذا الأسبوع"]) {
         return Some((now - days(7), now));
     }
-    if has(&["yesterday", "دیروز"]) {
+    if has(&["yesterday", "دیروز", "ayer", "hier", "gestern", "أمس"]) {
         return Some((midnight - days(1), midnight));
     }
-    if has(&["today", "امروز"]) {
+    if has(&["today", "امروز", "hoy", "aujourd'hui", "heute", "اليوم"]) {
         return Some((midnight, now));
     }
-    if has(&["this month", "این ماه"]) {
+    if has(&["this month", "این ماه", "este mes", "ce mois", "diesen monat", "هذا الشهر"]) {
         return Some((now - days(31), now));
     }
-    if has(&["recent", "recently", "lately", "latest", "اخیر", "اخیرا", "تازگی"]) {
+    if has(&["recent", "recently", "lately", "latest", "اخیر", "اخیرا", "تازگی", "reciente", "récent", "kürzlich"]) {
         return Some((now - days(14), now));
     }
     None

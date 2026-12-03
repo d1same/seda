@@ -9,7 +9,7 @@ let settings: Settings = {
   dictate_binding: { kind: "mouse", code: 1, ctrl: false, shift: false, alt: false, win: false },
   dictate_mode: "both",
   fix_binding: { kind: "key", code: 0x20, ctrl: true, shift: true, alt: false, win: false },
-  language: "fa",
+  language: "auto",
   cleanup: true,
   app_styles: true,
   latin_tech_terms: true,
@@ -20,11 +20,11 @@ let settings: Settings = {
   autostart: true,
   input_device: "",
   polish: "smart",
-  whisper_model: "C:\\Users\\you\\.venvs\\whispercpp\\models\\ggml-fa-turbo-q5_0.bin",
-  llm_server: "C:\\Users\\you\\.venvs\\llm\\bin\\llama-server.exe",
-  llm_model: "C:\\Users\\you\\.venvs\\llm\\models\\gemma-4-E4B-it-Q4_K_M.gguf",
+  whisper_model: "C:\\Users\\you\\AppData\\Local\\SedaModels\\ggml-large-v3-turbo-q5_0.bin",
+  llm_server: "C:\\Users\\you\\AppData\\Local\\SedaModels\\llama\\llama-server.exe",
+  llm_model: "C:\\Users\\you\\AppData\\Local\\SedaModels\\gemma-4-E4B-it-Q4_K_M.gguf",
   meeting_detect: "ask",
-  user_name: "",
+  user_name: "Alex",
   email: "",
   snippets: [],
   keep_meeting_audio: false,
@@ -37,15 +37,17 @@ let settings: Settings = {
       { heading: "Next steps", hint: "" },
     ],
   }],
-  meeting_apps: ["teams", "zoom", "browser", "webex", "slack"],
+  meeting_apps: ["teams", "zoom", "browser", "webex", "slack", "ringcentral", "chime", "3cx"],
   onboarded: !location.search.includes("setup"), // preview the setup flow with ?setup
 };
 
 const history: HistoryItem[] = [
-  { id: 6, ts: ago(2), app: "Outlook", style: "email", raw: "سلام وقتتون بخیر خواستم بگم گزارش رو فرستادم لطفا یه نگاهی بندازید ممنون", cleaned: "سلام،\nوقتتون بخیر.\n\nخواستم بگم گزارش رو فرستادم. لطفاً یه نگاهی بندازید.\n\nممنون", corrected: null, audio: "a.wav", secs: 6.1, asr_ms: 1480, llm_ms: 2210 },
-  { id: 5, ts: ago(14), app: "Jira", style: "ticket", raw: "من دیپلوی را روی سرور استیجینگ انجام دادم و همه‌ی تزها پس شدم", cleaned: "من deploy رو روی سرور staging انجام دادم و همه‌ی تست‌ها pass شدن.", corrected: null, audio: "b.wav", secs: 4.2, asr_ms: 1310, llm_ms: 1620 },
-  { id: 4, ts: ago(40), app: "Teams", style: "chat", raw: "سلام، جلسه رو بذار برای سه شنبه نه ببخشید پنجشنبه ساعت ده", cleaned: "سلام، جلسه رو بذار برای پنجشنبه ساعت ده.", corrected: null, audio: "c.wav", secs: 3.9, asr_ms: 1190, llm_ms: 900 },
-  { id: 3, ts: ago(95), app: "Gmail", style: "email", raw: "send the contract to john no wait to samantha by friday", cleaned: "Send the contract to Samantha by Friday.", corrected: "Send the contract to Sam by Friday.", audio: "d.wav", secs: 3.1, asr_ms: 980, llm_ms: 1100 },
+  { id: 8, ts: ago(3), app: "Outlook", style: "email", raw: "hi jordan let's move the launch to thursday morning no wait make it friday at ten so qa has time to verify staging thanks", cleaned: "Hi Jordan,\n\nLet's move the launch to Friday at 10:00 so QA has time to verify staging.\n\nThanks", corrected: null, audio: "e.wav", secs: 5.4, asr_ms: 940, llm_ms: 1120 },
+  { id: 7, ts: ago(12), app: "Teams", style: "chat", raw: "hola sofia confirmamos la reunion de presupuesto para el jueves a las diez gracias", cleaned: "Hola Sofía, confirmamos la reunión de presupuesto para el jueves a las diez. Gracias.", corrected: null, audio: "f.wav", secs: 4.1, asr_ms: 880, llm_ms: 910 },
+  { id: 6, ts: ago(25), app: "Jira", style: "ticket", raw: "من دیپلوی را روی سرور استیجینگ انجام دادم و همه‌ی تزها پس شدم", cleaned: "من deploy رو روی سرور staging انجام دادم و همه‌ی تست‌ها pass شدن.", corrected: "من deploy رو روی سرور staging انجام دادم و همه‌ی تست‌ها pass شدن.", audio: "b.wav", secs: 4.2, asr_ms: 1090, llm_ms: 1320 },
+  { id: 5, ts: ago(48), app: "Slack", style: "chat", raw: "bonjour claire on a finalise le devis client et les tests sont au vert", cleaned: "Bonjour Claire, on a finalisé le devis client et les tests sont au vert.", corrected: null, audio: "g.wav", secs: 3.8, asr_ms: 820, llm_ms: 870 },
+  { id: 4, ts: ago(85), app: "Gmail", style: "email", raw: "تم تحديث التقرير المالي للربع الرابع ومراجعته مع الفريق", cleaned: "تم تحديث التقرير المالي للربع الرابع ومراجعته مع الفريق.", corrected: null, audio: "h.wav", secs: 4.5, asr_ms: 960, llm_ms: 990 },
+  { id: 3, ts: ago(140), app: "VS Code", style: "ticket", raw: "migrate the node js worker to post gress before friday", cleaned: "Migrate the Node.js worker to Postgres before Friday.", corrected: "Migrate the Node.js worker to Postgres before Friday.", audio: "d.wav", secs: 3.1, asr_ms: 780, llm_ms: 850 },
 ];
 
 const meetingNotes = "## Release\n- Release Thursday?\n- Release moves to Thursday; staging is green.\n## Budget\n- Budget -10%\n- Marketing budget is cut by 10% next quarter.\n## Decisions\n- Sam owns the release checklist.\n## Action items\n- [ ] Sam: send the updated proposal (Friday)\n- [ ] You: book the review meeting with Alex\n## Open questions\n- Do we need a second QA pass?";
@@ -64,9 +66,11 @@ const faSegs = [
 ];
 const faNotes = "## بودجه\n- بودجه‌ی تبلیغات ده درصد کم می‌شود.\n## انتشار\n- تاریخ انتشار نسخه‌ی موبایل تغییر نمی‌کند.\n## Next steps\n- [ ] **گزارش تست‌ها را بفرست** (Sam)\n- [ ] **فهرست کارهای انتشار را به‌روز کن** (You)";
 const meetings: Meeting[] = [
-  { id: 2, ts: ago(30), secs: 1860, title: "Release plan and budget", people: "Sam", cal: "Release plan", template: "", transcript: JSON.stringify(meetingSegs), notes: meetingNotes, my_notes: "# Release\n- release thursday?\n# Budget\n- budget -10%", chat: JSON.stringify([{ role: "you", text: "Who owns the release checklist?" }, { role: "ai", text: "Sam — she agreed at 0:21." }]) },
-  { id: 1, ts: ago(60 * 26), secs: 920, title: "Weekly sync", people: "", cal: "", template: "", transcript: JSON.stringify(meetingSegs.slice(0, 2)), notes: "## Summary\n- Short status round.", my_notes: "", chat: "[]" },
+  { id: 2, ts: ago(30), secs: 1860, title: "Release plan and budget", people: "Sam | Jordan", cal: "Release plan", template: "", transcript: JSON.stringify(meetingSegs), notes: meetingNotes, my_notes: "# Release\n- release thursday?\n# Budget\n- budget -10%", chat: JSON.stringify([{ role: "you", text: "Who owns the release checklist?" }, { role: "ai", text: "Sam — she agreed at 0:21." }]) },
+  { id: 4, ts: ago(60 * 5), secs: 1380, title: "Planificación de lanzamiento Q4 (ES)", people: "Sofía | Diego", cal: "Lanzamiento Q4", template: "", transcript: JSON.stringify([{ who: "Sofía", start: 4, text: "Revisemos la fecha de lanzamiento y el presupuesto." }]), notes: "## Lanzamiento\n- Confirmado para el 21 de noviembre sin tiempo de inactividad.\n## Next steps\n- [ ] **Enviar presupuesto final** (Sofía — miércoles)", my_notes: "", chat: "[]" },
+  { id: 1, ts: ago(60 * 26), secs: 920, title: "Sync produit & roadmap (FR)", people: "Claire", cal: "", template: "", transcript: JSON.stringify(meetingSegs.slice(0, 2)), notes: "## Roadmap\n- Validation des tests de performance avant vendredi.", my_notes: "", chat: "[]" },
   { id: 3, ts: ago(60 * 24 * 3), secs: 2400, title: "بودجه‌ی تبلیغات و انتشار نسخه‌ی موبایل", people: "Sam | Alex", cal: "", template: "", transcript: JSON.stringify(faSegs), notes: faNotes, my_notes: "", chat: "[]" },
+  { id: 5, ts: ago(60 * 24 * 4), secs: 1140, title: "Q4 予算とリリース確認 (JA)", people: "Kenji", cal: "", template: "", transcript: JSON.stringify([{ who: "Kenji", start: 5, text: "来週のリリース日程を確認しましょう。" }]), notes: "## リリース日程\n- 来週木曜日に本番公開予定。", my_notes: "", chat: "[]" },
 ];
 /** The live recording's row id (apart from the finished meetings above, so a template pick while
  *  recording never touches them). */
@@ -173,9 +177,23 @@ export function mockInvoke(cmd: string, args: any): any {
     case "meetings_export_all": return later(600, () => ({ count: meetings.length, dir: EXPORT_DIR }));
     case "exports_info": return { dir: EXPORT_DIR, cloud: false };
     case "open_exports_folder": return;
-    case "call_apps": return [{ id: "teams", name: "Microsoft Teams", installed: true }, { id: "zoom", name: "Zoom", installed: true }, { id: "browser", name: "Google Meet & browser calls", installed: true }, { id: "webex", name: "Webex", installed: false }, { id: "slack", name: "Slack huddles", installed: false }, { id: "discord", name: "Discord", installed: true }, { id: "whatsapp", name: "WhatsApp", installed: false }];
-    case "app_version": return "0.1.3";
-    case "update_status": case "update_check": return { version: "0.1.4", notes: "Fixes and improvements." };
+    case "call_apps": return [
+      { id: "teams", name: "Microsoft Teams", installed: true },
+      { id: "zoom", name: "Zoom", installed: true },
+      { id: "browser", name: "Browser calls (Meet, Zoom, Teams…)", installed: true },
+      { id: "webex", name: "Webex", installed: true },
+      { id: "slack", name: "Slack", installed: true },
+      { id: "ringcentral", name: "RingCentral", installed: true },
+      { id: "chime", name: "Amazon Chime", installed: true },
+      { id: "3cx", name: "3CX Phone", installed: true },
+      { id: "8x8", name: "8x8 Work", installed: false },
+      { id: "vonage", name: "Vonage", installed: false },
+      { id: "dialpad", name: "Dialpad", installed: false },
+      { id: "discord", name: "Discord", installed: true },
+    ];
+    case "app_version": return "0.4.14";
+    case "is_store_build": return true;
+    case "update_status": case "update_check": return null;
     case "update_install": return;
     case "call_start": case "call_dismiss": case "call_hide": case "call_open": return;
     case "meeting_save_notes": { const m = meetings.find((x) => x.id === args.id); if (m) { m.title = args.title; m.notes = args.notes; } return; }
@@ -187,17 +205,23 @@ export function mockInvoke(cmd: string, args: any): any {
     case "meeting_renotes": return;
     case "get_settings": return settings;
     case "update_setting": settings = { ...settings, [args.key]: args.value }; return settings;
-    case "get_status": return { asr: "ready", asr_error: null, llm: "ready", llm_error: null };
+    case "get_status": return { asr: "ready", asr_error: null, asr_model: "Whisper Large v3 Turbo (99+ languages)", asr_gpu: true, llm: "ready", llm_error: null, llm_model: "Gemma 4 E4B (local)" };
     case "history": return history;
-    case "vocab_list": return ["Alex Morgan", "Jira", "staging", "Kubernetes"];
-    case "fixes_list": return [{ wrong: "تزها", right: "تست‌ها", hits: 7 }, { wrong: "Samh", right: "Sam", hits: 3 }];
+    case "vocab_list": return ["Alex Morgan", "Sofía Alvarez", "Kenji Sato", "Kubernetes", "PostgreSQL", "Jira", "Node.js", "staging"];
+    case "fixes_list": return [
+      { wrong: "node js", right: "Node.js", hits: 14 },
+      { wrong: "post gress", right: "Postgres", hits: 11 },
+      { wrong: "تزها", right: "تست‌ها", hits: 9 },
+      { wrong: "bison", right: "Python", hits: 6 },
+      { wrong: "claud", right: "Claude", hits: 5 },
+    ];
     case "training_stats": return { samples: 14, seconds: 13 * 60 + 20, total_dictations: 212 };
     case "correct_history": return [["Samh", "Sam"]];
     case "test_file": return { raw: "سلام امروز میخوام درباره برنامه هفته آینده با تیم صحبت کنم", text: "سلام، امروز می‌خوام درباره‌ی برنامه‌ی هفته‌ی آینده با تیم صحبت کنم.", asr_ms: 1230, llm_ms: 1400, secs: 6.3 };
     case "setup_info": {
       const item = (id: string, name: string, size_mb: number, state = "missing") =>
         ({ id, name, size_mb, state, path: `C:\\Users\\you\\AppData\\Local\\Seda\\models\\${id}` });
-      const base = [item("speech", "Persian speech model", 548, "ready"), item("vad", "Voice detector", 1, "ready")];
+      const base = [item("speech", "Speech model (99+ languages)", 548, "ready"), item("vad", "Voice detector", 1, "ready")];
       return {
         hardware: { gpu: "AMD Radeon(TM) Graphics", vram_gb: 3.2, ram_gb: 30.9, integrated: true, recommended: "full" },
         packs: {

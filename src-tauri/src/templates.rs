@@ -224,12 +224,12 @@ pub fn key(heading: &str) -> String {
 /// Only names that cannot mean anything else: a custom "Steps" or "Questions" section stays the
 /// template's own, written by the model, whatever the meeting's length.
 const KINDS: &[(Kind, &[&str])] = &[
-    (Kind::Problem, &["problem", "مشکل"]),
+    (Kind::Problem, &["problem", "مشکل", "problema", "problème", "المشكلة"]),
     (Kind::Tried, &["what we tried"]),
-    (Kind::Solution, &["solution", "راه حل"]),
-    (Kind::Decisions, &["decisions", "تصمیم ها", "تصمیمات"]),
-    (Kind::NextSteps, &["next steps", "action items", "to-dos", "todos", "follow-ups", "اقدام ها", "کارهای بعدی", "قدم های بعدی"]),
-    (Kind::OpenQuestions, &["open questions", "سوال های باز"]),
+    (Kind::Solution, &["solution", "راه حل", "solución", "lösung", "الحل"]),
+    (Kind::Decisions, &["decisions", "تصمیم ها", "تصمیمات", "decisiones", "décisions", "entscheidungen", "القرارات"]),
+    (Kind::NextSteps, &["next steps", "action items", "to-dos", "todos", "follow-ups", "اقدام ها", "کارهای بعدی", "قدم های بعدی", "próximos pasos", "prochaines étapes", "nächste schritte", "الخطوات التالية"]),
+    (Kind::OpenQuestions, &["open questions", "سوال های باز", "preguntas abiertas", "questions ouvertes", "offene fragen", "الأسئلة المفتوحة"]),
 ];
 
 fn kind_of_key(k: &str) -> Option<Kind> {

@@ -60,8 +60,9 @@ pub const WINDOW_SECS: f32 = 600.0;
 /// Up to this much transcript (~25–30 minutes of talk, after coalescing short pauses) notes are
 /// written holistically in a single pass inside the 16k-token context.
 const SINGLE_PASS_CHARS: usize = 22_000;
-/// Persian takes about 1.5x more model tokens per character, so less of it fits in one pass.
-const SINGLE_PASS_CHARS_PERSIAN: usize = 14_000;
+/// Non-Latin scripts (Persian, Arabic, CJK, Cyrillic, Devanagari, Hebrew, etc.) use ~1.5-2x more
+/// model tokens per character, so less text fits safely in one pass.
+const SINGLE_PASS_CHARS_DENSE: usize = 14_000;
 /// How often a running meeting is saved to the database.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(15);
 
@@ -432,7 +433,10 @@ impl Meeting {
         }
         let appt_for_lines = appointment.clone();
         let worker = std::thread::spawn(move || {
-            let (language, vocab) = (core.settings.read().language.clone(), core.vocab());
+            let language = core.settings.read().language.clone();
+            let base_vocab = core.vocab();
+            let mut vocab = base_vocab.clone();
+            let mut vocab_people: Vec<String> = Vec::new();
             let (mut mic, them) = (mic, them);
             let mut aec = reference.map(|_| Aec::new(skip_render + AEC_LEAD));
             if let Some(dev) = &reference_name {
@@ -453,13 +457,27 @@ impl Meeting {
             let mut them = them;
             while run.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_secs(1));
+                // Refresh Whisper's vocab once Outlook resolves meeting attendees so their names
+                // are spelled accurately from that moment onward.
+                let people = appt_for_lines.lock().people.clone();
+                if !people.is_empty() && people != vocab_people {
+                    vocab_people = people;
+                    vocab = merge_vocab(&base_vocab, &vocab_people);
+                }
                 // Take every track's new audio at the same moment, before any transcribing (which
                 // takes seconds): the echo canceller needs the speakers' audio for the same time
                 // as the mic's.
                 let fresh: Vec<Vec<f32>> = them.iter().map(|t| t.rec.as_ref().map(|r| r.drain()).unwrap_or_default()).collect();
                 let new = mic.rec.as_ref().map(|r| r.drain()).unwrap_or_default();
                 let new = match (aec.as_mut(), reference) {
-                    (Some(a), Some(i)) => a.process(&fresh[i], new, false),
+                    (Some(a), Some(i)) => {
+                        if fresh.len() <= 1 {
+                            a.process(&fresh[i], new, false)
+                        } else {
+                            let mixed = mix_speaker_reference(&fresh, i);
+                            a.process(&mixed, new, false)
+                        }
+                    }
                     _ => new,
                 };
                 // "Them" first, so the echo check can see what they said.
@@ -473,18 +491,22 @@ impl Meeting {
                 add(segs, &core);
             }
             // The last words: stop each recorder and transcribe whatever is left.
-            let mut speakers = Vec::new();
-            for (i, mut t) in them.into_iter().enumerate() {
+            let mut speaker_tails: Vec<Vec<f32>> = Vec::with_capacity(them.len());
+            for mut t in them.into_iter() {
                 if let Some(Ok(rest)) = t.rec.take().map(|r| r.stop()) {
-                    if Some(i) == reference {
-                        speakers = rest.clone();
-                    }
+                    speaker_tails.push(rest.clone());
                     t.take(rest);
+                } else {
+                    speaker_tails.push(Vec::new());
                 }
                 let segs = t.transcribe(&core, &language, &vocab, true);
                 add(segs, &core);
                 t.finish();
             }
+            let speakers = match reference {
+                Some(i) if i < speaker_tails.len() => mix_speaker_reference(&speaker_tails, i),
+                _ => Vec::new(),
+            };
             let rest = mic.rec.take().map(|r| r.stop()).and_then(Result::ok).unwrap_or_default();
             let rest = match aec.as_mut() {
                 Some(a) => a.process(&speakers, rest, true),
@@ -526,34 +548,53 @@ impl Meeting {
             let (segs, run, parts, until, prev) = (segments.clone(), running.clone(), parts.clone(), done_until.clone(), prev.clone());
             let appt_for_notes = appointment.clone();
             std::thread::spawn(move || {
+                let mut retry_after: Option<Instant> = None;
                 while run.load(Ordering::SeqCst) {
                     // Short sleeps: Stop waits for this thread.
                     std::thread::sleep(Duration::from_secs(2));
+                    if retry_after.is_some_and(|t| Instant::now() < t) {
+                        continue;
+                    }
                     let from = *until.lock();
+                    let elapsed = offset + started.elapsed().as_secs_f32();
                     // A minute of slack so the stretch's last sentences are transcribed first.
-                    if offset + started.elapsed().as_secs_f32() < from + WINDOW_SECS + 60.0 || !run.load(Ordering::SeqCst) {
+                    if elapsed < from + WINDOW_SECS + 60.0 || !run.load(Ordering::SeqCst) {
                         continue;
                     }
                     // Earlier session (if resumed) + what's been said now: stretches not covered yet get notes.
                     let all: Vec<Segment> = prev.iter().cloned().chain(segs.lock().iter().cloned()).collect();
+                    // Don't waste GPU time on Part 1 during a short 11-18 min call that will fit in
+                    // single-pass holistic notes at Stop; wait until we're near the single-pass budget.
+                    if from == 0.0 && elapsed < 18.0 * 60.0 {
+                        let total_chars: usize = all.iter().map(|s| s.text.chars().count() + 16).sum();
+                        let budget = if is_dense_script_segs(&all) { SINGLE_PASS_CHARS_DENSE } else { SINGLE_PASS_CHARS };
+                        if total_chars < budget * 7 / 10 {
+                            continue;
+                        }
+                    }
                     let chunk = window(&all, from, from + WINDOW_SECS);
                     if !chunk.is_empty() {
                         let t = Instant::now();
                         let user = core_notes.settings.read().user_name.clone();
-                        let vocab = core_notes.vocab();
                         let appt = appt_for_notes.lock().clone();
+                        let vocab = merge_vocab(&core_notes.vocab(), &appt.people);
                         let body = with_context(&transcript_for_llm(&chunk), &appt.subject, &appt.people);
                         let note = core_notes.llm.lock().as_mut().map(|l| l.meeting_part(&body, main_language(&chunk), &user, &vocab));
                         match note {
                             Some(Ok(n)) => {
                                 log::log(format!("meeting notes: part {} written during the meeting in {:.0}s", parts.lock().len() + 1, t.elapsed().as_secs_f32()));
                                 parts.lock().push(n);
+                                retry_after = None;
                             }
                             Some(Err(e)) => {
-                                log::log(format!("meeting notes: part failed ({e}); will redo it at the end"));
+                                log::log(format!("meeting notes: part failed ({e}); backing off 30s"));
+                                retry_after = Some(Instant::now() + Duration::from_secs(30));
                                 continue;
                             }
-                            None => continue,
+                            None => {
+                                retry_after = Some(Instant::now() + Duration::from_secs(15));
+                                continue;
+                            }
                         }
                     }
                     *until.lock() = from + WINDOW_SECS;
@@ -627,7 +668,7 @@ pub fn write_notes(
         None => (Vec::new(), 0.0),
     };
     let user = core.settings.read().user_name.clone();
-    let vocab = core.vocab();
+    let vocab = merge_vocab(&core.vocab(), others);
     let language = main_language(segs);
     let end = segs.iter().map(|s| s.end.max(s.start)).fold(0.0f32, f32::max);
     let minutes = (end / 60.0).round() as u32;
@@ -636,7 +677,7 @@ pub fn write_notes(
     let full = with_context(&transcript_for_llm(segs), subject, others);
     // One note from the whole call, including a resume. Saved part notes are only for a long call
     // that does not fit in one pass. A short resume must not keep the thin notes from the first half.
-    let single = if language == Some("Persian") { SINGLE_PASS_CHARS_PERSIAN } else { SINGLE_PASS_CHARS };
+    let single = if is_dense_script_str(&full) { SINGLE_PASS_CHARS_DENSE } else { SINGLE_PASS_CHARS };
     if full.chars().count() <= single {
         return Ok((llm.meeting_single(&full, language, my_notes, &user, &vocab, minutes, template)?, Vec::new(), 0.0));
     }
@@ -716,18 +757,131 @@ pub fn transcript_for_llm(segs: &[Segment]) -> String {
         .join("\n")
 }
 
-/// Persian when most letters are in Persian/Arabic script. Otherwise None: the model picks the
-/// language itself (it does that well for Latin-script meetings).
-pub fn main_language(segs: &[Segment]) -> Option<&'static str> {
-    let (mut arabic, mut latin) = (0usize, 0usize);
-    for c in segs.iter().flat_map(|s| s.text.chars()) {
-        if ('\u{0600}'..='\u{06FF}').contains(&c) {
-            arabic += 1;
-        } else if c.is_ascii_alphabetic() {
-            latin += 1;
+fn merge_vocab(base: &[String], people: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(base.len() + people.len());
+    let mut seen = HashSet::new();
+    for name in people.iter().chain(base.iter()) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
         }
     }
-    (arabic > latin).then_some("Persian")
+    out
+}
+
+/// Mix all active speaker loopback tracks into one mono AEC3 reference aligned to the primary
+/// speaker track length, so echo is cancelled even when a call plays on a secondary dock/speaker.
+fn mix_speaker_reference(tracks: &[Vec<f32>], primary: usize) -> Vec<f32> {
+    let len = tracks.get(primary).map_or(0, Vec::len);
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut mixed = tracks[primary].clone();
+    for (idx, t) in tracks.iter().enumerate() {
+        if idx == primary || t.is_empty() {
+            continue;
+        }
+        let n = len.min(t.len());
+        for k in 0..n {
+            mixed[k] = (mixed[k] + t[k]).clamp(-1.0, 1.0);
+        }
+    }
+    mixed
+}
+
+fn is_dense_script_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0400}'..='\u{04FF}' // Cyrillic
+            | '\u{0590}'..='\u{06FF}' // Hebrew, Arabic, Persian
+            | '\u{0900}'..='\u{0D7F}' // Indic scripts (Devanagari, etc.)
+            | '\u{0E00}'..='\u{0E7F}' // Thai
+            | '\u{3040}'..='\u{30FF}' // Japanese Kana
+            | '\u{3400}'..='\u{9FFF}' // CJK
+            | '\u{AC00}'..='\u{D7AF}' // Korean Hangul
+    )
+}
+
+pub(crate) fn is_dense_script_str(s: &str) -> bool {
+    let (mut dense, mut total) = (0usize, 0usize);
+    for c in s.chars() {
+        if c.is_alphabetic() {
+            total += 1;
+            if is_dense_script_char(c) {
+                dense += 1;
+            }
+        }
+    }
+    total > 0 && dense * 4 >= total
+}
+
+fn is_dense_script_segs(segs: &[Segment]) -> bool {
+    let (mut dense, mut total) = (0usize, 0usize);
+    for c in segs.iter().flat_map(|s| s.text.chars()) {
+        if c.is_alphabetic() {
+            total += 1;
+            if is_dense_script_char(c) {
+                dense += 1;
+            }
+        }
+    }
+    total > 0 && dense * 4 >= total
+}
+
+/// Detect the dominant non-Latin language of a transcript accurately (distinguishing Persian from
+/// Arabic, plus CJK/Korean/Russian/Hindi/Hebrew). Returns None for Latin-script languages so the
+/// model preserves Spanish, French, German, English, etc. natively without bias.
+pub fn main_language(segs: &[Segment]) -> Option<&'static str> {
+    let (mut arabic_script, mut persian_clues, mut arabic_clues) = (0usize, 0usize, 0usize);
+    let (mut cjk, mut kana, mut hangul, mut cyrillic, mut devanagari, mut hebrew, mut latin) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for c in segs.iter().flat_map(|s| s.text.chars()) {
+        match c {
+            '\u{067E}' | '\u{0686}' | '\u{0698}' | '\u{06AF}' | '\u{06A9}' | '\u{06CC}' => {
+                arabic_script += 1;
+                persian_clues += 1;
+            }
+            '\u{0643}' | '\u{064A}' | '\u{0629}' | '\u{0649}' => {
+                arabic_script += 1;
+                arabic_clues += 1;
+            }
+            '\u{0600}'..='\u{06FF}' => arabic_script += 1,
+            '\u{3040}'..='\u{30FF}' => kana += 1,
+            '\u{3400}'..='\u{9FFF}' => cjk += 1,
+            '\u{AC00}'..='\u{D7AF}' => hangul += 1,
+            '\u{0400}'..='\u{04FF}' => cyrillic += 1,
+            '\u{0900}'..='\u{097F}' => devanagari += 1,
+            '\u{0590}'..='\u{05FF}' => hebrew += 1,
+            c if c.is_ascii_alphabetic() => latin += 1,
+            _ => {}
+        }
+    }
+    let non_latin_max = [arabic_script, kana + cjk, hangul, cyrillic, devanagari, hebrew].into_iter().max().unwrap_or(0);
+    if non_latin_max <= latin || non_latin_max == 0 {
+        return None;
+    }
+    if arabic_script == non_latin_max {
+        // Persian uses پ چ ژ گ ک ی and ZWNJ; Arabic uses ك ي ة ى without Persian-specific letters.
+        if arabic_clues > persian_clues * 2 {
+            return Some("Arabic");
+        }
+        return Some("Persian");
+    }
+    if kana + cjk == non_latin_max {
+        return Some(if kana > 0 { "Japanese" } else { "Chinese" });
+    }
+    if hangul == non_latin_max {
+        return Some("Korean");
+    }
+    if cyrillic == non_latin_max {
+        return Some("Russian");
+    }
+    if devanagari == non_latin_max {
+        return Some("Hindi");
+    }
+    if hebrew == non_latin_max {
+        return Some("Hebrew");
+    }
+    None
 }
 /// The words of a text that count for matching a question: folded (so Arabic yeh, a missing ZWNJ
 /// or harakat don't matter), longer than two letters.
@@ -787,10 +941,10 @@ fn pick_windows(lines: &[String], words: &HashSet<String>, budget: usize, window
 /// What the Ask box sends the AI: the notes plus the transcript. A long transcript doesn't fit,
 /// so then only the stretches that share the most words with the question go in (in time order).
 pub fn ask_context(title: &str, notes: &str, segs: &[Segment], question: &str) -> String {
-    const BUDGET: usize = 9_000; // characters of transcript
-    let lines: Vec<String> = transcript_text(segs).lines().map(str::to_string).collect();
+    let budget: usize = if is_dense_script_segs(segs) { 6_500 } else { 9_000 };
+    let lines: Vec<String> = transcript_for_llm(segs).lines().map(str::to_string).collect();
     let total: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
-    let picked = if total <= BUDGET { lines.join("\n") } else { pick_windows(&lines, &word_set(question), BUDGET, 12, true) };
+    let picked = if total <= budget { lines.join("\n") } else { pick_windows(&lines, &word_set(question), budget, 12, true) };
     format!("# Meeting notes: {title}\n{notes}\n\n# Transcript\n{picked}")
 }
 

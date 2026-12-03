@@ -33,8 +33,23 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
 pub struct Status {
     asr: String, // "loading" | "ready" | "error" | "off"
     asr_error: Option<String>,
+    asr_model: String,
+    asr_gpu: Option<bool>,
     llm: String,
     llm_error: Option<String>,
+    llm_model: String,
+}
+
+fn friendly_model_name(path: &str) -> String {
+    let file = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match file {
+        "ggml-fa-turbo-q5_0.bin" => "Whisper Turbo — Persian + English".into(),
+        "ggml-large-v3-turbo-q5_0.bin" => "Whisper Large v3 Turbo (99+ languages)".into(),
+        "gemma-4-E4B-it-Q4_K_M.gguf" => "Gemma 4 E4B (local)".into(),
+        "gemma-4-E2B-it-Q4_K_M.gguf" => "Gemma 4 E2B (lightweight local)".into(),
+        "" => String::new(),
+        other => other.to_string(),
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -128,14 +143,28 @@ pub struct Core {
 type CoreState<'a> = State<'a, Arc<Core>>;
 
 impl Core {
-    /// Personal words to spell right: the user's list plus their own name.
+    /// Personal words to spell right: the user's own name first (so it is never truncated),
+    /// then personal vocabulary, then top self-learned corrections, then recent meeting attendees.
     fn vocab(&self) -> Vec<String> {
-        let mut v = self.store.vocab();
-        let name = self.settings.read().user_name.trim().to_string();
-        if !name.is_empty() && !v.contains(&name) {
-            v.push(name);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |term: String| {
+            let trimmed = term.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+                out.push(trimmed.to_string());
+            }
+        };
+        push(self.settings.read().user_name.clone());
+        for t in self.store.vocab() {
+            push(t);
         }
-        v
+        for t in self.store.learned_terms(20) {
+            push(t);
+        }
+        for p in self.store.recent_people(12) {
+            push(p);
+        }
+        out
     }
 
     fn emit_status(&self) {
@@ -174,25 +203,33 @@ impl Core {
     fn load_asr(self: &Arc<Self>) {
         let me = self.clone();
         std::thread::spawn(move || {
+            let (path, lang) = {
+                let s = me.settings.read();
+                (s.whisper_model.clone(), s.language.clone())
+            };
             {
                 let mut s = me.status.lock();
                 s.asr = "loading".into();
                 s.asr_error = None;
+                s.asr_model = friendly_model_name(&path);
+                s.asr_gpu = None;
             }
             me.emit_status();
             *me.asr.write() = None;
-            let path = me.settings.read().whisper_model.clone();
-            // Warm-up: the first GPU run compiles shaders, so do it now instead of on the first dictation.
-            let warm = |a: asr::Asr| a.transcribe(&vec![0.0; audio::RATE as usize], "fa", &[]).map(|_| a);
-            let result = asr::Asr::load(&path, true).and_then(warm).or_else(|e| {
+            // Real GPU warm-up (bypasses VAD so Vulkan compiles shaders now instead of on first speech).
+            let warm = |a: asr::Asr| a.warmup(&lang).map(|()| a);
+            let result = asr::Asr::load(&path, true).and_then(&warm).or_else(|e| {
                 // Some graphics drivers lack what the GPU path needs: fall back to the CPU (slower, but works).
                 log::log(format!("speech model on GPU failed ({e:#}); trying CPU"));
-                asr::Asr::load(&path, false).and_then(warm)
+                asr::Asr::load(&path, false).and_then(&warm)
             });
             match result {
                 Ok(a) => {
+                    let gpu = a.gpu;
                     *me.asr.write() = Some(a);
-                    me.status.lock().asr = "ready".into();
+                    let mut s = me.status.lock();
+                    s.asr = "ready".into();
+                    s.asr_gpu = Some(gpu);
                 }
                 Err(e) => {
                     let mut s = me.status.lock();
@@ -216,6 +253,7 @@ impl Core {
                 let mut s = me.status.lock();
                 s.llm = if enabled { "loading".into() } else { "off".into() };
                 s.llm_error = None;
+                s.llm_model = if enabled { friendly_model_name(&model) } else { String::new() };
             }
             me.emit_status();
             if !enabled {
@@ -419,7 +457,12 @@ impl Core {
         let area = m.work_area();
         let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
         let margin = (28.0 * m.scale_factor()) as i32;
-        let y = area.position.y + area.size.height as i32 - size.height as i32 - margin;
+        let at_top = self.settings.read().pill_position == "top";
+        let y = if at_top {
+            area.position.y + margin
+        } else {
+            area.position.y + area.size.height as i32 - size.height as i32 - margin
+        };
         let _ = w.set_position(PhysicalPosition::new(x, y));
         let _ = w.set_size(size);
         let _ = w.set_position(PhysicalPosition::new(x, y)); // again: a DPI change on the move can shift it
@@ -580,6 +623,9 @@ impl Core {
 
     /// Words already heard, shown on the capsule while the key is still held.
     fn show_live(&self, text: &str) {
+        if !self.recording.load(Ordering::SeqCst) {
+            return;
+        }
         let shown = smart::clip(text.trim(), 80);
         if shown.is_empty() {
             return;
@@ -672,10 +718,11 @@ impl Core {
         }
         let t = Instant::now();
         let vocab = self.vocab();
+        let hints = self.store.top_fixes(15);
         let keep: Vec<String> = self.snippet_pairs().into_iter().map(|(_, paste)| paste).filter(|p| quick.contains(p.as_str())).collect();
         let text = match self.llm.lock().as_mut() {
-            Some(llm) => match llm.cleanup(&draft, style, &vocab, s.latin_tech_terms, "", &keep) {
-                Ok(clean) if !clean.is_empty() => self.store.apply_fixes(&clean),
+            Some(llm) => match llm.cleanup(&draft, style, &vocab, s.latin_tech_terms, "", &keep, &hints) {
+                Ok(clean) if !clean.is_empty() => self.store.apply_fixes_preview(&clean),
                 _ => quick,
             },
             None => quick,
@@ -712,10 +759,9 @@ impl Core {
         let target_hwnd = target.unwrap_or(0);
         let console = win::is_console(target_hwnd);
         let remote = win::is_remote_desktop(&exe, &title, target_hwnd);
-        // Remote desktops (RDP, Citrix, VNC, VMs) and terminals cannot safely select back with
-        // Shift+Left or verify text before the caret: wait for polish and paste ONCE instead of
-        // two-phase paste-then-replace (which caused double-pasting in RDP sessions).
-        let in_place_safe = !remote && !console;
+        // Remote desktops (RDP, Citrix, VNC, VMs), terminals, and RTL/BiDi text (Persian, Arabic,
+        // Hebrew, Urdu) cannot safely select back with Shift+Left: wait for polish and paste ONCE.
+        let in_place_safe = !remote && !console && !win::contains_rtl(&quick);
         let draft_has_newline_cue = {
             let low = draft.to_lowercase();
             draft.contains('\n')
@@ -735,13 +781,14 @@ impl Core {
         let run_cleanup = || -> (Option<String>, i64) {
             let t = Instant::now();
             let vocab = self.vocab();
+            let hints = self.store.top_fixes(15);
             let keep: Vec<String> = self.snippet_pairs().into_iter().map(|(_, paste)| paste).filter(|p| quick.contains(p.as_str())).collect();
             let max_clean_chars = draft.chars().count().saturating_mul(2).saturating_add(40);
             let cleaned = match self.llm.try_lock_for(Duration::from_millis(300)) {
                 Some(mut guard) => guard.as_mut().and_then(|llm| {
-                    match llm.cleanup(&draft, style, &vocab, s.latin_tech_terms, &context, &keep) {
+                    match llm.cleanup(&draft, style, &vocab, s.latin_tech_terms, &context, &keep, &hints) {
                         Ok(clean) if !clean.is_empty() && clean.chars().count() <= max_clean_chars => {
-                            Some(self.store.apply_fixes(&clean))
+                            Some(self.store.apply_fixes_preview(&clean))
                         }
                         Ok(clean) if !clean.is_empty() => {
                             log::log("cleanup rejected: output unexpectedly longer than dictation");
@@ -926,14 +973,17 @@ fn has_correction_cue(text: &str) -> bool {
     CORRECTION_CUES.iter().any(|c| padded.contains(&format!(" {c} ")) || (!c.is_ascii() && !c.contains(' ') && text.contains(c) && !text.contains(' ')))
 }
 
-/// Light touch without the AI: capital first letter (English) and a closing full stop.
+/// Light touch without the AI: capitalize first letter (any cased Unicode script) and close with a stop.
 fn finish_sentence(text: &str) -> String {
     let t = text.trim();
+    if t.is_empty() {
+        return String::new();
+    }
     let mut out: String = match t.chars().next() {
-        Some(c) if c.is_ascii_lowercase() => c.to_ascii_uppercase().to_string() + &t[1..],
+        Some(c) if c.is_lowercase() => c.to_uppercase().to_string() + &t[c.len_utf8()..],
         _ => t.to_string(),
     };
-    if !out.ends_with(['.', '!', '?', '؟', '…', ':']) {
+    if !out.ends_with(['.', '!', '?', '؟', '…', ':', '。', '！', '？', '؛', '।']) {
         out.push('.');
     }
     out
@@ -1051,6 +1101,7 @@ fn dot_nudge(window: tauri::WebviewWindow, dx: f64, dy: f64) -> Result<(), Strin
 #[tauri::command]
 fn dot_save(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
     only(&window, "pill")?;
+    let _guard = core.settings_lock.lock();
     let pos = window.outer_position().map_err(|e| e.to_string())?;
     let mut s = core.settings.write();
     s.dot_x = Some(pos.x);
@@ -1233,8 +1284,10 @@ fn is_dev_build() -> bool {
 
 fn sync_autostart(app: &AppHandle, on: bool) {
     use tauri_plugin_autostart::ManagerExt;
-    if is_dev_build() {
-        return; // only the installed app may register itself to start with Windows
+    // Microsoft Store MSIX builds declare `windows.startupTask` in AppxManifest.xml so Windows
+    // manages startup cleanly across updates without pointing HKCU\Run at a versioned WindowsApps path.
+    if is_dev_build() || update::is_store_managed() {
+        return;
     }
     let launcher = app.autolaunch();
     let _ = if on { launcher.enable() } else { launcher.disable() };
@@ -1289,6 +1342,7 @@ fn setup_download(core: CoreState, window: tauri::WebviewWindow, pack: String) -
         }
         let (speech, server, llm) = setup::resolved_paths(&pack, &language);
         let settings = {
+            let _guard = core.settings_lock.lock();
             let mut s = core.settings.write();
             s.whisper_model = speech;
             s.cleanup = pack != "speech";
@@ -1564,10 +1618,10 @@ fn watch_calls_once(core: &Arc<Core>) {
             c.gone_since = None;
         } else if c.gone_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(12) {
             drop(c);
-            let name = detect::by_id(id).map(|a| a.name).unwrap_or("call");
-            log::log(format!("call ended ({name}); stopping the meeting"));
+            let phrase = detect::by_id(id).map(|a| a.banner_phrase).unwrap_or("Call");
+            log::log(format!("call ended ({phrase}); stopping the meeting"));
             stop_meeting(core);
-            core.call_card("ended", name);
+            core.call_card("ended", phrase);
         }
         return;
     }
@@ -1581,10 +1635,10 @@ fn watch_calls_once(core: &Arc<Core>) {
         c.linked = Some(app.id);
         c.gone_since = None;
         c.starting = true;
-        let name = app.name;
+        let phrase = app.banner_phrase;
         drop(c);
         // Show the card before the mic opens, which takes a second or two.
-        core.call_card("recording", name);
+        core.call_card("recording", phrase);
         match start_meeting(core) {
             Ok(()) => { core.call.lock().starting = false; }
             Err(e) => {
@@ -1598,7 +1652,10 @@ fn watch_calls_once(core: &Arc<Core>) {
         }
     } else {
         c.asking = Some(app.id);
-        core.call_card("detected", app.name);
+        let phrase = app.banner_phrase;
+        // Release `core.call` before touching the UI window to avoid AB-BA deadlock with `call_dismiss`.
+        drop(c);
+        core.call_card("detected", phrase);
     }
 }
 
@@ -1618,16 +1675,16 @@ fn call_start_now(core: &Arc<Core>) -> Result<(), String> {
         c.starting = true;
         app
     };
-    let name = app.and_then(detect::by_id).map(|a| a.name).unwrap_or("call");
+    let phrase = app.and_then(detect::by_id).map(|a| a.banner_phrase).unwrap_or("Call");
     // The card changes now. Opening the mic and every speaker happens after.
-    core.call_card("recording", name);
+    core.call_card("recording", phrase);
     if let Err(e) = start_meeting(core) {
         let mut c = core.call.lock();
         c.starting = false;
         c.linked = None;
         c.asking = app;
         drop(c);
-        core.call_card("detected", name);
+        core.call_card("detected", phrase);
         return Err(e);
     }
     core.call.lock().starting = false;
@@ -1752,7 +1809,7 @@ fn write_meeting_notes(core: &Core, id: i64, live: Option<meeting::LiveNotes>) -
                 .to_string();
             (title, body)
         }
-        Err(e) => ("Meeting".to_string(), format!("Couldn't write notes: {e}. The transcript is saved — try “Write notes again”.")),
+        Err(e) => ("Meeting".to_string(), format!("Couldn't write notes: {e}. The transcript is saved — open ⋯ and choose “Rewrite from transcript”.")),
     };
     log::log(format!("meeting notes written in {:.1}s", t.elapsed().as_secs_f32()));
     core.store.set_meeting_notes(id, &title, &notes);
@@ -1814,11 +1871,17 @@ fn meeting_update_my_notes(core: CoreState, id: i64, text: String) {
     let _ = core.app.emit("meetings-changed", ());
 }
 
-/// Notes edited by hand.
+/// Notes edited by hand. Also learns high-confidence proper-noun/jargon spelling fixes automatically.
 #[tauri::command]
 fn meeting_save_notes(core: CoreState, window: tauri::WebviewWindow, id: i64, title: String, notes: String) -> Result<(), String> {
     only(&window, "main")?;
-    core.store.set_meeting_notes(id, title.trim(), notes.trim());
+    let prev_notes = core.store.meeting(id).map(|m| m.notes).unwrap_or_default();
+    let trimmed_notes = notes.trim();
+    core.store.set_meeting_notes(id, title.trim(), trimmed_notes);
+    let learned = core.store.learn_from_meeting_edit(&prev_notes, trimmed_notes);
+    if !learned.is_empty() {
+        log::log(format!("learned {} spelling fix(es) from meeting notes edit", learned.len()));
+    }
     let _ = core.app.emit("meetings-changed", ());
     Ok(())
 }
@@ -1943,7 +2006,8 @@ fn ask_all(core: &Arc<Core>, question: String, ids: Option<Vec<i64>>) -> Result<
         return Err("There are no meetings to ask about yet.".into());
     }
     let titles = scope.iter().map(|m| m.title.as_str()).collect::<Vec<_>>().join(" ");
-    let (ctx, k) = if search::mostly_persian(&format!("{question} {titles}")) { (8_000usize, 4usize) } else { (12_000, 6) };
+    let sample = format!("{question} {titles}");
+    let (ctx, k) = if search::mostly_persian(&sample) || meeting::is_dense_script_str(&sample) { (8_000usize, 4usize) } else { (12_000, 6) };
     let now = chrono::Local::now();
     let prev = thread.iter().rev().find(|t| t.role == "you").map(|t| t.text.clone()).unwrap_or_default();
     let last: Vec<i64> = thread.iter().rev().find(|t| t.role == "ai").map(|t| t.sources.iter().map(|s| s.id).collect()).unwrap_or_default();
@@ -1960,9 +2024,9 @@ fn ask_all(core: &Arc<Core>, question: String, ids: Option<Vec<i64>>) -> Result<
     let mut guard = core.llm.try_lock_for(Duration::from_secs(2)).ok_or(AI_BUSY)?;
     let llm = guard.as_mut().ok_or("The writing AI isn't running yet")?;
     if pick.lexical && pick.ranked && pick.chosen.len() < 3 {
-        // English question, Persian meeting (or the reverse): search again with keywords in both
-        // languages. A failure or timeout just keeps what was found.
-        if let Ok(kw) = llm.search_keywords(&question) {
+        // Cross-language search: expand keywords into English and the user's configured language.
+        let lang = core.settings.read().language.clone();
+        if let Ok(kw) = llm.search_keywords(&question, &lang) {
             let extra: Vec<String> = kw.split([',', '،', '\n']).filter_map(|w| search::match_expr(w, search::Mode::Any)).map(|e| format!("({e})")).collect();
             let base = search::match_expr(&question, search::Mode::Any).map(|e| format!("({e})"));
             let all: Vec<String> = base.into_iter().chain(extra).collect();
@@ -2210,7 +2274,8 @@ async fn meeting_split(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow,
                     core.store.set_meeting_template(new_id, &m.template);
                 }
                 if !hint_title.is_empty() {
-                    core.store.set_meeting_meta(new_id, "", &hint_title);
+                    // Use `title` (not `cal`, which represents Outlook calendar subject) as placeholder while notes generate.
+                    core.store.set_meeting_notes(new_id, &hint_title, "");
                 }
                 new_id
             };
@@ -2462,6 +2527,7 @@ fn hit_snippet(m: &store::Meeting, terms: &[String]) -> (&'static str, [String; 
 #[tauri::command]
 fn finish_onboarding(core: CoreState) {
     {
+        let _guard = core.settings_lock.lock();
         let mut s = core.settings.write();
         s.onboarded = true;
         let _ = s.save();
@@ -2563,7 +2629,7 @@ fn selftest(args: &[String]) {
         let raw = asr.transcribe(&samples, &s.language, &[]).unwrap_or_default();
         let asr_s = t.elapsed().as_secs_f32();
         let t = Instant::now();
-        let clean = llm.cleanup(&raw, style, &[], s.latin_tech_terms, "", &[]).unwrap_or_default();
+        let clean = llm.cleanup(&raw, style, &[], s.latin_tech_terms, "", &[], &[]).unwrap_or_default();
         println!("{f}  [{:.1}s audio | speech {asr_s:.2}s | cleanup {:.2}s]\n  heard: {raw}\n  final: {clean}\n",
             samples.len() as f32 / audio::RATE as f32, t.elapsed().as_secs_f32());
     }
@@ -2813,8 +2879,20 @@ fn tauri_main() {
                     "open" => show_main(app),
                     "log" => open_log_file(),
                     "quit" => {
+                        // Terminate llama-server via its atomic PID without blocking the UI thread
+                        // on `c.llm.lock()` (which may be busy generating meeting notes).
+                        llm::kill_running_server();
                         if let Some(c) = app.try_state::<Arc<Core>>() {
-                            *c.llm.lock() = None; // stops llama-server
+                            // Flush an active meeting immediately so nothing said is lost on quit.
+                            if let Some(m) = c.meeting.try_lock().and_then(|mut g| g.take()) {
+                                let id = m.id;
+                                let secs = m.offset as f64 + m.started.elapsed().as_secs_f64();
+                                let segs = meeting::clean_transcript(&m.segments.lock());
+                                let transcript = serde_json::to_string(&segs).unwrap_or_default();
+                                let notepad = m.my_notes.lock().clone();
+                                c.store.update_meeting_recording(id, secs, &transcript, &notepad);
+                                c.store.set_meeting_live(id, false);
+                            }
                         }
                         app.exit(0)
                     }

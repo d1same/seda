@@ -22,8 +22,22 @@ export default function ShortcutPicker({ which, settings, update, big }: { which
   const key = which === "fix" ? "fix_binding" : "dictate_binding";
   const b = settings[key];
 
-  const start = () => { setHint(null); setWaiting(true); api.setHotkeysPaused(true); };
+  const start = () => {
+    window.dispatchEvent(new CustomEvent("seda-shortcut-capture", { detail: which }));
+    setHint(null);
+    setWaiting(true);
+    api.setHotkeysPaused(true);
+  };
   const stop = useCallback(() => { setWaiting(false); api.setHotkeysPaused(false); }, []);
+
+  // Cancel if another ShortcutPicker on the page starts capturing.
+  useEffect(() => {
+    const onOther = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== which) setWaiting(false);
+    };
+    window.addEventListener("seda-shortcut-capture", onOther);
+    return () => window.removeEventListener("seda-shortcut-capture", onOther);
+  }, [which]);
 
   useEffect(() => {
     if (!waiting) return;

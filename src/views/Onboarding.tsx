@@ -4,7 +4,7 @@ import { emitLocal, inTauri, on } from "../lib/events";
 import ShortcutPicker from "./ShortcutPicker";
 import MicPicker from "./MicPicker";
 import Logo from "./Logo";
-import { LANGUAGES } from "../lib/languages";
+import { LANGUAGES, isRtlLanguage } from "../lib/languages";
 import type { Update } from "./sections/ui";
 import "./onboarding.css";
 
@@ -67,8 +67,8 @@ function Welcome({ settings, update, next }: { settings: Settings; update: Updat
       <p className="lead">Talk naturally — in your language, English, or both — and Seda types it properly wherever your cursor is.</p>
       <ul className="onb-facts">
         <li><b>Private.</b> The AI runs on this computer. Nothing you say leaves it.</li>
-        <li><b>One download.</b> Two AI models, about 5 GB in total. Takes 5–10 minutes.</li>
-        <li><b>Two minutes after that</b> you're dictating.</li>
+        <li><b>One-time download.</b> Open-weight AI models (550 MB–5 GB depending on your package). After setup, Seda works 100% offline.</li>
+        <li><b>99+ languages.</b> Speak in any language, switch mid-sentence, or tune for your accent as you go.</li>
       </ul>
       <label className="onb-name">
         <span>What should Seda call you?</span>
@@ -85,7 +85,7 @@ function Language({ settings, update, next }: { settings: Settings; update: Upda
     <section className="onb-panel">
       <div className="label">Setup · 2 of 6</div>
       <h1>What language do you speak?</h1>
-      <p className="lead">Pick Auto-detect for any language automatically, English only, or a second language (Persian uses a fine-tuned model and mixes with English).</p>
+      <p className="lead">Pick Auto-detect to speak any of 99+ languages seamlessly, or choose your primary language (Persian uses a dedicated fine-tuned Farsi + English model).</p>
       <div className="langs">
         {LANGUAGES.map((l) => (
           <button key={l.code} className={`lang ${settings.language === l.code ? "on" : ""}`} onClick={() => update("language", l.code)}>
@@ -151,6 +151,8 @@ function Download({ info, pack, status, next, back }: { info: SetupInfo; pack: P
   }, [pack, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const modelsReady = status.asr === "ready" && (pack === "speech" || status.llm === "ready");
+  const modelError = phase === "done" && (status.asr === "error" || (pack !== "speech" && status.llm === "error"));
+  const modelErrorText = status.asr_error || status.llm_error || "One of the local AI models failed to start.";
   const allFound = items.every((i) => i.state === "ready");
 
   return (
@@ -184,10 +186,20 @@ function Download({ info, pack, status, next, back }: { info: SetupInfo; pack: P
           </div>
         </div>
       )}
+      {modelError && (
+        <div className="onb-error">
+          <b>Couldn't start the local AI model.</b> {modelErrorText}
+          <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+            <button className="btn primary" onClick={() => api.reloadModels()}>Retry</button>
+            <button className="btn" onClick={back}>Choose another package</button>
+            <button className="btn ghost" onClick={next}>Continue anyway</button>
+          </div>
+        </div>
+      )}
       <div className="onb-actions">
         {phase === "running" && !allFound && <button className="btn ghost" onClick={() => api.setupCancel()}>Cancel</button>}
         <button className="btn primary big-btn" disabled={phase !== "done" || !modelsReady} onClick={next}>
-          {phase !== "done" ? "Downloading…" : modelsReady ? "Continue →" : "Starting the models…"}
+          {phase !== "done" ? "Downloading…" : modelsReady ? "Continue →" : modelError ? "Waiting on model…" : "Starting the models…"}
         </button>
       </div>
     </section>
@@ -196,7 +208,7 @@ function Download({ info, pack, status, next, back }: { info: SetupInfo; pack: P
 
 function Microphone({ settings, update, next }: { settings: Settings; update: Update; next: () => void }) {
   const [level, setLevel] = useState(0);
-  const [peak, setPeak] = useState(0);
+  const [heard, setHeard] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const [silentFor, setSilentFor] = useState(0);
@@ -204,9 +216,12 @@ function Microphone({ settings, update, next }: { settings: Settings; update: Up
   // Restart the meter whenever a different microphone is picked.
   useEffect(() => {
     setErr(null);
-    setPeak(0);
+    setHeard(false);
     setSilentFor(0);
-    const off = on<number>("mic-level", (l) => { setLevel(l); setPeak((p) => Math.max(p * 0.97, l)); });
+    const off = on<number>("mic-level", (l) => {
+      setLevel(l);
+      if (l > 0.12) setHeard(true);
+    });
     const tick = setInterval(() => setSilentFor((s) => s + 1), 1000);
     if (inTauri) api.micTestStart().catch((e) => setErr(String(e)));
     else {
@@ -219,7 +234,6 @@ function Microphone({ settings, update, next }: { settings: Settings; update: Up
 
   const cells = 28;
   const lit = Math.round(Math.min(1, level * 1.6) * cells);
-  const heard = peak > 0.12;
   const stuck = !heard && silentFor >= 5;
 
   return (
@@ -258,10 +272,17 @@ function TryIt({ settings, finish }: { settings: Settings; finish: () => void })
   const [result, setResult] = useState<string | null>(null);
   useEffect(() => on("history-changed", () => api.history(1).then((h) => setResult(h[0]?.cleaned ?? null))), []);
   const key = bindingShort(settings.dictate_binding);
-  const sample = useMemo(
-    () => (settings.language === "fa" ? "سلام! فردا ساعت ده جلسه داریم، نه ببخشید، ساعت یازده." : "Let's meet tomorrow at ten — no wait, at eleven."),
-    [settings.language],
-  );
+  const sample = useMemo(() => {
+    switch (settings.language) {
+      case "fa": return "سلام! فردا ساعت ده جلسه داریم، نه ببخشید، ساعت یازده.";
+      case "es": return "Nos vemos mañana a las diez — no, espera, mejor a las once.";
+      case "fr": return "On se retrouve demain à dix heures — non attends, à onze heures.";
+      case "de": return "Treffen wir uns morgen um zehn — nein warte, lieber um elf.";
+      case "ar": return "لنلتقي غداً الساعة العاشرة، لا عفواً، الساعة الحادية عشرة.";
+      default: return "Let's meet tomorrow at ten — no wait, at eleven.";
+    }
+  }, [settings.language]);
+  const rtl = isRtlLanguage(settings.language);
 
   return (
     <section className="onb-panel">
@@ -270,9 +291,15 @@ function TryIt({ settings, finish }: { settings: Settings; finish: () => void })
       <p className="lead">
         Click in the box, then hold <span className="keycap">{key}</span> and say:
       </p>
-      <blockquote dir={settings.language === "fa" ? "rtl" : "ltr"} className={settings.language === "fa" ? "fa" : ""}>{sample}</blockquote>
+      <blockquote dir={rtl ? "rtl" : "ltr"} className={rtl ? "fa" : ""}>{sample}</blockquote>
       <textarea className="field onb-try" dir="auto" autoFocus placeholder="Your words appear here…" />
-      {result && <div className="onb-ok">✓ It works. Notice it dropped the part you took back.</div>}
+      {result && (
+        <div className="onb-ok">
+          {settings.cleanup
+            ? "✓ It works. Notice how Seda cleaned up the part you took back."
+            : "✓ It works. Seda transcribed your voice directly into the box."}
+        </div>
+      )}
       <div className="onb-actions">
         <button className="btn primary big-btn" onClick={finish}>{result ? "Finish →" : "Skip and finish"}</button>
       </div>

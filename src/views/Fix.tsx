@@ -1,17 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, bindingShort, type Settings } from "../lib/api";
 import { emitLocal, inTauri, on } from "../lib/events";
 import { changeCount, diffWords } from "../lib/diff";
+import { languageByCode } from "../lib/languages";
 import Logo from "./Logo";
 import "./fix.css";
 
-const MODES: { id: string; label: string }[] = [
+const BASE_MODES: { id: string; label: string }[] = [
   { id: "grammar", label: "Fix grammar" },
   { id: "formal", label: "More formal" },
   { id: "friendly", label: "Friendlier" },
   { id: "shorter", label: "Shorter" },
   { id: "to_en", label: "→ English" },
-  { id: "to_fa", label: "→ فارسی" },
 ];
 
 const DEMO_IN = "hi sam, i has went to the meeting yesterday and we discuss about the budget, its was good but we needs more datas before friday.";
@@ -21,28 +21,41 @@ const DEMO_OUT: Record<string, string> = {
   friendly: "Hi Sam! I went to the meeting yesterday and we talked through the budget. It went well, we just need a bit more data before Friday.",
   shorter: "Hi Sam, yesterday's budget meeting went well, but we need more data by Friday.",
   to_fa: "سلام سم، دیروز به جلسه رفتم و درباره‌ی بودجه صحبت کردیم. خوب بود، ولی تا جمعه به داده‌های بیشتری نیاز داریم.",
+  to_es: "Hola Sam, fui a la reunión de ayer y hablamos del presupuesto. Estuvo bien, pero necesitamos más datos antes del viernes.",
   to_en: "Hi Sam, I went to the meeting yesterday and we discussed the budget. It was good, but we need more data before Friday.",
 };
 
 export default function Fix() {
   const [original, setOriginal] = useState("");
   const [mode, setMode] = useState("grammar");
+  const modeRef = useRef("grammar");
   const [result, setResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showDiff, setShowDiff] = useState(true);
+  const [copied, setCopied] = useState(false);
   const [settings, setSettings] = useState<Settings | null>(null);
 
+  const modes = useMemo(() => {
+    const code = settings?.language;
+    const second = code && code !== "en" && code !== "auto" ? languageByCode(code) : languageByCode("es");
+    return second ? [...BASE_MODES, { id: `to_${second.code}`, label: `→ ${second.native}` }] : BASE_MODES;
+  }, [settings?.language]);
+
   useEffect(() => {
+    document.documentElement.style.setProperty("color-scheme", "only light", "important");
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
     const a = on<{ original: string }>("fix-open", (p) => {
       setOriginal(p.original);
+      modeRef.current = "grammar";
       setMode("grammar");
       setResult(null);
       setError(null);
+      setCopied(false);
       api.getSettings().then(setSettings).catch(() => {});
     });
     const b = on<{ mode: string; text?: string; error?: string }>("fix-result", (p) => {
+      if (p.mode !== modeRef.current) return;
       if (p.error) setError(p.error);
       else setResult(p.text ?? "");
     });
@@ -55,9 +68,11 @@ export default function Fix() {
   }, []);
 
   const run = (m: string) => {
+    modeRef.current = m;
     setMode(m);
     setResult(null);
     setError(null);
+    setCopied(false);
     if (inTauri) api.fixRewrite(m);
     else setTimeout(() => emitLocal("fix-result", { mode: m, text: DEMO_OUT[m] ?? DEMO_OUT.grammar }), 900);
   };
@@ -68,7 +83,12 @@ export default function Fix() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") cancel();
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); accept(); }
+      if (e.key === "Enter" && !e.shiftKey) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "BUTTON" || tag === "SELECT") return;
+        e.preventDefault();
+        accept();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -94,7 +114,7 @@ export default function Fix() {
         </header>
 
         <div className="fix-modes">
-          {MODES.map((m) => (
+          {modes.map((m) => (
             <button key={m.id} className={m.id === mode ? "on" : ""} onClick={() => run(m.id)}>
               {m.label}
             </button>
@@ -128,7 +148,7 @@ export default function Fix() {
           )}
           <div className="spacer" />
           <button className="btn ghost" onClick={cancel}>Cancel <span className="keycap">Esc</span></button>
-          <button className="btn" disabled={!result} onClick={() => result && navigator.clipboard.writeText(result)}>Copy</button>
+          <button className="btn" disabled={!result} onClick={() => { if (!result) return; navigator.clipboard.writeText(result).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {}); }}>{copied ? "Copied" : "Copy"}</button>
           <button className="btn accent" disabled={!result} onClick={accept}>Replace <span className="keycap dark">↵</span></button>
         </footer>
       </div>

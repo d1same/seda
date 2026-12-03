@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, type Settings, type Status } from "../../lib/api";
 import { Head, Row, type Update } from "./ui";
 
 function PathField({ value, onSave }: { value: string; onSave: (v: string) => void }) {
   const [v, setV] = useState(value);
+  useEffect(() => { setV(value); }, [value]);
   return (
     <div style={{ display: "flex", gap: 8, width: "100%" }}>
       <input className="field mono" style={{ fontSize: 12 }} value={v} onChange={(e) => setV(e.target.value)} spellCheck={false} />
@@ -13,23 +14,28 @@ function PathField({ value, onSave }: { value: string; onSave: (v: string) => vo
 }
 
 const lamp = (s: string) => (s === "ready" ? "ok" : s === "loading" ? "busy" : s === "error" ? "err" : "");
+const fileName = (p: string) => p.split(/[\\/]/).pop() || "";
 
 export default function Engine({ settings, update, status, embedded }: { settings: Settings; update: Update; status: Status; embedded?: boolean }) {
+  const asrLabel = status.asr_model || fileName(settings.whisper_model) || "Not downloaded";
+  const asrDevice = status.asr_gpu === true ? " · GPU" : status.asr_gpu === false ? " · CPU" : "";
+  const llmLabel = status.llm === "off" ? "Off (speech-only mode)" : status.llm_model || fileName(settings.llm_model) || "Not downloaded";
+
   return (
     <>
       {!embedded && <Head n="Engine" title="Models on this PC" />}
-      <Row title="Models" help="Both run on this PC's graphics card. Restart them after changing a file below.">
+      <Row title="Models" help="Runs locally on your graphics card (or CPU fallback). Restart after changing a file below.">
         <button className="btn" onClick={() => api.reloadModels()}>Restart models</button>
       </Row>
-      <Row top title="Speech model" help={<><span className={`lamp ${lamp(status.asr)}`} style={{ display: "inline-block", marginRight: 6 }} />Persian Whisper turbo (vhdm), q5_0</>}>
+      <Row top title="Speech model" help={<><span className={`lamp ${lamp(status.asr)}`} style={{ display: "inline-block", marginRight: 6 }} />{asrLabel}{asrDevice}</>}>
         <PathField value={settings.whisper_model} onSave={(v) => update("whisper_model", v)} />
         {status.asr_error && <div className="error-text">{status.asr_error}</div>}
       </Row>
-      <Row top title="Writing AI" help={<><span className={`lamp ${lamp(status.llm)}`} style={{ display: "inline-block", marginRight: 6 }} />Gemma 4 E4B, Q4_K_M</>}>
+      <Row top title="Writing AI" help={<><span className={`lamp ${lamp(status.llm)}`} style={{ display: "inline-block", marginRight: 6 }} />{llmLabel}</>}>
         <PathField value={settings.llm_model} onSave={(v) => update("llm_model", v)} />
         {status.llm_error && <div className="error-text">{status.llm_error}</div>}
       </Row>
-      <Row top title="AI server" help="llama.cpp server (Vulkan build), started and stopped by Seda.">
+      <Row top title="AI server" help="llama.cpp server (local), started and stopped automatically by Seda.">
         <PathField value={settings.llm_server} onSave={(v) => update("llm_server", v)} />
       </Row>
       <TestRow />

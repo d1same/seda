@@ -163,6 +163,37 @@ fn set_private(cb: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::E
 
 const VK_LEFT: u16 = 0x25;
 
+fn open_clipboard() -> anyhow::Result<arboard::Clipboard> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match arboard::Clipboard::new() {
+            Ok(cb) => return Ok(cb),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!("clipboard busy: {:?}", last_err))
+}
+
+/// True if `s` contains right-to-left (Arabic, Persian, Hebrew, Urdu) characters, where Shift+Left
+/// moves visually left rather than logically back and can corrupt text in-place.
+pub fn contains_rtl(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0590}'..='\u{06FF}'
+                | '\u{0750}'..='\u{077F}'
+                | '\u{08A0}'..='\u{08FF}'
+                | '\u{FB50}'..='\u{FDFF}'
+                | '\u{FE70}'..='\u{FEFF}'
+        )
+    })
+}
+
 /// Select the draft just before the caret, then paste `new` over it.
 /// The caret has to still be at the end of the draft this just typed.
 pub fn replace_tail(old: &str, new: &str) -> anyhow::Result<()> {
@@ -171,24 +202,25 @@ pub fn replace_tail(old: &str, new: &str) -> anyhow::Result<()> {
     if is_console(hwnd) || is_remote_desktop_hwnd(hwnd) {
         anyhow::bail!("in-place replacement is disabled in remote desktop and terminal windows");
     }
+    if contains_rtl(old) {
+        anyhow::bail!("in-place replacement is skipped for RTL/BiDi text to prevent visual selection corruption");
+    }
     if foreground_is_elevated() {
         copy_private(new)?;
         anyhow::bail!("This window runs as administrator, so Windows blocks typing into it. The text is on your clipboard — press Ctrl+V.");
     }
-    // One Left press moves over one grapheme cluster, not one char: a ZWNJ (inside Persian words
-    // like «می‌کنم») joins the letter before it, and CRLF is one step. Counting chars would select
-    // past the draft and overwrite the user's own text.
-    let n = old.graphemes(true).count();
+    // One Left press moves over one grapheme cluster, not one char: CRLF is one step, and combining
+    // marks join the base letter. Counting chars would select past the draft.
+    let raw_old = old.replace('\r', "");
+    let n = raw_old.graphemes(true).count();
     if n == 0 || n > 1500 {
         anyhow::bail!("nothing to replace");
     }
     // Check the draft is really what sits before the caret (the user may have clicked or typed
     // since). Apps without a text pattern return nothing; those rely on the caller's user-input guard.
-    let before = text_before_caret(old.chars().count() + 8);
-    let norm = |t: &str| t.replace('\r', "").trim_end().to_string();
+    let before = text_before_caret(raw_old.chars().count() + 8).replace('\r', "");
     // A long draft is read back only partly (the reader stops at 800 characters): compare what fits.
-    let (before, old) = (norm(&before), norm(old));
-    let tail: String = old.chars().skip(old.chars().count().saturating_sub(before.chars().count())).collect();
+    let tail: String = raw_old.chars().skip(raw_old.chars().count().saturating_sub(before.chars().count())).collect();
     if !before.is_empty() && !before.ends_with(&tail) {
         anyhow::bail!("the draft is no longer just before the cursor; leaving the first paste");
     }
@@ -255,15 +287,45 @@ pub fn paste(text: &str) -> anyhow::Result<()> {
     paste_for(text, is_remote_desktop_hwnd(foreground()))
 }
 
+enum SavedClipboard {
+    Text(String),
+    Image { width: usize, height: usize, bytes: Vec<u8> },
+    Empty,
+}
+
+fn save_clipboard(cb: &mut arboard::Clipboard) -> SavedClipboard {
+    if let Ok(t) = cb.get_text() {
+        return SavedClipboard::Text(t);
+    }
+    if let Ok(img) = cb.get_image() {
+        return SavedClipboard::Image { width: img.width, height: img.height, bytes: img.bytes.into_owned() };
+    }
+    SavedClipboard::Empty
+}
+
+fn restore_clipboard(cb: &mut arboard::Clipboard, saved: SavedClipboard) {
+    match saved {
+        SavedClipboard::Text(p) => {
+            let _ = set_private(cb, &p);
+        }
+        SavedClipboard::Image { width, height, bytes } => {
+            let _ = cb.set_image(arboard::ImageData { width, height, bytes: std::borrow::Cow::Owned(bytes) });
+        }
+        SavedClipboard::Empty => {
+            let _ = cb.clear();
+        }
+    }
+}
+
 pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
     if foreground_is_elevated() {
-        let mut cb = arboard::Clipboard::new()?;
+        let mut cb = open_clipboard()?;
         CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst);
         set_private(&mut cb, text)?;
         anyhow::bail!("This window runs as administrator, so Windows blocks typing into it. The text is on your clipboard — press Ctrl+V.");
     }
-    let mut cb = arboard::Clipboard::new()?;
-    let previous = cb.get_text().ok();
+    let mut cb = open_clipboard()?;
+    let previous = save_clipboard(&mut cb);
     let generation = CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     set_private(&mut cb, text)?;
     // RDP syncs the host clipboard over a virtual channel (`rdpclip.exe`), which takes ~150-300 ms
@@ -277,16 +339,9 @@ pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
         if CLIPBOARD_GEN.load(Ordering::SeqCst) != generation {
             return;
         }
-        let Ok(mut cb) = arboard::Clipboard::new() else { return };
+        let Ok(mut cb) = open_clipboard() else { return };
         if cb.get_text().ok().as_deref() == Some(ours.as_str()) {
-            match previous {
-                Some(p) => {
-                    let _ = set_private(&mut cb, &p); // it's already in history from when it was copied
-                }
-                None => {
-                    let _ = cb.clear();
-                }
-            }
+            restore_clipboard(&mut cb, previous);
         }
     });
     Ok(())
@@ -295,8 +350,8 @@ pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
 /// Copy the current selection of the focused app. Returns None if nothing is selected.
 pub fn copy_selection() -> Option<String> {
     let remote = is_remote_desktop_hwnd(foreground());
-    let mut cb = arboard::Clipboard::new().ok()?;
-    let previous = cb.get_text().ok();
+    let mut cb = open_clipboard().ok()?;
+    let previous = save_clipboard(&mut cb);
     let marker = "\u{2063}seda-empty\u{2063}";
     CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst);
     set_private(&mut cb, marker).ok()?;
@@ -316,20 +371,13 @@ pub fn copy_selection() -> Option<String> {
             }
         }
     }
-    match previous {
-        Some(p) => {
-            let _ = set_private(&mut cb, &p);
-        }
-        None => {
-            let _ = cb.clear();
-        }
-    }
+    restore_clipboard(&mut cb, previous);
     got.filter(|s| !s.trim().is_empty())
 }
 
 /// Put text on the clipboard (kept out of clipboard history) without pasting it.
 pub fn copy_private(text: &str) -> anyhow::Result<()> {
-    let mut cb = arboard::Clipboard::new()?;
+    let mut cb = open_clipboard()?;
     CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst);
     set_private(&mut cb, text)?;
     Ok(())
@@ -614,21 +662,31 @@ pub fn tcp_listener_pids(port: u16) -> Vec<u32> {
     unsafe {
         let mut size = 0u32;
         let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
-        let words = (size as usize + 1024).div_ceil(std::mem::size_of::<u32>()).max(64);
-        let mut buf = vec![0u32; words];
-        let mut buf_bytes = (buf.len() * std::mem::size_of::<u32>()) as u32;
-        if GetExtendedTcpTable(Some(buf.as_mut_ptr() as *mut _), &mut buf_bytes, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) != 0 {
-            return Vec::new();
+        for _ in 0..3 {
+            let words = (size as usize + 1024).div_ceil(std::mem::size_of::<u32>()).max(64);
+            let mut buf = vec![0u32; words];
+            let mut buf_bytes = (buf.len() * std::mem::size_of::<u32>()) as u32;
+            let rc = GetExtendedTcpTable(Some(buf.as_mut_ptr() as *mut _), &mut buf_bytes, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            if rc == 122 {
+                // ERROR_INSUFFICIENT_BUFFER: table grew between size query and read; retry.
+                size = buf_bytes;
+                continue;
+            }
+            if rc != 0 {
+                return Vec::new();
+            }
+            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            return rows
+                .iter()
+                .filter(|r| {
+                    u16::from_be((r.dwLocalPort & 0xFFFF) as u16) == port
+                        && (r.dwLocalAddr == loopback || r.dwLocalAddr == 0)
+                })
+                .map(|r| r.dwOwningPid)
+                .collect();
         }
-        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        rows.iter()
-            .filter(|r| {
-                u16::from_be((r.dwLocalPort & 0xFFFF) as u16) == port
-                    && (r.dwLocalAddr == loopback || r.dwLocalAddr == 0)
-            })
-            .map(|r| r.dwOwningPid)
-            .collect()
+        Vec::new()
     }
 }
 

@@ -50,10 +50,14 @@ export function escHtml(s: string): string {
 }
 
 function rtlAttr(s: string): string {
-  const m = s.match(/[A-Za-z\u0600-\u06FF\uFB50-\uFEFF]/);
+  const m = s.match(/[A-Za-z\u0590-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFEFF]/);
   if (!m) return "";
   const code = m[0].charCodeAt(0);
-  const isRtl = (code >= 0x0600 && code <= 0x06ff) || (code >= 0xfb50 && code <= 0xfeff);
+  const isRtl =
+    (code >= 0x0590 && code <= 0x06ff) ||
+    (code >= 0x0750 && code <= 0x077f) ||
+    (code >= 0x08a0 && code <= 0x08ff) ||
+    (code >= 0xfb50 && code <= 0xfeff);
   return isRtl ? ' dir="rtl"' : "";
 }
 
@@ -454,7 +458,18 @@ export function buildCleanCopyPayload(sel: Selection): { plain: string; html?: s
   const frag = range.cloneContents();
 
   // Remove any UI chrome nodes cloned into the fragment.
+  const hadCites = !!frag.querySelector(".cite, .cite-btn");
   frag.querySelectorAll(STRIP_SELECTOR).forEach((n) => n.remove());
+  // Stripping inline citation buttons ("Thursday [1].") can leave a stray space before punctuation.
+  if (hadCites) {
+    const walker = document.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      if (node.nodeValue) {
+        node.nodeValue = node.nodeValue.replace(/[ \t]+([.,!?;:،؟])/g, "$1").replace(/ {2,}/g, " ");
+      }
+    }
+  }
 
   const hasBlockElements = !!frag.querySelector(BLOCK_CHILD_SELECTOR);
   const commonEl =

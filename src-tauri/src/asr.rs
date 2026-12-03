@@ -9,27 +9,51 @@ use whisper_rs::{
 
 pub struct Asr {
     ctx: WhisperContext,
-    /// Running on the graphics card. On CPU we use greedy decoding (about 2x faster than beam search).
+    /// Running on the graphics card. On CPU we use greedy decoding; on GPU we also retry low-confidence
+    /// accented or noisy clips with beam search.
     pub gpu: bool,
     /// Silero voice-activity detector, if its model sits next to the speech model.
     vad: Option<Mutex<WhisperVadContext>>,
+    /// Serializes whisper.cpp decode calls so a live meeting chunk and a dictation never race on Vulkan.
+    decode_lock: Mutex<()>,
 }
 
 /// Less real speech than this (after the detector) is treated as "nothing said".
-const MIN_SPEECH_SECS: f32 = 0.3;
+/// Low enough to keep crisp one-word replies ("Yes", "OK", "بله", "Sí").
+const MIN_SPEECH_SECS: f32 = 0.18;
 
-/// Phrases Whisper tends to invent on silence or noise.
+/// Unconditional Whisper watermark / caption hallucinations on silence or noise (multilingual).
 const HALLUCINATIONS: &[&str] = &[
-    "thanks for watching", "thank you for watching", "subscribe", "زیرنویس", "ممنون که تماشا", "خداحافظ",
-    "amara.org", "مشترک شوید",
+    "thanks for watching", "thank you for watching", "please subscribe", "subscribe to my channel",
+    "amara.org", "subtitles by", "captioned by",
+    "زیرنویس", "ممنون که تماشا", "مشترک شوید",
+    "gracias por ver", "suscríbete", "merci d'avoir regardé", "sous-titres",
+    "vielen dank fürs zuschauen", "untertitel", "obrigado por assistir", "grazie per la visione",
+    "شكرا للمشاهدة", "اشترك في القناة", "спасибо за просмотр", "izlediğiniz için teşekkürler",
+    "ご視聴ありがとうございました", "시청해 주셔서 감사합니다", "字幕",
+];
+
+/// Short standalone phrases Whisper often hallucinates on silence/noise, but which can also be real
+/// speech — only drop when the entire utterance matches AND confidence is weak or no_speech is elevated.
+const SOFT_HALLUCINATIONS: &[&str] = &[
+    "thank you", "thanks", "bye", "goodbye", "subscribe", "you", "hmm",
+    "خداحافظ", "ممنون", "مرسی", "gracias", "merci", "danke", "obrigado", "شكرا",
 ];
 
 /// Below this Farsi-decode confidence, also try English. Tuned on the bake-off clips:
 /// Farsi/mixed speech scored 0.94–0.99, pure English decoded as Farsi scored 0.72–0.80.
 const FALLBACK_BELOW: f32 = 0.90;
-/// Noise filter (see `transcribe`); tuned on recorded room noise vs. real speech.
-const NO_SPEECH_ABOVE: f32 = 0.6;
-const KEEP_ABOVE: f32 = 0.5;
+/// Below this confidence on other non-English languages, also check English for code-switching.
+const OTHER_FALLBACK_BELOW: f32 = 0.74;
+/// Below this confidence on GPU, run a beam-search rescue pass (helps heavy accents & jargon).
+const BEAM_RESCUE_BELOW: f32 = 0.72;
+/// Coupled noise filter: allows heavily accented speech (low no_speech + moderate conf) while
+/// still rejecting background noise and silence hallucinations.
+const NO_SPEECH_HARD: f32 = 0.78;
+const CONF_HARD: f32 = 0.30;
+const NO_SPEECH_SOFT: f32 = 0.48;
+const CONF_SOFT: f32 = 0.52;
+const KEEP_ABOVE: f32 = 0.48;
 
 impl Asr {
     pub fn load(path: &str, gpu: bool) -> Result<Self> {
@@ -49,7 +73,16 @@ impl Asr {
             if gpu { "GPU" } else { "CPU" },
             if vad.is_some() { "on" } else { "missing, noise filter weaker" }
         ));
-        Ok(Self { ctx, gpu, vad })
+        Ok(Self { ctx, gpu, vad, decode_lock: Mutex::new(()) })
+    }
+
+    /// Runs a real 1-second silent decode bypassing VAD so Vulkan compiles its shaders on startup
+    /// (and any GPU driver crash triggers CPU fallback right away instead of on the first dictation).
+    pub fn warmup(&self, language: &str) -> Result<()> {
+        let lang = if language.is_empty() { "auto" } else { language };
+        let silence = vec![0.0f32; crate::audio::RATE as usize];
+        let _ = self.decode(&silence, lang, &[], false)?;
+        Ok(())
     }
 
     /// For transcribing while you talk: if `audio` contains finished speech followed by a pause of
@@ -61,11 +94,12 @@ impl Asr {
         if (audio.len() as f32) < rate * 2.5 {
             return None;
         }
+        let norm = crate::audio::normalize_for_asr(audio);
         let mut params = WhisperVadParams::new();
-        params.set_threshold(0.5);
-        params.set_min_speech_duration(200);
+        params.set_threshold(0.45);
+        params.set_min_speech_duration(150);
         params.set_min_silence_duration(500);
-        let segments: Vec<_> = vad.lock().segments_from_samples(params, audio).ok()?.collect();
+        let segments: Vec<_> = vad.lock().segments_from_samples(params, &norm).ok()?.collect();
         let len_s = audio.len() as f32 / rate;
         // Last segment that ended well before "now" (the user paused after it).
         let done = segments.iter().rev().find(|s| len_s - s.end / 100.0 >= 0.7)?;
@@ -78,8 +112,8 @@ impl Asr {
     fn speech_only(&self, audio: &[f32]) -> Option<Vec<f32>> {
         let Some(vad) = &self.vad else { return Some(audio.to_vec()) };
         let mut params = WhisperVadParams::new();
-        params.set_threshold(0.5);
-        params.set_min_speech_duration(200);
+        params.set_threshold(0.42);
+        params.set_min_speech_duration(120);
         let segments: Vec<_> = vad.lock().segments_from_samples(params, audio).ok()?.collect();
         let rate = crate::audio::RATE as f32;
         let speech: f32 = segments.iter().map(|s| (s.end - s.start) / 100.0).sum();
@@ -94,34 +128,66 @@ impl Asr {
         Some(audio[start..end.max(start)].to_vec())
     }
 
-    /// Every language means "<language> + English": decode in the chosen language, and if Whisper is
-    /// unsure, also as English and keep the more confident one. (Decoding pure English speech as,
-    /// say, Farsi gives phonetic nonsense.)
+    /// Every explicit language also tolerates English code-switching: decode in the chosen language
+    /// first, and only check English when Whisper looks unsure (or when Persian decoded English
+    /// phonetically in Persian script). On GPU, low-confidence clips get a beam-search rescue pass
+    /// to improve accuracy on heavy accents and unfamiliar names.
     pub fn transcribe(&self, audio: &[f32], language: &str, vocab: &[String]) -> Result<String> {
-        let Some(trimmed) = self.speech_only(audio) else { return Ok(String::new()) };
+        let norm = crate::audio::normalize_for_asr(audio);
+        let Some(trimmed) = self.speech_only(&norm) else { return Ok(String::new()) };
         let audio = &trimmed[..];
-        let best = if language == "en" || language == "auto" {
-            self.decode(audio, language, vocab)?
-        } else {
-            let first = self.decode(audio, language, vocab)?;
-            // A confident decode that is actually Persian can skip the second pass.
+        let (mut best, best_lang) = if language == "en" || language == "auto" {
+            (self.decode(audio, language, vocab, false)?, language)
+        } else if language == "fa" {
+            let first = self.decode(audio, "fa", vocab, false)?;
+            // A confident decode that is actually Persian skips the second pass.
             // English spoken into the Persian model is confident too, but it is not Persian
-            // (یس، فرسی): that one is decoded again as English.
-            let confident_persian = first.conf >= FALLBACK_BELOW && looks_like_persian(&first.text);
-            if confident_persian || looping(&first.text) {
-                first
+            // (یس، فرسی): decode that again as English.
+            let confident_persian = first.conf >= FALLBACK_BELOW && !looping(&first.text) && looks_like_persian(&first.text);
+            if confident_persian {
+                (first, "fa")
             } else {
-                let en = self.decode(audio, "en", vocab)?;
-                prefer_english(first, en)
+                let en = self.decode(audio, "en", vocab, false)?;
+                let (picked, switched) = prefer_english_fa(first, en);
+                (picked, if switched { "en" } else { "fa" })
+            }
+        } else {
+            let first = self.decode(audio, language, vocab, false)?;
+            if first.conf >= OTHER_FALLBACK_BELOW && !first.text.trim().is_empty() && !looping(&first.text) {
+                (first, language)
+            } else {
+                let en = self.decode(audio, "en", vocab, false)?;
+                let (picked, switched) = prefer_english_other(language, first, en);
+                (picked, if switched { "en" } else { language })
             }
         };
+
+        // Accent & jargon rescue on GPU: if greedy decode was uncertain or looped on real speech,
+        // retry once with beam search (beam_size = 3) before accepting or dropping.
+        if self.gpu
+            && (best.conf < BEAM_RESCUE_BELOW
+                || looping(&best.text)
+                || (best.text.trim().is_empty() && best.no_speech < 0.65))
+        {
+            if let Ok(beam) = self.decode(audio, best_lang, vocab, true) {
+                if !beam.text.trim().is_empty()
+                    && !looping(&beam.text)
+                    && (best.text.trim().is_empty() || looping(&best.text) || beam.conf > best.conf + 0.02)
+                {
+                    crate::log::log(format!(
+                        "beam rescue ({best_lang}): conf {:.2} -> {:.2}",
+                        best.conf, beam.conf
+                    ));
+                    best = beam;
+                }
+            }
+        }
+
         if looping(&best.text) {
             crate::log::log("dropped as noise: decoder looped");
             return Ok(String::new());
         }
-        // Background noise makes Whisper invent short phrases ("I don't know.", "Thank you.").
-        // Drop results Whisper itself flags as non-speech, or that it is unsure of in every language.
-        if best.no_speech > NO_SPEECH_ABOVE || best.conf < KEEP_ABOVE {
+        if is_noise(&best) {
             crate::log::log(format!("dropped as noise: conf {:.2}, no_speech {:.2}", best.conf, best.no_speech));
             return Ok(String::new());
         }
@@ -130,20 +196,25 @@ impl Asr {
 
     /// Both decodes with their scores, for the self-test.
     pub fn scores(&self, audio: &[f32]) -> Result<[Decoded; 2]> {
-        Ok([self.decode(audio, "fa", &[])?, self.decode(audio, "en", &[])?])
+        Ok([self.decode(audio, "fa", &[], false)?, self.decode(audio, "en", &[], false)?])
     }
 
     /// One decode: the text, its confidence (mean token probability, 0–1) and Whisper's
     /// probability that the clip holds no speech at all.
-    fn decode(&self, audio: &[f32], language: &str, vocab: &[String]) -> Result<Decoded> {
+    fn decode(&self, audio: &[f32], language: &str, vocab: &[String], beam: bool) -> Result<Decoded> {
+        let _guard = self.decode_lock.lock();
         let secs = audio.len() as f32 / crate::audio::RATE as f32;
-        // Greedy decoding: measured on the 12 test clips it was ~2x faster than beam search
-        // (avg 1.1 s vs 1.9 s, worst 1.6 s vs 4.9 s) with the same text.
-        let strategy = SamplingStrategy::Greedy { best_of: 1 };
+        let strategy = if beam {
+            SamplingStrategy::BeamSearch { beam_size: 3, patience: -1.0 }
+        } else {
+            // Greedy decoding: ~2x faster than beam search with the same text on clear clips.
+            SamplingStrategy::Greedy { best_of: 1 }
+        };
         let mut params = FullParams::new(strategy);
         let lang = if language == "auto" { None } else { Some(language) };
         params.set_language(lang);
-        params.set_n_threads(8);
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8) as i32;
+        params.set_n_threads(threads);
         params.set_translate(false);
         params.set_no_context(true);
         params.set_print_progress(false);
@@ -154,15 +225,15 @@ impl Asr {
         // No temperature fallback: on unclear audio (noise, accents) whisper.cpp otherwise re-decodes
         // up to 5 more times at higher temperatures. That was most of the multi-second waits.
         params.set_temperature_inc(0.0);
-        // Hard cap on output length: fast Persian speech makes ~9 tokens a second. A decode stuck in a loop
+        // Hard cap on output length: fast speech makes ~9 tokens a second. A decode stuck in a loop
         // ("... ... ...") would otherwise run to 224 tokens, seconds of GPU time on noise.
         params.set_max_tokens((secs * 12.0) as i32 + 32);
         if lang.is_some() && secs < 25.0 {
             params.set_audio_ctx(((secs * 50.0) as i32 + 250).min(1500));
         }
-        let sep = if language == "fa" { "، " } else { ", " };
+        let sep = if language == "fa" || language == "ar" || language == "ur" { "، " } else { ", " };
         // Whisper silently truncates initial_prompt past 224 tokens; keep the first 40 entries
-        // (user's name + most relevant terms) so important names are never pushed out.
+        // (user's name + custom terms + learned corrections + attendees).
         let prompt = vocab.iter().take(40).cloned().collect::<Vec<_>>().join(sep);
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
@@ -201,22 +272,40 @@ impl Asr {
         let conf = if n == 0 { 0.0 } else { sum / n as f32 };
         let text = parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
         let text = collapse_repeats(&text);
-        let lower = text.to_lowercase();
-        if HALLUCINATIONS.iter().any(|h| lower.contains(h)) && text.chars().count() < 60 {
+        if is_hallucination(&text, conf, no_speech) {
             return Ok(Decoded { text: String::new(), conf: 0.0, no_speech: 1.0 });
         }
         Ok(Decoded { text, conf, no_speech })
     }
 }
 
+fn is_noise(d: &Decoded) -> bool {
+    d.text.trim().is_empty()
+        || d.no_speech > NO_SPEECH_HARD
+        || d.conf < CONF_HARD
+        || (d.no_speech > NO_SPEECH_SOFT && d.conf < CONF_SOFT)
+}
+
+fn is_hallucination(text: &str, conf: f32, no_speech: f32) -> bool {
+    let lower = text.to_lowercase();
+    if HALLUCINATIONS.iter().any(|h| lower.contains(h)) && text.chars().count() < 80 {
+        return true;
+    }
+    let clean = lower.trim_matches(|c: char| !c.is_alphanumeric() && c != '\u{200c}');
+    if !clean.is_empty() && SOFT_HALLUCINATIONS.contains(&clean) && (no_speech > 0.35 || conf < 0.78) {
+        return true;
+    }
+    false
+}
+
 /// Real Persian, as opposed to English words spelled with Persian letters.
 /// A single short word is not enough: "آن" is both "that" and the English word "and".
 fn looks_like_persian(text: &str) -> bool {
     const MARKERS: &[&str] = &[
-        "سلام", "ممنون", "متشکرم", "باشه", "باشد", "بله", "آره", "اره",
-        "هست", "هستم", "هستند", "است", "این", "برای", "ولی", "اگر", "باید",
-        "داریم", "داره", "دارد", "جلسه", "فردا", "دیروز", "الان", "حالا",
-        "چون", "چرا", "چطور", "کجا", "همین", "همان",
+        "سلام", "ممنون", "متشکرم", "باشه", "باشد", "بله", "آره", "اره", "خوب", "ببخشید",
+        "هست", "هستم", "هستند", "است", "این", "برای", "ولی", "اگر", "باید", "همه",
+        "داریم", "داره", "دارد", "جلسه", "فردا", "دیروز", "الان", "حالا", "کار", "توضیح",
+        "چون", "چرا", "چطور", "کجا", "همین", "همان", "شما", "من", "ما", "کردم", "شد",
     ];
     let mut hits = 0usize;
     let mut verb = false;
@@ -240,22 +329,53 @@ fn latin_fraction(text: &str) -> f32 {
         if c.is_ascii_alphabetic() {
             latin += 1.0;
             letters += 1.0;
-        } else if ('\u{0600}'..='\u{06FF}').contains(&c) {
+        } else if c.is_alphabetic() {
             letters += 1.0;
         }
     }
     if letters == 0.0 { 0.0 } else { latin / letters }
 }
 
-/// Keep the English decode when it came out in English letters and is about as sure.
-fn prefer_english(primary: Decoded, en: Decoded) -> Decoded {
+/// For Persian mode: keep the English decode when it came out in English letters and is about as sure.
+fn prefer_english_fa(primary: Decoded, en: Decoded) -> (Decoded, bool) {
     if en.text.trim().is_empty() || looping(&en.text) || en.conf < KEEP_ABOVE {
-        return primary;
+        return (primary, false);
+    }
+    if primary.text.trim().is_empty() || looping(&primary.text) {
+        return (en, true);
     }
     if latin_fraction(&en.text) >= 0.5 && en.conf + 0.12 >= primary.conf {
-        return en;
+        return (en, true);
     }
-    if en.conf > primary.conf { en } else { primary }
+    if en.conf > primary.conf { (en, true) } else { (primary, false) }
+}
+
+/// For any other explicit language (Spanish, French, German, Arabic, Chinese, Japanese, etc.):
+/// never bias English over the user's chosen language; switch only when primary failed or English
+/// wins by a clear margin.
+fn prefer_english_other(language: &str, primary: Decoded, en: Decoded) -> (Decoded, bool) {
+    if en.text.trim().is_empty() || looping(&en.text) || en.conf < KEEP_ABOVE {
+        return (primary, false);
+    }
+    if primary.text.trim().is_empty() || looping(&primary.text) || is_noise(&primary) {
+        return (en, true);
+    }
+    let non_latin = matches!(
+        language,
+        "ar" | "zh" | "ja" | "hi" | "ru" | "ko" | "uk" | "ur" | "he" | "el" | "th" | "bn"
+    );
+    if non_latin {
+        if latin_fraction(&en.text) >= 0.5 && en.conf > primary.conf + 0.04 {
+            return (en, true);
+        }
+    } else if en.conf > primary.conf + 0.08 {
+        return (en, true);
+    }
+    (primary, false)
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
 }
 
 /// A decode stuck repeating itself ("... ... ...", the same word over and over): noise, not speech.
@@ -288,12 +408,17 @@ pub(crate) fn collapse_repeats(text: &str) -> String {
     let mut out = Vec::with_capacity(c.len());
     let mut i = 0;
     'next: while i < c.len() {
-        for unit in 2..=12 {
+        for unit in 2..=24 {
+            if i + 2 * unit > c.len() {
+                break;
+            }
             let mut reps = 1;
             while i + (reps + 1) * unit <= c.len() && c[i..i + unit] == c[i + reps * unit..i + (reps + 1) * unit] {
                 reps += 1;
             }
-            if reps >= 4 {
+            let cjk_clause = unit >= 4 && c[i..i + unit].iter().any(|ch| is_cjk(*ch));
+            let min_reps = if cjk_clause { 2 } else if unit <= 12 { 4 } else { usize::MAX };
+            if reps >= min_reps {
                 out.extend_from_slice(&c[i..i + unit]);
                 i += reps * unit;
                 continue 'next;
@@ -401,14 +526,45 @@ mod tests {
 
     #[test]
     fn english_letters_win_when_the_scores_are_close() {
-        let picked = prefer_english(heard("یس یو کن", 0.93), heard("Yes, you can", 0.84));
+        let (picked, switched) = prefer_english_fa(heard("یس یو کن", 0.93), heard("Yes, you can", 0.84));
+        assert!(switched);
         assert_eq!(picked.text, "Yes, you can");
     }
 
     #[test]
     fn a_sure_persian_sentence_stays_persian() {
-        let picked = prefer_english(heard("سلام جلسه داریم", 0.98), heard("hello", 0.70));
+        let (picked, switched) = prefer_english_fa(heard("سلام جلسه داریم", 0.98), heard("hello", 0.70));
+        assert!(!switched);
         assert_eq!(picked.text, "سلام جلسه داریم");
+    }
+
+    #[test]
+    fn non_persian_languages_are_not_overwritten_by_english_bias() {
+        let (picked, switched) = prefer_english_other("es", heard("Vamos a revisar el presupuesto mañana", 0.71), heard("Vamos a revise the budget", 0.75));
+        assert!(!switched);
+        assert_eq!(picked.text, "Vamos a revisar el presupuesto mañana");
+        let (picked_en, switched_en) = prefer_english_other("es", heard("hola", 0.55), heard("Let's check the server", 0.86));
+        assert!(switched_en);
+        assert_eq!(picked_en.text, "Let's check the server");
+        let (picked_ar, switched_ar) = prefer_english_other("ar", heard("مرحبا كيف حالك", 0.72), heard("hello how are you", 0.73));
+        assert!(!switched_ar);
+        assert_eq!(picked_ar.text, "مرحبا كيف حالك");
+    }
+
+    #[test]
+    fn accented_speech_passes_noise_filter_while_room_noise_drops() {
+        assert!(!is_noise(&Decoded { text: "Kubernetes cluster".into(), conf: 0.42, no_speech: 0.05 }));
+        assert!(is_noise(&Decoded { text: "thank you".into(), conf: 0.45, no_speech: 0.60 }));
+        assert!(is_noise(&Decoded { text: "uh".into(), conf: 0.25, no_speech: 0.10 }));
+        // Ambiguous phrases are dropped only when noisy/unsure, kept when clearly spoken.
+        assert!(!is_hallucination("خداحافظ", 0.94, 0.05));
+        assert!(is_hallucination("خداحافظ", 0.60, 0.50));
+        assert!(is_hallucination("Thanks for watching!", 0.95, 0.02));
+    }
+
+    #[test]
+    fn cjk_spaceless_repeats_collapse() {
+        assert_eq!(collapse_repeats("明日の会議を確認します明日の会議を確認します"), "明日の会議を確認します");
     }
 
     #[test]

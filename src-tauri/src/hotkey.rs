@@ -89,9 +89,16 @@ pub fn start(dictate: Binding, fix: Binding, tx: Sender<HotkeyEvent>) {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_TIMER {
-                // Skip unhooking while a dictation shortcut is held or recording is active,
-                // otherwise the key-up event could be missed during the brief reinstall gap.
-                let busy = CFG.get().and_then(|cfg| cfg.try_lock()).is_some_and(|c| c.dictate_held || c.recording);
+                // Self-heal if key-up happened over an elevated window and left `dictate_held` stuck.
+                if let Some(mut c) = CFG.get().and_then(|cfg| cfg.try_lock()) {
+                    if c.dictate_held && !binding_physically_down(&c.dictate) {
+                        c.dictate_held = false;
+                        let _ = c.tx.send(HotkeyEvent::DictateUp);
+                    }
+                }
+                // Skip unhooking while a dictation shortcut is held, recording is active, or the lock
+                // is contended, otherwise the key-up event could be missed during the reinstall gap.
+                let busy = CFG.get().is_none_or(|cfg| cfg.try_lock().is_none_or(|c| c.dictate_held || c.recording));
                 if busy {
                     continue;
                 }
@@ -168,6 +175,20 @@ pub fn set_recording(on: bool) {
 
 fn down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+fn binding_physically_down(b: &Binding) -> bool {
+    let vk = if b.kind == "mouse" {
+        match b.code {
+            1 => 0x05, // VK_XBUTTON1
+            2 => 0x06, // VK_XBUTTON2
+            3 => 0x04, // VK_MBUTTON
+            _ => return false,
+        }
+    } else {
+        b.code as i32
+    };
+    down(vk)
 }
 
 fn mods() -> (bool, bool, bool, bool) {

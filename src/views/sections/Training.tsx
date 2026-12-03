@@ -4,49 +4,46 @@ import { useOnHistory } from "../../lib/hooks";
 import type { SectionId } from "../Main";
 import { Head, ToggleRow, type Update } from "./ui";
 
-const GOAL_MIN = 60;
-
 export default function Training({ settings, update, go, embedded }: { settings: Settings; update: Update; go: (s: SectionId) => void; embedded?: boolean }) {
   const [stats, setStats] = useState<TrainingStats | null>(null);
   const load = useCallback(() => { api.trainingStats().then(setStats); }, []);
   useOnHistory(load);
   const minutes = (stats?.seconds ?? 0) / 60;
-  const pct = Math.min(100, (minutes / GOAL_MIN) * 100);
 
   return (
     <>
       {embedded ? (
         <p className="muted" style={{ margin: "8px 0 0", fontSize: 13 }}>
-          Each dictation you correct in History teaches Seda your accent. At about an hour, it can train on your voice overnight.
+          Seda adapts to your accent and vocabulary as you go. Every correction in History or meeting notes updates your local recognition hints immediately.
         </p>
       ) : (
-        <Head n="Voice training" title="Make it learn your accent">
-          Every dictation you correct becomes a lesson: your voice plus the right text. With about an hour of these, Seda can
-          fine-tune the speech model on your own voice, overnight on this PC.
+        <Head n="Self-learning" title="Adapt to your voice & vocabulary">
+          Every correction you save teaches Seda your accent, names, and phrasing right away — completely locally on this PC.
         </Head>
       )}
 
       <div className="gauge">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
-          <div className="label">Collected</div>
-          <div className="mono" style={{ fontSize: 22 }}>
-            {minutes.toFixed(1)} <span className="faint" style={{ fontSize: 13 }}>/ {GOAL_MIN} min · {stats?.samples ?? 0} clips</span>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
+          <div className="label">Saved voice corrections</div>
+          <div className="mono" style={{ fontSize: 20 }}>
+            {stats?.samples ?? 0} <span className="faint" style={{ fontSize: 13 }}>clips · {minutes.toFixed(1)} min · {stats?.total_dictations ?? 0} dictations</span>
           </div>
         </div>
-        <div className="gauge-track"><div className="gauge-fill" style={{ width: `${pct}%` }} /></div>
-        <div className="gauge-scale"><span>0</span><span>15</span><span>30</span><span>45</span><span>60 min</span></div>
+        <p className="faint" style={{ margin: 0, fontSize: 12 }}>
+          Learned terms and fixes feed directly into speech recognition and writing cleanup on your next dictation or meeting.
+        </p>
       </div>
 
       <ol className="steps">
-        <li><span><b>Dictate as usual.</b> Seda keeps the audio of each dictation on this PC.</span></li>
-        <li><span><b>Correct mistakes in History.</b> Only corrected clips are used, so the model learns from your fixes. <button className="btn ghost small" onClick={() => go("history")}>Open History →</button></span></li>
-        <li><span><b>Train overnight.</b> When the bar is full, start training before bed. It runs locally and never uploads your voice. (Available once you reach the goal.)</span></li>
+        <li><span><b>Dictate as usual.</b> Seda adapts to quiet microphones and diverse accents automatically.</span></li>
+        <li><span><b>Correct any misheard word in History.</b> Seda learns accent and jargon fixes safely without corrupting normal phrasing. <button className="btn ghost small" onClick={() => go("history")}>Open History →</button></span></li>
+        <li><span><b>Manage learned words & fixes anytime.</b> Review, add, or remove terms in Words. <button className="btn ghost small" onClick={() => go("words")}>Open Words →</button></span></li>
       </ol>
 
       <div className="group-label label">Recording storage</div>
       <ToggleRow
         title="Keep audio of my dictations"
-        help="Needed for voice training. Stored only in your Seda data folder; deleting a history entry deletes its audio."
+        help="Optional local WAV backup of dictations stored only in your Seda data folder; deleting a history entry deletes its audio."
         on={settings.save_audio}
         onChange={(v) => update("save_audio", v)}
       />

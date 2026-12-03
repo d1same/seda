@@ -31,7 +31,24 @@ export default function Main() {
   const [section, setSectionRaw] = useState<SectionId>("home");
   // A dictation opened full-page; Back returns to the section it was opened from.
   const [opened, setOpened] = useState<HistoryItem | null>(null);
-  const setSection = (s: SectionId) => { setOpened(null); setSectionRaw(s); };
+  const [openMeetingId, setOpenMeetingId] = useState<number | null>(null);
+  const [openAdvanced, setOpenAdvanced] = useState(false);
+  const setSection = (s: SectionId) => {
+    setOpened(null);
+    if (s !== "meetings") setOpenMeetingId(null);
+    if (s !== "settings") setOpenAdvanced(false);
+    setSectionRaw(s);
+  };
+  const openMeeting = (id: number) => {
+    setOpened(null);
+    setOpenMeetingId(id);
+    setSectionRaw("meetings");
+  };
+  const openSettingsAdvanced = () => {
+    setOpened(null);
+    setOpenAdvanced(true);
+    setSectionRaw("settings");
+  };
   const { settings, update } = useSettings();
   const status = useStatus();
   useLocalShortcut(settings?.dictate_binding);
@@ -91,7 +108,7 @@ export default function Main() {
         </nav>
         <div className="rail-foot">
           <UpdateBanner />
-          <button className="status-line" onClick={() => setSection(lamp === "err" ? "settings" : "home")} title={status.asr_error ?? status.llm_error ?? lampText}>
+          <button className="status-line" onClick={() => (lamp === "err" ? openSettingsAdvanced() : setSection("home"))} title={status.asr_error ?? status.llm_error ?? lampText}>
             <span className={`lamp ${lamp}`} />
             {lampText}
           </button>
@@ -107,11 +124,11 @@ export default function Main() {
             {settings && opened && <HistoryDetail key={opened.id} item={opened} back={() => setOpened(null)} />}
             {settings && !opened && (
               <>
-                {section === "home" && <Overview settings={settings} status={status} go={setSection} open={setOpened} />}
-                {section === "meetings" && <Meetings me={settings.user_name} go={setSection} />}
+                {section === "home" && <Overview settings={settings} status={status} go={setSection} open={setOpened} openMeeting={openMeeting} openSettingsAdvanced={openSettingsAdvanced} />}
+                {section === "meetings" && <Meetings me={settings.user_name} go={setSection} initialOpenId={openMeetingId} onOpenedHandled={() => setOpenMeetingId(null)} />}
                 {section === "history" && <History open={setOpened} />}
                 {section === "words" && <Vocabulary />}
-                {section === "settings" && <Settings settings={settings} update={update} status={status} go={setSection} />}
+                {section === "settings" && <Settings settings={settings} update={update} status={status} go={setSection} startAdvanced={openAdvanced} />}
               </>
             )}
           </div>
