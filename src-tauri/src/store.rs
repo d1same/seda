@@ -257,6 +257,20 @@ impl Store {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// Meetings whose recording finished (live = 0) but whose note-writing was interrupted before saving.
+    pub fn unfinished_meetings(&self) -> Vec<i64> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare(
+            "SELECT id FROM meetings WHERE COALESCE(live, 0) = 0 AND trim(COALESCE(title, '')) = '' AND trim(COALESCE(notes, '')) = '' ORDER BY id DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| r.get(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
     pub fn update_my_notes(&self, id: i64, my_notes: &str) {
         let c = self.conn.lock();
         let _ = c.execute("UPDATE meetings SET my_notes=? WHERE id=?", params![my_notes, id]);
@@ -1092,5 +1106,28 @@ mod tests {
         assert_eq!(find(&store, "リリース"), vec![id]);
         let snip = crate::search::snippet("明日の会議予算について確認しましょう", &crate::search::terms("会議")).unwrap();
         assert_eq!(snip[1], "会議");
+    }
+
+    #[test]
+    fn unfinished_meetings_finds_interrupted_summaries() {
+        let store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        // 1. Still recording (live > 0): NOT in unfinished_meetings (handled by live_meetings)
+        let live_id = store.begin_meeting("2026-12-01T17:00:00Z");
+        // 2. Finished recording (live = 0) with blank title & notes: SHOULD be recovered
+        let stuck_id = store.begin_meeting("2026-12-01T17:38:00Z");
+        store.update_meeting_recording(stuck_id, 3120.0, &segs(&[("You", "Let's finalize the rollout.")]), "");
+        store.set_meeting_notes(stuck_id, "", "");
+        store.set_meeting_live(stuck_id, false);
+        // 3. Completed meeting with title & notes: NOT unfinished
+        let done_id = store.begin_meeting("2026-12-01T18:00:00Z");
+        store.set_meeting_live(done_id, false);
+        store.set_meeting_notes(done_id, "Done call", "Notes here.");
+
+        assert_eq!(store.unfinished_meetings(), vec![stuck_id]);
+        assert!(store.live_meetings().iter().any(|(id, _)| *id == live_id));
+
+        // Once notes or fallback title are saved, it is no longer unfinished
+        store.set_meeting_notes(stuck_id, "Meeting", "Notes skipped.");
+        assert!(store.unfinished_meetings().is_empty());
     }
 }

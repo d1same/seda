@@ -1782,6 +1782,14 @@ fn recover_meetings(core: &Arc<Core>) {
         }
         std::thread::sleep(Duration::from_secs(61));
     }
+    // Also recover meetings that finished recording (live = 0) but closed/updated mid-summarization
+    // so they never stay stuck on "Writing notes…" across restarts.
+    let own = core.meeting.lock().as_ref().map(|m| m.id);
+    for id in core.store.unfinished_meetings() {
+        if Some(id) != own {
+            found.push(id);
+        }
+    }
     found.sort();
     found.dedup();
     if found.is_empty() {
@@ -1795,12 +1803,16 @@ fn recover_meetings(core: &Arc<Core>) {
     }
     for id in found {
         let Some(m) = core.store.meeting(id) else { continue };
+        // If notes were already written or skipped while we waited for the AI to load, leave them alone.
+        if !m.title.trim().is_empty() || !m.notes.trim().is_empty() {
+            continue;
+        }
         if (m.transcript.trim().is_empty() || m.transcript.trim() == "[]") && m.my_notes.trim().is_empty() {
             // Stopped in its first seconds: nothing to keep.
             core.store.delete_meeting(id);
             continue;
         }
-        log::log(format!("recovered meeting {id} that was still recording when Seda closed"));
+        log::log(format!("recovered unfinished meeting {id} on startup"));
         core.store.set_meeting_notes(id, "", "");
         let _ = core.app.emit("meetings-changed", ());
         // The part notes written during the meeting were checkpointed too.

@@ -205,11 +205,13 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   const titleRef = useRef<HTMLInputElement>(null);
   const revert = useRef(false);
   const flushMine = useRef<(() => Promise<void>) | null>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
   const load = useCallback(() => { api.meetingGet(id).then(setM); }, [id]);
   useEffect(() => { load(); return on("meetings-changed", load); }, [load]);
   // Follow the stored title, but never under the user's cursor.
   useEffect(() => { if (m && document.activeElement !== titleRef.current) setTitle(m.title); }, [m?.title]);
   useEffect(() => { if (m?.notes) setRewriting(""); }, [m?.notes]);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
   if (!m) return null;
 
   const segs: Segment[] = (() => { try { return JSON.parse(m.transcript || "[]"); } catch { return []; } })();
@@ -217,8 +219,6 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   const writing = !m.title && !m.notes;
   const hasMine = ownLines(m.my_notes).length > 0;
   const tplName = templateName(templates, m.template);
-  const copyTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
   const flipCopied = () => {
     setCopied(true);
     clearTimeout(copyTimer.current);
@@ -252,6 +252,14 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
     api.meetingSaveNotes(id, t, m.notes);
   };
   const remove = async () => { if (confirm("Delete this meeting, its notes and recording?")) { await api.meetingDelete(id); back(); } };
+  const stopWriting = async () => {
+    const fallbackTitle = m.cal?.trim() || "Meeting";
+    const fallbackNotes = "Notes skipped — the transcript is saved. Open ⋯ and choose “Rewrite from transcript” anytime.";
+    setRewriting("");
+    setM({ ...m, title: fallbackTitle, notes: fallbackNotes });
+    await api.meetingSaveNotes(id, fallbackTitle, fallbackNotes);
+    load();
+  };
   const splitCalls = async () => {
     if (splitting) return;
     setSplitting(true);
@@ -295,6 +303,9 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
               {!writing && <IconButton icon="record" label="Resume" onClick={async () => { try { await api.meetingResume(id); } catch (e) { alert(String(e)); } }} />}
               <MoreMenu items={writing
                 ? [
+                    { icon: "rewrite", label: "Retry writing notes", run: () => api.meetingRenotes(id) },
+                    { icon: "check", label: "Stop & keep transcript", run: stopWriting },
+                    "rule",
                     { icon: "save", label: "Save as Markdown", run: exportMd },
                     "rule",
                     { icon: "trash", label: "Delete meeting", danger: true, run: remove },
@@ -358,7 +369,16 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
         )}
         {tab === "notes" && (editing
           ? <textarea className="notes-edit" dir="auto" aria-label="Notes" value={draft} onChange={(e) => setDraft(e.target.value)} />
-          : writing ? <div className="writing"><span className="sweep-bar" />{rewriting ? <>Rewriting the notes as <span dir="auto">{rewriting}</span>…</> : "Reading the transcript — about a minute per half hour."}</div>
+          : writing ? (
+            <div className="writing">
+              <span className="sweep-bar" />
+              <span>{rewriting ? <>Rewriting the notes as <span dir="auto">{rewriting}</span>…</> : "Reading the transcript — about a minute per half hour."}</span>
+              <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                <button type="button" className="btn ghost" onClick={() => api.meetingRenotes(id)}>Retry notes</button>
+                <button type="button" className="btn ghost" onClick={stopWriting}>Stop &amp; keep transcript</button>
+              </div>
+            </div>
+          )
           : <Notes md={m.notes} mine={m.my_notes} onToggleTask={toggleTask} />)}
         {tab === "mine" && <MyNotes id={id} initial={m.my_notes} flushRef={flushMine} onSaved={(v) => setM((p) => p && { ...p, my_notes: v })} />}
         {tab === "transcript" && <Transcript segs={segs} me={me} />}
