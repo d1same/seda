@@ -1,0 +1,184 @@
+name: Publish to Microsoft Store
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      no_commit:
+        description: "Upload MSIX as a Partner Center draft without submitting for certification"
+        type: boolean
+        default: false
+      release_notes:
+        description: "Optional 'What's new in this version' text (defaults to GitHub Release notes)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: microsoft-store-publish
+  cancel-in-progress: false
+
+env:
+  STORE_PRODUCT_ID: "9NJV3C1FTGMK"
+  VULKAN_VERSION: "1.4.363.0"
+  VULKAN_SDK: "C:\\VulkanSDK\\1.4.363.0"
+
+jobs:
+  publish-store:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.release.prerelease && !contains(github.event.release.body, '[skip-store]'))
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Cache LunarG Vulkan SDK
+        id: vulkan-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK\1.4.363.0
+          key: windows-vulkan-sdk-1.4.363.0
+
+      - name: Install LunarG Vulkan SDK
+        if: steps.vulkan-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-$env:VULKAN_VERSION.exe"
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          curl.exe --fail --retry 3 -sSL -o $installer $url
+          $proc = Start-Process -FilePath $installer `
+            -ArgumentList @("--root", $env:VULKAN_SDK, "--accept-licenses", "--default-answer", "--confirm-command", "install") `
+            -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Vulkan SDK install failed with exit code $($proc.ExitCode)" }
+          Remove-Item -Force -ErrorAction SilentlyContinue $installer
+
+      - name: Verify Vulkan SDK & LLVM (libclang)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vulkanBin = Join-Path $env:VULKAN_SDK "Bin"
+          if (-not (Test-Path (Join-Path $vulkanBin "glslc.exe"))) {
+            throw "glslc.exe not found in $vulkanBin"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $vulkanBin
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+            choco install llvm -y --no-progress
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$llvmBin"
+
+          $cmakePath = (Get-Command cmake.exe -ErrorAction Stop).Source
+          Add-Content -Path $env:GITHUB_ENV -Value "CMAKE=$cmakePath"
+
+          # Keep Cargo target inside src-tauri/target so Swatinem/rust-cache caches it cleanly
+          $targetDir = (Join-Path $env:GITHUB_WORKSPACE "src-tauri\target") -replace '\\', '/'
+          $shaderDir = (Join-Path $env:RUNNER_TEMP "seda-shader") -replace '\\', '/'
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$targetDir"
+          Add-Content -Path $env:GITHUB_ENV -Value "SEDA_SHADER_DIR=$shaderDir"
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: npm ci
+
+      - name: Cache llama.cpp runtime (b11819)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\seda-llama-b11819
+          key: llama-b11819-win-vulkan-x64-c3b2484d
+
+      - name: Build Microsoft Store MSIX
+        id: build-msix
+        # Windows PowerShell 5.1 provides System.Drawing for high-DPI MSIX tile generation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $llamaDir = Join-Path $env:RUNNER_TEMP "seda-llama-b11819"
+          .\scripts\build-msix.ps1 -LlamaDir $llamaDir -OutDir dist-msix
+          $msix = Get-ChildItem -Path "dist-msix" -Filter "Seda_*_x64.msix" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $msix) { throw "Built MSIX not found in dist-msix" }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "msix_path=$($msix.FullName)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "msix_name=$($msix.Name)"
+
+      - name: Upload MSIX workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build-msix.outputs.msix_name }}
+          path: ${{ steps.build-msix.outputs.msix_path }}
+          retention-days: 30
+
+      - name: Check Partner Center secrets
+        id: check-creds
+        shell: pwsh
+        env:
+          PARTNER_CENTER_TENANT_ID: ${{ secrets.PARTNER_CENTER_TENANT_ID }}
+          PARTNER_CENTER_SELLER_ID: ${{ secrets.PARTNER_CENTER_SELLER_ID }}
+          PARTNER_CENTER_CLIENT_ID: ${{ secrets.PARTNER_CENTER_CLIENT_ID }}
+          PARTNER_CENTER_CLIENT_SECRET: ${{ secrets.PARTNER_CENTER_CLIENT_SECRET }}
+        run: |
+          $ready = (
+            -not [string]::IsNullOrWhiteSpace($env:PARTNER_CENTER_TENANT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:PARTNER_CENTER_SELLER_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:PARTNER_CENTER_CLIENT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:PARTNER_CENTER_CLIENT_SECRET)
+          )
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("ready=" + ($ready.ToString().ToLowerInvariant()))
+          if (-not $ready) {
+            Write-Host "::warning::Partner Center secrets (PARTNER_CENTER_TENANT_ID, PARTNER_CENTER_SELLER_ID, PARTNER_CENTER_CLIENT_ID, PARTNER_CENTER_CLIENT_SECRET) are not configured yet. MSIX was built and uploaded as a workflow artifact, but Microsoft Store submission was skipped."
+          }
+
+      - name: Setup Microsoft Store Developer CLI
+        if: steps.check-creds.outputs.ready == 'true'
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+        with:
+          version: "v0.4.4"
+
+      - name: Publish MSIX to Microsoft Store
+        if: steps.check-creds.outputs.ready == 'true'
+        shell: powershell
+        env:
+          PARTNER_CENTER_TENANT_ID: ${{ secrets.PARTNER_CENTER_TENANT_ID }}
+          PARTNER_CENTER_SELLER_ID: ${{ secrets.PARTNER_CENTER_SELLER_ID }}
+          PARTNER_CENTER_CLIENT_ID: ${{ secrets.PARTNER_CENTER_CLIENT_ID }}
+          PARTNER_CENTER_CLIENT_SECRET: ${{ secrets.PARTNER_CENTER_CLIENT_SECRET }}
+          MSIX_PATH: ${{ steps.build-msix.outputs.msix_path }}
+          RELEASE_BODY: ${{ inputs.release_notes || github.event.release.body }}
+          NO_COMMIT: ${{ inputs.no_commit }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pubArgs = @{
+            ProductId  = $env:STORE_PRODUCT_ID
+            MsixPath   = $env:MSIX_PATH
+            SkipBuild  = $true
+            ResetAfter = $true
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_BODY)) {
+            $pubArgs.ReleaseNotes = $env:RELEASE_BODY
+          }
+          if ($env:NO_COMMIT -eq "true") {
+            $pubArgs.NoCommit = $true
+          }
+          .\scripts\publish-store.ps1 @pubArgs

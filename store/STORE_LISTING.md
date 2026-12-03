@@ -56,3 +56,39 @@ Upload the generated `Seda_<version>_x64.msix` directly to Partner Center (Micro
   > - Startup is declared via `windows.startupTask` (`Enabled="false"` by default) so users opt in through Windows Startup Apps.
   > - First-run Setup downloads open-weight AI model data files (`.bin` and `.gguf` weights only, SHA-256 verified) from Hugging Face / GitHub Releases. No executable code is downloaded at runtime.
   > - All audio, transcripts, and notes stay strictly local on the user's PC.
+
+## 4. Automated Microsoft Store Publishing (CI + Local)
+
+After the first manual submission is live in the Microsoft Store, all future updates are pushed automatically via Microsoft's Store Submission API (`msstore-cli`).
+
+### One-Time Partner Center Entra App Setup
+1. In **Partner Center → Account settings → User management**, sign in with your linked **Microsoft Entra ID** account.
+2. Open **Microsoft Entra applications → Add Microsoft Entra applications → Create Microsoft Entra application** (e.g. `Seda Store Publisher`) and assign it the **Manager** role.
+3. Open the created application → **Add new key** to generate a **Client Secret**, and copy:
+   - `Tenant ID` (from **Account settings → Tenants**)
+   - `Seller ID` (from **Account settings → Organization profile → Legal info**)
+   - `Client ID`
+   - `Client Secret`
+4. Add those 4 values as **GitHub Actions Repository Secrets** (`Settings → Secrets and variables → Actions`):
+   - `PARTNER_CENTER_TENANT_ID`
+   - `PARTNER_CENTER_SELLER_ID`
+   - `PARTNER_CENTER_CLIENT_ID`
+   - `PARTNER_CENTER_CLIENT_SECRET`
+5. Optionally save the same 4 values locally outside the repository at `%USERPROFILE%\.msstore\seda-store.json` (never commit this file):
+   ```json
+   {
+     "tenantId": "...",
+     "sellerId": "...",
+     "clientId": "...",
+     "clientSecret": "..."
+   }
+   ```
+
+### How Releases Publish Automatically
+- **Automatic via GitHub Actions (default):** Whenever a non-prerelease GitHub Release is published (via `.\scripts\release.ps1` or GitHub UI), `.github/workflows/publish-store.yml` automatically builds `Seda_<version>_x64.msix`, updates "What's new in this version" from the release notes, and submits it to Microsoft Store (`9NJV3C1FTGMK`) for certification.
+- **Manual / Local commands:**
+  - Verify API credentials safely (read-only): `.\scripts\publish-store.ps1 -StatusOnly`
+  - Build & submit locally: `.\scripts\publish-store.ps1 -NotesPath notes.md`
+  - Build & upload draft without submitting: `.\scripts\publish-store.ps1 -NotesPath notes.md -NoCommit`
+  - Release to both GitHub + Store directly from this PC: `.\scripts\release.ps1 -Version 0.4.16 -Notes notes.md -PublishStore`
+  - GitHub-only release (skip automatic Store push): `.\scripts\release.ps1 -Version 0.4.16 -Notes notes.md -SkipStore`

@@ -13,7 +13,10 @@ param(
     [string] $Tag = "v$Version",
     [string] $Features = "",  # e.g. "test-hooks" for test builds only
     [switch] $CleanupOnly,   # only delete leftover folders, then stop
-    [switch] $SkipBuild      # sign and publish the installer that is already built
+    [switch] $SkipBuild,     # sign and publish the installer that is already built
+    [switch] $PublishStore,  # also build MSIX locally and push directly to Microsoft Store (skips duplicate CI Store push)
+    [switch] $StoreNoCommit, # with -PublishStore: upload Store draft without committing
+    [switch] $SkipStore      # mark GitHub release so GitHub Actions skips automatic Microsoft Store publish
 )
 function Set-AppVersion([string] $Root, [string] $Version) {
     $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -415,7 +418,12 @@ $latestPath = Join-Path $bundle "latest.json"
 $utf8 = New-Object Text.UTF8Encoding $false
 [IO.File]::WriteAllText($latestPath, ($latest | ConvertTo-Json -Depth 5), $utf8)
 $notesFile = Join-Path $bundle "release-notes.txt"
-[IO.File]::WriteAllText($notesFile, $noteText, $utf8)
+$ghNotesText = $noteText
+if ($SkipStore -or $PublishStore) {
+    # Invisible marker tells .github/workflows/publish-store.yml not to duplicate a local Store push (or to skip Store)
+    $ghNotesText = "$noteText`n`n<!-- [skip-store] -->"
+}
+[IO.File]::WriteAllText($notesFile, $ghNotesText, $utf8)
 
 Write-Host "Publishing $Tag."
 $ghArgs = @("release", "create", $Tag, $installer, $latestPath, "--repo", $Repo, "--title", "Seda $Version", "--notes-file", $notesFile)
@@ -436,4 +444,17 @@ $shelf = $layout.Shelf
 if (Test-Path -LiteralPath $shelf) {
     Copy-Item -LiteralPath $installer -Destination (Join-Path $shelf "Seda_${Version}_x64-setup.exe") -Force
     Write-Host "Saved installer to $shelf"
+}
+
+if ($PublishStore) {
+    $msixOut = if (Test-Path -LiteralPath $shelf) { $shelf } else { Join-Path $root "dist-msix" }
+    $storeArgs = @{
+        OutDir       = $msixOut
+        ReleaseNotes = $noteText
+    }
+    if ($StoreNoCommit) { $storeArgs.NoCommit = $true }
+    Write-Host "Building Store MSIX and publishing Seda $Version to Microsoft Store locally..."
+    & (Join-Path $PSScriptRoot "publish-store.ps1") @storeArgs
+} elseif (-not $Prerelease -and -not $SkipStore) {
+    Write-Host "GitHub Actions (.github/workflows/publish-store.yml) will automatically build and submit Seda $Version to Microsoft Store."
 }

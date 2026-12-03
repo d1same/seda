@@ -22,16 +22,22 @@ param(
   [string]$PublisherDisplayName = "Disame",
   [string]$LlamaDir = (Join-Path $env:LOCALAPPDATA "SedaModels\llama"),
   [string]$OutDir = "",
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$NoDownloadLlama
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $CargoDir = Join-Path $RepoRoot "src-tauri"
+$ParentDir = Split-Path -Parent $RepoRoot
 if (-not $OutDir) { $OutDir = Join-Path $RepoRoot "dist-msix" }
 $PkgJson = Get-Content -Raw (Join-Path $RepoRoot "package.json") | ConvertFrom-Json
 $Version = $PkgJson.version
 $MsixVersion = "$Version.0"
+
+# Pinned llama.cpp runtime (must match src-tauri/src/setup.rs SERVER item)
+$LlamaZipUrl = "https://github.com/ggml-org/llama.cpp/releases/download/b11819/llama-b11819-bin-win-vulkan-x64.zip"
+$LlamaZipSha256 = "c3b2484d18258425fe3f69d0b6d07dce01501d6e010578dad3e53150a30df557"
 
 # Locate Windows SDK makeappx.exe and makepri.exe
 $MakeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "makeappx.exe" -Recurse -ErrorAction SilentlyContinue |
@@ -43,19 +49,109 @@ if (-not $MakeAppx) {
 }
 $MakePri = Join-Path (Split-Path -Parent $MakeAppx) "makepri.exe"
 
-# Verify llama-server runtime directory exists
+# Ensure llama-server runtime directory exists (auto-download + SHA-256 verify for CI / clean PCs)
 if (-not (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
-  throw "llama-server.exe not found in $LlamaDir. Run Seda setup once or pass -LlamaDir."
+  if ($NoDownloadLlama) {
+    throw "llama-server.exe not found in $LlamaDir. Run Seda setup once or pass -LlamaDir."
+  }
+  Write-Host "llama-server.exe not found in $LlamaDir; downloading pinned llama.cpp runtime (b11819)..."
+  New-Item -ItemType Directory -Force -Path $LlamaDir | Out-Null
+  $tmpZip = Join-Path $env:TEMP "llama-b11819-bin-win-vulkan-x64.zip"
+  $prevProgress = $ProgressPreference
+  $ProgressPreference = "SilentlyContinue"
+  try {
+    Invoke-WebRequest -Uri $LlamaZipUrl -OutFile $tmpZip -UseBasicParsing
+    $actualHash = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $LlamaZipSha256) {
+      throw "SHA-256 mismatch for llama.cpp zip: expected $LlamaZipSha256, got $actualHash"
+    }
+    Expand-Archive -LiteralPath $tmpZip -DestinationPath $LlamaDir -Force
+  } finally {
+    $ProgressPreference = $prevProgress
+    if (Test-Path -LiteralPath $tmpZip) { Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $tmpZip }
+  }
+  if (-not (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
+    throw "Downloaded llama.cpp archive did not contain llama-server.exe in $LlamaDir"
+  }
+  Write-Host "Verified and extracted llama.cpp runtime into $LlamaDir"
 }
+
+# Resolve Cargo target directory (matches src-tauri/.cargo/config.toml "../../b")
+$DefaultTargetDir = Join-Path $ParentDir "b"
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { $DefaultTargetDir }
 
 # Build Store binary (`npx tauri build --no-bundle --features store` embeds dist/ and disables GitHub self-updater)
 if (-not $SkipBuild) {
-  $VsDevShell = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1"
-  if (Test-Path $VsDevShell) {
-    & $VsDevShell -Arch amd64 -SkipAutomaticLocation | Out-Null
+  # Load helper functions (Repair-VulkanShaderSteps) from release.ps1 without executing it
+  $ReleaseScript = Join-Path $PSScriptRoot "release.ps1"
+  if (Test-Path -LiteralPath $ReleaseScript) {
+    . $ReleaseScript
   }
+
+  # Initialize Visual Studio developer environment if link.exe is not yet on PATH
+  if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
+    $VsCandidates = @(
+      "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1",
+      "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\Launch-VsDevShell.ps1",
+      "C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\Tools\Launch-VsDevShell.ps1",
+      "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1"
+    )
+    $VsDevShell = $VsCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($VsDevShell) {
+      & $VsDevShell -Arch amd64 -SkipAutomaticLocation | Out-Null
+    }
+  }
+
+  # Ensure CMAKE points to a real cmake.exe so .cargo/config.toml's BuildTools fallback doesn't fail on CI/Enterprise VS
+  if (-not $env:CMAKE -or -not (Test-Path -LiteralPath $env:CMAKE)) {
+    $cmakeCmd = Get-Command cmake.exe -ErrorAction SilentlyContinue
+    if ($cmakeCmd) {
+      $env:CMAKE = $cmakeCmd.Source
+    }
+  }
+
+  # Keep local build path names out of the shipped binary and configure MSVC / MSBuild workarounds
+  $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$RepoRoot=seda"
+  foreach ($name in @("CL", "_CL_")) {
+    $cur = [Environment]::GetEnvironmentVariable($name, "Process")
+    if ([string]::IsNullOrWhiteSpace($cur)) { Set-Item "Env:$name" "/FS" }
+    elseif ($cur -notmatch '(^|\s)/FS(\s|$)') { Set-Item "Env:$name" ($cur.Trim() + " /FS") }
+  }
+  $env:TrackFileAccess = "false"
+  $env:MSBUILDDISABLENODEREUSE = "1"
+  $ShaderDir = if ($env:SEDA_SHADER_DIR) { $env:SEDA_SHADER_DIR } else { (Join-Path $ParentDir "shader") -replace '\\', '/' }
+  $env:SEDA_SHADER_DIR = $ShaderDir
+  $env:CARGO_TARGET_DIR = $TargetDir -replace '\\', '/'
+  $env:CARGO_BUILD_TARGET_DIR = $env:CARGO_TARGET_DIR
+  New-Item -ItemType Directory -Force -Path $TargetDir, $ShaderDir | Out-Null
+
+  # Serialize MSBuild custom build steps (prevents whisper-rs-sys Vulkan shader build race on Windows)
+  $props = @"
+<Project>
+  <PropertyGroup>
+    <TrackFileAccess>false</TrackFileAccess>
+  </PropertyGroup>
+  <Target Name="SedaSerialCustomBuild" BeforeTargets="CustomBuild">
+    <ItemGroup>
+      <CustomBuild>
+        <BuildInParallel>false</BuildInParallel>
+      </CustomBuild>
+    </ItemGroup>
+  </Target>
+</Project>
+"@.Trim() + "`r`n"
+  [System.IO.File]::WriteAllText((Join-Path $TargetDir "Directory.Build.targets"), $props, [System.Text.UTF8Encoding]::new($false))
+
   Push-Location $RepoRoot
   try {
+    # Fetch crates first so Repair-VulkanShaderSteps can patch whisper-rs-sys even on a fresh CI runner
+    & cargo fetch --manifest-path (Join-Path $CargoDir "Cargo.toml")
+    if ($LASTEXITCODE -ne 0) {
+      throw "cargo fetch failed with exit code $LASTEXITCODE"
+    }
+    if (Get-Command Repair-VulkanShaderSteps -ErrorAction SilentlyContinue) {
+      Repair-VulkanShaderSteps $TargetDir
+    }
     & npx.cmd tauri build --no-bundle --features store
     if ($LASTEXITCODE -ne 0) {
       throw "tauri build failed with exit code $LASTEXITCODE"
@@ -65,10 +161,14 @@ if (-not $SkipBuild) {
   }
 }
 
-$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $CargoDir "target" }
 $ExePath = Join-Path $TargetDir "release\seda.exe"
-if (-not (Test-Path $ExePath)) {
-  throw "Built seda.exe not found at $ExePath"
+if (-not (Test-Path -LiteralPath $ExePath)) {
+  $FallbackExe = Join-Path $CargoDir "target\release\seda.exe"
+  if (Test-Path -LiteralPath $FallbackExe) {
+    $ExePath = $FallbackExe
+  } else {
+    throw "Built seda.exe not found at $ExePath (or $FallbackExe)"
+  }
 }
 
 # Stage MSIX layout
