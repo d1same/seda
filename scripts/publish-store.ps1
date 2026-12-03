@@ -101,10 +101,10 @@ function Get-StoreCredentials([string]$JsonPath) {
   }
 
   return [pscustomobject]@{
-    TenantId     = $tenantId.Trim()
-    SellerId     = $sellerId.Trim()
-    ClientId     = $clientId.Trim()
-    ClientSecret = $clientSecret.Trim()
+    TenantId     = $tenantId.Trim().Trim([char]0xFEFF)
+    SellerId     = $sellerId.Trim().Trim([char]0xFEFF)
+    ClientId     = $clientId.Trim().Trim([char]0xFEFF)
+    ClientSecret = $clientSecret.Trim().Trim([char]0xFEFF)
   }
 }
 

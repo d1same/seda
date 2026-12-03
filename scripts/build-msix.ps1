@@ -32,8 +32,11 @@ $CargoDir = Join-Path $RepoRoot "src-tauri"
 $ParentDir = Split-Path -Parent $RepoRoot
 if (-not $OutDir) { $OutDir = Join-Path $RepoRoot "dist-msix" }
 $PkgJson = Get-Content -Raw (Join-Path $RepoRoot "package.json") | ConvertFrom-Json
-$Version = $PkgJson.version
-$MsixVersion = "$Version.0"
+$AppVersion = $PkgJson.version.Trim()
+if ($AppVersion -notmatch '^\d+\.\d+\.\d+$') {
+  throw "Invalid package.json version: '$AppVersion'"
+}
+$MsixVersion = "$AppVersion.0"
 
 # Pinned llama.cpp runtime (must match src-tauri/src/setup.rs SERVER item)
 $LlamaZipUrl = "https://github.com/ggml-org/llama.cpp/releases/download/b11819/llama-b11819-bin-win-vulkan-x64.zip"
@@ -172,7 +175,7 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 }
 
 # Stage MSIX layout
-$StageDir = Join-Path $env:TEMP "seda-msix-stage-$Version"
+$StageDir = Join-Path $env:TEMP "seda-msix-stage-$AppVersion"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 $AssetsDir = Join-Path $StageDir "Assets"
 $StageLlama = Join-Path $StageDir "llama"
@@ -270,7 +273,7 @@ $ManifestPath = Join-Path $StageDir "AppxManifest.xml"
 
 # 4b. Generate a single unified resources.pri (no split scale PRI files for single-MSIX Store packages)
 if (Test-Path $MakePri) {
-  $PriCfg = Join-Path $env:TEMP "seda-priconfig-$Version.xml"
+  $PriCfg = Join-Path $env:TEMP "seda-priconfig-$AppVersion.xml"
   & $MakePri createconfig /cf $PriCfg /dq en-US /o | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed with exit code $LASTEXITCODE" }
   # Strip <packaging> autoResourcePackage splits so all scale/targetsize variants stay in one resources.pri
@@ -283,7 +286,7 @@ if (Test-Path $MakePri) {
 
 # 5. Pack MSIX
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$OutMsix = Join-Path $OutDir "Seda_${Version}_x64.msix"
+$OutMsix = Join-Path $OutDir "Seda_${AppVersion}_x64.msix"
 if (Test-Path $OutMsix) { Remove-Item -Force $OutMsix }
 & $MakeAppx pack /d $StageDir /p $OutMsix /o
 if ($LASTEXITCODE -ne 0) {
