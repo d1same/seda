@@ -239,14 +239,15 @@ if ((Test-Path $MasterIcon) -and (Test-Path $MakePri)) {
         $bmp.Dispose()
       }
     }
-    # High-DPI (200%) visual assets + crisp unplated taskbar/Start icons
+    # High-DPI (200%) visual assets + crisp unplated taskbar/Start icons (Dark & Light Windows themes, all DPI scales)
     & $saveResized "StoreLogo.scale-200.png" 100
     & $saveResized "Square44x44Logo.scale-200.png" 88
     & $saveResized "Square71x71Logo.scale-200.png" 142
     & $saveResized "Square150x150Logo.scale-200.png" 300
-    foreach ($sz in @(16, 24, 32, 48, 256)) {
+    foreach ($sz in @(16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256)) {
       & $saveResized "Square44x44Logo.targetsize-$sz.png" $sz
       & $saveResized "Square44x44Logo.targetsize-${sz}_altform-unplated.png" $sz
+      & $saveResized "Square44x44Logo.targetsize-${sz}_altform-lightunplated.png" $sz
     }
   } finally {
     $srcImg.Dispose()
