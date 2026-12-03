@@ -237,6 +237,14 @@ impl Store {
             .execute("UPDATE meetings SET secs=?, transcript=?, my_notes=?, parts=?, live=strftime('%s','now') WHERE id=?", params![secs, transcript, my_notes, parts, id]);
     }
 
+    /// Lightweight heartbeat when nothing new was transcribed since the previous checkpoint.
+    pub fn touch_meeting_live(&self, id: i64, secs: f64) {
+        let _ = self
+            .conn
+            .lock()
+            .execute("UPDATE meetings SET secs=?, live=strftime('%s','now') WHERE id=?", params![secs, id]);
+    }
+
     /// Meetings still marked as recording, with the seconds since their last checkpoint.
     pub fn live_meetings(&self) -> Vec<(i64, i64)> {
         let c = self.conn.lock();
@@ -350,11 +358,13 @@ impl Store {
     }
 
     /// Rewrite the index without the deleted meetings' words (a delete leaves a tombstone until
-    /// segments merge; with secure_delete the freed pages are zeroed).
+    /// segments merge; with secure_delete the freed pages are zeroed) and truncate the WAL.
     pub fn compact_search(&self) {
-        if let Err(e) = self.conn.lock().execute("INSERT INTO meeting_fts(meeting_fts) VALUES('optimize')", []) {
+        let c = self.conn.lock();
+        if let Err(e) = c.execute("INSERT INTO meeting_fts(meeting_fts) VALUES('optimize')", []) {
             self.fts_failed("optimize", e);
         }
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     /// First launch after an update (or after drift): index every meeting. Runs on its own thread;

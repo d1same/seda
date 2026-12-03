@@ -77,8 +77,20 @@ export default function Fix() {
     else setTimeout(() => emitLocal("fix-result", { mode: m, text: DEMO_OUT[m] ?? DEMO_OUT.grammar }), 900);
   };
 
-  const accept = useCallback(() => { if (result) api.fixAccept(result); }, [result]);
-  const cancel = useCallback(() => api.fixCancel(), []);
+  const accept = useCallback(() => {
+    if (!result) return;
+    const text = result;
+    setOriginal("");
+    setResult(null);
+    setError(null);
+    api.fixAccept(text);
+  }, [result]);
+  const cancel = useCallback(() => {
+    setOriginal("");
+    setResult(null);
+    setError(null);
+    api.fixCancel();
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

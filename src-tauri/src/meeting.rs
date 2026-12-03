@@ -170,6 +170,10 @@ impl Track {
                 }
             }
             if self.pending.is_empty() {
+                let max_cap = audio::RATE as usize * 35;
+                if self.pending.capacity() > max_cap {
+                    self.pending.shrink_to(audio::RATE as usize * 15);
+                }
                 break;
             }
         }
@@ -187,6 +191,10 @@ impl Track {
 /// line that repeats what "Them" said a moment earlier. Only clear repeats count, so a short "yes,
 /// exactly" said while they talk is kept (the old time-overlap rule dropped those).
 fn is_echo(seg: &Segment, others: &[Segment]) -> bool {
+    let nearby = others.iter().any(|o| o.who != seg.who && (o.start - seg.start).abs() < 8.0);
+    if !nearby {
+        return false;
+    }
     let words = |t: &str| t.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).collect::<std::collections::HashSet<_>>();
     let mine = words(&seg.text);
     mine.len() >= 4
@@ -297,6 +305,13 @@ impl Aec {
         if self.render.len() > cap {
             let extra = self.render.len() - cap;
             self.render.drain(..extra);
+        }
+        let idle_cap = audio::RATE as usize * 2;
+        if self.render.len() <= idle_cap && self.render.capacity() > idle_cap * 4 {
+            self.render.shrink_to(idle_cap);
+        }
+        if self.capture.len() <= idle_cap && self.capture.capacity() > idle_cap * 4 {
+            self.capture.shrink_to(idle_cap);
         }
         self.log_state();
         out
@@ -529,18 +544,31 @@ impl Meeting {
                 (core_notes.clone(), segments.clone(), running.clone(), parts.clone(), done_until.clone(), prev.clone(), my_notes.clone());
             std::thread::spawn(move || {
                 let mut last = Instant::now();
+                let mut last_seg_count = usize::MAX;
+                let mut last_parts_count = usize::MAX;
+                let mut last_notepad = String::new();
                 while run.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(250));
                     if last.elapsed() < CHECKPOINT_EVERY {
                         continue;
                     }
                     last = Instant::now();
+                    let secs = offset as f64 + started.elapsed().as_secs_f64();
+                    let cur_segs = segs.lock().len();
+                    let cur_parts = parts.lock().len();
+                    let notepad = mine.lock().clone();
+                    // Avoid O(N^2) clean_transcript + full JSON serialization on silent/unchanged ticks.
+                    if cur_segs == last_seg_count && cur_parts == last_parts_count && notepad == last_notepad {
+                        core.store.touch_meeting_live(id, secs);
+                        continue;
+                    }
+                    last_seg_count = cur_segs;
+                    last_parts_count = cur_parts;
+                    last_notepad = notepad.clone();
                     let all: Vec<Segment> = prev.iter().cloned().chain(segs.lock().iter().cloned()).collect();
                     let transcript = serde_json::to_string(&clean_transcript(&all)).unwrap_or_default();
-                    let parts = serde_json::json!({ "parts": *parts.lock(), "until": *until.lock() }).to_string();
-                    let secs = offset as f64 + started.elapsed().as_secs_f64();
-                    let notepad = mine.lock().clone();
-                    core.store.checkpoint_meeting(id, secs, &transcript, &notepad, &parts);
+                    let parts_json = serde_json::json!({ "parts": *parts.lock(), "until": *until.lock() }).to_string();
+                    core.store.checkpoint_meeting(id, secs, &transcript, &notepad, &parts_json);
                 }
             })
         };

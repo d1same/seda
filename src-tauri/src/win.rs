@@ -255,12 +255,22 @@ fn select_back(n: usize) {
 /// The text already in the focused box, just before the caret. Empty when the app has no text
 /// pattern (a game, a terminal, a canvas). This reads; it does not select or copy.
 pub fn text_before_caret(max_chars: usize) -> String {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationTextPattern2, TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_TextPattern2Id,
     };
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize(); }
+            }
+        }
+    }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // Pair every successful CoInitializeEx (S_OK or S_FALSE) with CoUninitialize so short-lived
+        // dictation threads never leak COM apartment state.
+        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         let Ok(auto) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None::<&windows::core::IUnknown>, CLSCTX_INPROC_SERVER) else {
             return String::new();
         };
@@ -293,12 +303,17 @@ enum SavedClipboard {
     Empty,
 }
 
+/// Cap saved clipboard bitmaps so a huge 4K/8K screenshot never pins tens of megabytes per paste.
+const MAX_SAVED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
 fn save_clipboard(cb: &mut arboard::Clipboard) -> SavedClipboard {
     if let Ok(t) = cb.get_text() {
         return SavedClipboard::Text(t);
     }
     if let Ok(img) = cb.get_image() {
-        return SavedClipboard::Image { width: img.width, height: img.height, bytes: img.bytes.into_owned() };
+        if img.bytes.len() <= MAX_SAVED_IMAGE_BYTES {
+            return SavedClipboard::Image { width: img.width, height: img.height, bytes: img.bytes.into_owned() };
+        }
     }
     SavedClipboard::Empty
 }
@@ -335,9 +350,16 @@ pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
     let ours = text.to_string();
     let restore_ms = if remote { 2500 } else { 1500 };
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(restore_ms));
-        if CLIPBOARD_GEN.load(Ordering::SeqCst) != generation {
-            return;
+        // Wake periodically so if a newer dictation supersedes this restore, any saved clipboard
+        // buffer (e.g. a screenshot) is dropped immediately rather than held for the full delay.
+        let mut slept = 0u64;
+        while slept < restore_ms {
+            let step = (restore_ms - slept).min(150);
+            std::thread::sleep(Duration::from_millis(step));
+            slept += step;
+            if CLIPBOARD_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
         }
         let Ok(mut cb) = open_clipboard() else { return };
         if cb.get_text().ok().as_deref() == Some(ours.as_str()) {

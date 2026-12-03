@@ -79,7 +79,13 @@ impl Recording {
                 let out = (b.data.len() as f64 / step) as usize;
                 ((out as f64 * step).round() as usize).min(b.data.len())
             };
-            b.data.drain(..take).collect::<Vec<f32>>()
+            let taken = b.data.drain(..take).collect::<Vec<f32>>();
+            // Release excess capacity after a temporary stall/spike so multi-hour meetings stay lean.
+            let max_idle_cap = (self.rate as usize) * 4;
+            if b.data.len() <= max_idle_cap / 2 && b.data.capacity() > max_idle_cap * 2 {
+                b.data.shrink_to(max_idle_cap);
+            }
+            taken
         };
         resample(&raw, self.rate, RATE)
     }
@@ -188,7 +194,8 @@ pub fn start(device: &str) -> Result<Recording> {
     let (ready_tx, ready_rx) = bounded::<Result<(u32, Instant)>>(1);
     let level = Arc::new(AtomicU32::new(0));
     let lvl = level.clone();
-    let buf = Arc::new(Mutex::new(Buf { data: Vec::with_capacity(48_000 * 30), written: 0 }));
+    // Start modest (~576 KB per track instead of 5.76 MB) since meeting tracks drain every second.
+    let buf = Arc::new(Mutex::new(Buf { data: Vec::with_capacity(48_000 * 3), written: 0 }));
     let loopback = device.starts_with(SYSTEM);
     let shared = buf.clone();
 
@@ -244,59 +251,72 @@ fn build_stream(name: &str, buf: Arc<Mutex<Buf>>, level: Arc<AtomicU32>) -> Resu
 
     // Windows sends loopback audio only while something is playing. Fill the gaps with silence so
     // the track stays in step with the clock (and with the mic track).
+    // Hard safety cap (~2 min of undrained audio per stream) prevents unbounded RAM growth if a
+    // consumer stalls or a recording is left open unexpectedly.
+    let max_buf_samples = (rate as usize).saturating_mul(120).max(48_000 * 60);
     let started = Instant::now();
-    let push = move |mono: Vec<f32>| {
-        let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len().max(1) as f32).sqrt();
+    let mut scratch: Vec<f32> = Vec::with_capacity(2048);
+    let mut push_frames = move |mut frame_iter: &mut dyn Iterator<Item = f32>, len: usize| {
+        scratch.clear();
+        let frames = len / channels;
+        if scratch.capacity() < frames {
+            scratch.reserve(frames - scratch.capacity());
+        }
+        let mut acc = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        for (i, s) in (&mut frame_iter).enumerate() {
+            acc += s;
+            if (i + 1) % channels == 0 {
+                let m = acc / channels as f32;
+                sum_sq += m * m;
+                scratch.push(m);
+                acc = 0.0;
+            }
+        }
+        let rms = (sum_sq / scratch.len().max(1) as f32).sqrt();
         level.store((rms * 6.0).min(1.0).to_bits(), Ordering::Relaxed);
         let mut b = buf.lock();
         if loopback {
             let expected = (started.elapsed().as_secs_f64() * rate as f64) as usize;
-            let gap = expected.saturating_sub(b.written + mono.len());
+            let gap = expected.saturating_sub(b.written + scratch.len());
             if gap > GAP_SLACK(rate) {
+                let pad = gap.min(max_buf_samples.saturating_sub(b.data.len()));
                 let n = b.data.len();
-                b.data.resize(n + gap, 0.0);
+                b.data.resize(n + pad, 0.0);
                 b.written += gap;
             }
         }
-        b.written += mono.len();
-        b.data.extend_from_slice(&mono);
-    };
-    let to_mono = move |frame_iter: &mut dyn Iterator<Item = f32>, len: usize| -> Vec<f32> {
-        let mut out = Vec::with_capacity(len / channels);
-        let mut acc = 0.0;
-        for (i, s) in frame_iter.enumerate() {
-            acc += s;
-            if (i + 1) % channels == 0 {
-                out.push(acc / channels as f32);
-                acc = 0.0;
-            }
+        b.written += scratch.len();
+        b.data.extend_from_slice(&scratch);
+        if b.data.len() > max_buf_samples {
+            let drop_n = b.data.len() - max_buf_samples;
+            b.data.drain(..drop_n);
         }
-        out
     };
 
     let cfg: cpal::StreamConfig = config.clone().into();
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
             &cfg,
-            move |d: &[f32], _: &_| push(to_mono(&mut d.iter().copied(), d.len())),
+            move |d: &[f32], _: &_| push_frames(&mut d.iter().copied(), d.len()),
             err,
             None,
         )?,
         cpal::SampleFormat::I16 => device.build_input_stream(
             &cfg,
-            move |d: &[i16], _: &_| push(to_mono(&mut d.iter().map(|s| *s as f32 / 32768.0), d.len())),
+            move |d: &[i16], _: &_| push_frames(&mut d.iter().map(|s| *s as f32 / 32768.0), d.len()),
             err,
             None,
         )?,
         cpal::SampleFormat::U16 => device.build_input_stream(
             &cfg,
-            move |d: &[u16], _: &_| push(to_mono(&mut d.iter().map(|s| (*s as f32 - 32768.0) / 32768.0), d.len())),
+            move |d: &[u16], _: &_| push_frames(&mut d.iter().map(|s| (*s as f32 - 32768.0) / 32768.0), d.len()),
             err,
             None,
         )?,
         cpal::SampleFormat::I32 => device.build_input_stream(
             &cfg,
-            move |d: &[i32], _: &_| push(to_mono(&mut d.iter().map(|s| *s as f32 / 2_147_483_648.0), d.len())),
+            move |d: &[i32], _: &_| push_frames(&mut d.iter().map(|s| *s as f32 / 2_147_483_648.0), d.len()),
             err,
             None,
         )?,

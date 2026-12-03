@@ -191,7 +191,7 @@ export function mockInvoke(cmd: string, args: any): any {
       { id: "dialpad", name: "Dialpad", installed: false },
       { id: "discord", name: "Discord", installed: true },
     ];
-    case "app_version": return "0.4.14";
+    case "app_version": return "0.4.15";
     case "is_store_build": return true;
     case "update_status": case "update_check": return null;
     case "update_install": return;

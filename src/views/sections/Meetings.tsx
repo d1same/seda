@@ -217,7 +217,13 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   const writing = !m.title && !m.notes;
   const hasMine = ownLines(m.my_notes).length > 0;
   const tplName = templateName(templates, m.template);
-  const flipCopied = () => { setCopied(true); setTimeout(() => setCopied(false), 1200); };
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+  const flipCopied = () => {
+    setCopied(true);
+    clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => setCopied(false), 1200);
+  };
   const copy = async (what: CopyWhat) => {
     try {
       if (what === "mine") await flushMine.current?.();

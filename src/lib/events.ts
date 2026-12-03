@@ -9,8 +9,14 @@ const local = new Map<string, Set<Cb>>();
 /** Subscribe to a backend event. Returns an unsubscribe function. */
 export function on<T>(name: string, cb: (payload: T) => void): () => void {
   if (inTauri) {
-    const p = listen<T>(name, (e) => cb(e.payload));
-    return () => { p.then((f) => f()); };
+    let active = true;
+    const p = listen<T>(name, (e) => {
+      if (active) cb(e.payload);
+    });
+    return () => {
+      active = false;
+      p.then((f) => f()).catch(() => {});
+    };
   }
   const set = local.get(name) ?? new Set();
   set.add(cb);

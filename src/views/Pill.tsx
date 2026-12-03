@@ -44,9 +44,14 @@ type PillState = { state: string; app: string; message: string; shape?: string; 
 const BARS = 16;
 
 let audioCtx: AudioContext | null = null;
+let audioSuspendTimer: number | undefined;
 function blip(freqs: number[], gain = 0.05) {
   try {
     audioCtx ??= new AudioContext();
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    clearTimeout(audioSuspendTimer);
     const t0 = audioCtx.currentTime;
     freqs.forEach((f, i) => {
       const o = audioCtx!.createOscillator();
@@ -61,6 +66,12 @@ function blip(freqs: number[], gain = 0.05) {
       o.start(t);
       o.stop(t + 0.1);
     });
+    // Suspend the AudioContext right after the tone finishes so WebView2 releases the WASAPI audio
+    // thread and audio-process memory while Seda sits idle.
+    const totalMs = Math.ceil((freqs.length * 0.055 + 0.18) * 1000);
+    audioSuspendTimer = window.setTimeout(() => {
+      audioCtx?.suspend().catch(() => {});
+    }, totalMs);
   } catch { /* sound is optional */ }
 }
 

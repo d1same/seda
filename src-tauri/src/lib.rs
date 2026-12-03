@@ -79,6 +79,8 @@ struct ActiveRec {
 #[derive(Default)]
 struct LiveText {
     done: usize,
+    /// Samples already transcribed and drained from `audio` when `save_audio` is off.
+    dropped_samples: usize,
     parts: Vec<String>,
     /// The audio taken from the recorder so far (16 kHz). The recorder keeps only what came after.
     audio: Vec<f32>,
@@ -176,18 +178,36 @@ impl Core {
 
     /// Tray icon = status light: grey starting, green ready, red recording, amber working.
     fn set_tray(&self, kind: &str) {
-        const READY: &[u8] = include_bytes!("../icons/tray/tray-ready-32.png");
-        const REC: &[u8] = include_bytes!("../icons/tray/tray-rec-32.png");
-        const BUSY: &[u8] = include_bytes!("../icons/tray/tray-busy-32.png");
-        const OFF: &[u8] = include_bytes!("../icons/tray/tray-off-32.png");
-        let (bytes, tip) = match kind {
-            "rec" => (REC, "Seda — listening"),
-            "busy" => (BUSY, "Seda — writing…"),
-            "ready" => (READY, "Seda — ready"),
-            _ => (OFF, "Seda — starting up"),
+        use std::sync::OnceLock;
+        static LAST_KIND: Mutex<&'static str> = Mutex::new("");
+        static ICONS: OnceLock<[Option<tauri::image::Image<'static>>; 4]> = OnceLock::new();
+        let (idx, static_kind, tip) = match kind {
+            "rec" => (0, "rec", "Seda — listening"),
+            "busy" => (1, "busy", "Seda — writing…"),
+            "ready" => (2, "ready", "Seda — ready"),
+            _ => (3, "off", "Seda — starting up"),
         };
-        if let (Some(tray), Ok(img)) = (self.app.tray_by_id("main"), tauri::image::Image::from_bytes(bytes)) {
-            let _ = tray.set_icon(Some(img));
+        {
+            let mut last = LAST_KIND.lock();
+            if *last == static_kind {
+                return;
+            }
+            *last = static_kind;
+        }
+        let icons = ICONS.get_or_init(|| {
+            const REC: &[u8] = include_bytes!("../icons/tray/tray-rec-32.png");
+            const BUSY: &[u8] = include_bytes!("../icons/tray/tray-busy-32.png");
+            const READY: &[u8] = include_bytes!("../icons/tray/tray-ready-32.png");
+            const OFF: &[u8] = include_bytes!("../icons/tray/tray-off-32.png");
+            [
+                tauri::image::Image::from_bytes(REC).ok().map(tauri::image::Image::to_owned),
+                tauri::image::Image::from_bytes(BUSY).ok().map(tauri::image::Image::to_owned),
+                tauri::image::Image::from_bytes(READY).ok().map(tauri::image::Image::to_owned),
+                tauri::image::Image::from_bytes(OFF).ok().map(tauri::image::Image::to_owned),
+            ]
+        });
+        if let (Some(tray), Some(img)) = (self.app.tray_by_id("main"), icons[idx].as_ref()) {
+            let _ = tray.set_icon(Some(img.clone()));
             let _ = tray.set_tooltip(Some(tip));
         }
     }
@@ -579,11 +599,22 @@ impl Core {
     /// While you talk: whenever you pause, transcribe everything up to that pause in the
     /// background. When you stop, only the words after the last pause are left to do.
     fn spawn_live_transcriber(self: &Arc<Self>, live: Arc<Mutex<LiveText>>) {
+        const MAX_DICTATION_SECS: u64 = 600; // 10-minute cap prevents a forgotten toggle shortcut from leaking RAM
         let me = self.clone();
         std::thread::spawn(move || {
-            let (language, vocab) = (me.settings.read().language.clone(), me.vocab());
+            let (language, save_audio, vocab) = {
+                let s = me.settings.read();
+                (s.language.clone(), s.save_audio, me.vocab())
+            };
+            let started = Instant::now();
             while me.recording.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(500));
+                if started.elapsed() >= Duration::from_secs(MAX_DICTATION_SECS) {
+                    log::log("dictation reached 10-minute safety cap; finishing automatically");
+                    let fin = me.clone();
+                    std::thread::spawn(move || fin.finish());
+                    break;
+                }
                 // Held while transcribing, so finishing waits for a chunk that is in progress. Taken
                 // before the recorder, so audio moved out of it is always in `audio` when finishing reads it.
                 let mut l = live.lock();
@@ -607,7 +638,13 @@ impl Core {
                     (cut, t.elapsed(), spoken)
                 };
                 let (cut, took, spoken) = step;
-                l.done += cut;
+                if !save_audio && from == 0 {
+                    // Audio won't be saved to WAV: drop already-transcribed PCM right away to keep RAM tiny.
+                    l.audio.drain(..cut);
+                    l.dropped_samples += cut;
+                } else {
+                    l.done += cut;
+                }
                 if let Ok(text) = spoken {
                     log::log(format!("live chunk {:.1}s → {} ms", cut as f32 / audio::RATE as f32, took.as_millis()));
                     if !text.trim().is_empty() {
@@ -649,20 +686,22 @@ impl Core {
             Err(e) => return self.pill("error", "", format!("Microphone: {e}")),
         };
         // What the live transcriber already took from the recorder, then the rest.
-        let samples = {
+        let (samples, dropped_secs, had_live_speech) = {
             let mut l = active.live.lock();
             let mut all = std::mem::take(&mut l.audio);
             all.extend(rest);
-            all
+            (all, l.dropped_samples as f64 / audio::RATE as f64, !l.parts.is_empty())
         };
-        let secs = samples.len() as f64 / audio::RATE as f64;
+        let secs = dropped_secs + samples.len() as f64 / audio::RATE as f64;
         if secs < 0.35 {
             return self.pill("empty", &app_name, "Too short — hold while you talk");
         }
         let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         log::log(format!("recorded {secs:.1}s, level rms {:.4} peak {peak:.4}", audio::rms(&samples)));
-        if let Some(why) = audio::silence_reason(&samples) {
-            return self.pill("error", &app_name, why);
+        if !had_live_speech {
+            if let Some(why) = audio::silence_reason(&samples) {
+                return self.pill("error", &app_name, why);
+            }
         }
         self.pill("transcribing", &app_name, "");
         let me = self.clone();
@@ -1371,6 +1410,9 @@ fn setup_cancel() {
 #[tauri::command]
 fn mic_test_start(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
     only(&window, "main")?;
+    if let Some(prev) = core.mic_test.lock().take() {
+        let _ = prev.stop();
+    }
     let mic = core.settings.read().input_device.clone();
     let rec = audio::start(&mic).map_err(|e| e.to_string())?;
     *core.mic_test.lock() = Some(rec);
@@ -1563,9 +1605,9 @@ impl Core {
     }
 }
 
-/// How often to look at who is using the microphone. Short, so the card shows up
-/// soon after a call starts. A call still has to be gone for 12 s before notes stop.
-const CALL_POLL: Duration = Duration::from_millis(400);
+/// How often to look at who is using the microphone. Responsive enough for instant call banners
+/// while keeping background CPU and registry polling minimal. A call still has to be gone 12 s before stopping.
+const CALL_POLL: Duration = Duration::from_millis(1500);
 
 /// Is a call app using the microphone? Then ask (or just start), and stop a meeting
 /// that was started for a call once that call has ended.

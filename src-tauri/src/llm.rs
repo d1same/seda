@@ -41,20 +41,23 @@ impl Drop for Llm {
     fn drop(&mut self) {
         let _ = SERVER_PID.compare_exchange(self.child.id(), 0, Ordering::SeqCst, Ordering::Relaxed);
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-/// Put the AI server in a job object that Windows kills when Seda exits, even after a crash,
-/// so it never lingers holding ~6 GB of memory.
+/// Put the AI server in one shared process-wide job object that Windows kills when Seda exits,
+/// even after a crash, so it never lingers holding memory and never leaks a handle on reloads.
 fn die_with_parent(child: &Child) {
     use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
-    unsafe {
-        let Ok(job) = CreateJobObjectW(None, None) else { return };
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job_raw = *JOB.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else { return 0 };
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let _ = SetInformationJobObject(
@@ -63,8 +66,12 @@ fn die_with_parent(child: &Child) {
             &info as *const _ as *const std::ffi::c_void,
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
-        let _ = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle() as _));
-        // The job handle is deliberately never closed: it closes when Seda's process ends.
+        job.0 as usize
+    });
+    if job_raw != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(HANDLE(job_raw as _), HANDLE(child.as_raw_handle() as _));
+        }
     }
 }
 
@@ -475,8 +482,25 @@ impl Llm {
         let key = random_key()?;
         let port = free_port()?;
         let mut cmd = Command::new(server);
-        cmd.args(["-m", model, "--port", &port.to_string(), "--host", "127.0.0.1", "-ngl", layers, "-c", "16384", "--jinja", "--reasoning", "off"])
-            .args(["--no-slots", "--no-webui", "--cors-origins", "http://127.0.0.1:1"]);
+        // Single slot (-np 1), Flash Attention + Q8_0 KV cache cut active memory and speed startup;
+        // --sleep-idle-seconds 300 automatically frees ~5.5 GB of VRAM/RAM after 5 min idle and wakes transparently.
+        cmd.args([
+            "-m", model,
+            "--port", &port.to_string(),
+            "--host", "127.0.0.1",
+            "-ngl", layers,
+            "-c", "16384",
+            "-np", "1",
+            "-fa", "on",
+            "-ctk", "q8_0",
+            "-ctv", "q8_0",
+            "--sleep-idle-seconds", "300",
+            "--jinja",
+            "--reasoning", "off",
+            "--no-slots",
+            "--no-webui",
+            "--cors-origins", "http://127.0.0.1:1",
+        ]);
         if !gpu {
             // Prevent llama-server from probing/initializing a broken Vulkan driver on CPU fallback.
             cmd.args(["--device", "none"]);
@@ -626,8 +650,8 @@ impl Llm {
         } else {
             format!("<box_context>\n{ctx_clipped}\n</box_context>\n<dictation>\n{raw}\n</dictation>")
         };
-        // The draft is already on screen. Past 8 s it stays as it was typed.
-        self.chat_limited(&system, &user, Duration::from_secs(8))
+        // The draft is already on screen. Past 14 s (allowing a ~3.5s wake from idle sleep) it stays as typed.
+        self.chat_limited(&system, &user, Duration::from_secs(14))
     }
 
     pub fn rewrite(&mut self, text: &str, mode: &str) -> Result<String> {

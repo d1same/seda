@@ -87,6 +87,9 @@ const BROWSER_CALL_CUES: &[&str] = &[
 /// Remember when a browser call tab was last seen so switching tabs right after joining doesn't
 /// drop the call banner while the browser is still actively using the microphone.
 static LAST_BROWSER_CALL: Mutex<Option<Instant>> = Mutex::new(None);
+/// Short-lived cache of running process basenames & paths (5 s) so active calls don't re-open
+/// every running Windows process handle on every poll tick.
+static LIVE_PROCS: Mutex<Option<(Instant, HashSet<String>, Vec<String>)>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -175,8 +178,15 @@ fn pid_exe_path(pid: u32) -> Option<String> {
 }
 
 /// Snapshot of live running process basenames (e.g. `zoom.exe`) and lowercased full paths, used to
-/// ignore crashed apps whose ConsentStore `LastUsedTimeStop` stayed stuck at 0.
+/// ignore crashed apps whose ConsentStore `LastUsedTimeStop` stayed stuck at 0. Cached for 5 s.
 fn running_processes() -> Option<(HashSet<String>, Vec<String>)> {
+    if let Ok(cache) = LIVE_PROCS.lock() {
+        if let Some((at, exes, paths)) = cache.as_ref() {
+            if at.elapsed() < Duration::from_secs(5) {
+                return Some((exes.clone(), paths.clone()));
+            }
+        }
+    }
     let mut pids = vec![0u32; 2048];
     let mut bytes = 0u32;
     unsafe {
@@ -198,7 +208,13 @@ fn running_processes() -> Option<(HashSet<String>, Vec<String>)> {
             paths.push(path);
         }
     }
-    (!exes.is_empty()).then_some((exes, paths))
+    if exes.is_empty() {
+        return None;
+    }
+    if let Ok(mut cache) = LIVE_PROCS.lock() {
+        *cache = Some((Instant::now(), exes.clone(), paths.clone()));
+    }
+    Some((exes, paths))
 }
 
 fn is_alive(app: &CallApp, key: &str, live: &Option<(HashSet<String>, Vec<String>)>) -> bool {
@@ -273,7 +289,17 @@ pub fn active() -> Vec<&'static CallApp> {
         .map(|(k, _)| k)
         .collect();
     let test = TEST_ACTIVE.lock().clone();
-    let live = if users.is_empty() { None } else { running_processes() };
+    // Only enumerate live processes when an actual call-app key is active in ConsentStore, so
+    // non-call mic apps (games, OBS, audio editors) incur zero process-enumeration overhead.
+    let any_call_candidate = users.iter().any(|k| APPS.iter().any(|a| matches(a, k)));
+    let live = if any_call_candidate {
+        running_processes()
+    } else {
+        if let Ok(mut cache) = LIVE_PROCS.lock() {
+            *cache = None;
+        }
+        None
+    };
     let mut browser_mic = false;
     let out: Vec<&'static CallApp> = APPS
         .iter()
