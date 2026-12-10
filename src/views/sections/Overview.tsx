@@ -68,6 +68,9 @@ export default function Overview({ settings, status, go, open, openMeeting, open
         aria-label="Try dictating here"
         placeholder={`Click here, ${verb} ${bindingShort(settings.dictate_binding)} and say: “send the report to Alex — no wait, to Sam — by Thursday”`}
       />
+      <p className="tryit-tip">
+        <strong>Voice translate:</strong> Say <em>“Translate to Greek, …”</em> (or Spanish, Chinese, Farsi, English…) to speak in your language and type in theirs.
+      </p>
 
       <div className="home-section">
         <div className="home-section-head">

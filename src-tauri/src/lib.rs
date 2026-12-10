@@ -140,8 +140,6 @@ pub struct Core {
     pill_state: Mutex<PillState>,
     /// This dictation was started from the on-screen circle, so the circle stays put and a second click stops it.
     from_dot: AtomicBool,
-    /// Bumps on every paste, so a slow cleanup cannot type over a newer dictation.
-    paste_seq: AtomicU64,
     fix: Mutex<Option<FixSession>>,
     mic_test: Mutex<Option<audio::Recording>>,
     meeting: Mutex<Option<meeting::Meeting>>,
@@ -841,14 +839,24 @@ impl Core {
         }
         let t = Instant::now();
         let vocab = self.vocab();
-        let hints = self.store.top_fixes(15);
-        let keep: Vec<String> = self.snippet_pairs().into_iter().map(|(_, paste)| paste).filter(|p| quick.contains(p.as_str())).collect();
-        let text = match self.llm.lock().as_mut() {
-            Some(llm) => match llm.cleanup(&draft, style, &vocab, s.latin_tech_terms, "", &keep, &hints) {
-                Ok(clean) if !clean.is_empty() => self.store.apply_fixes_preview(&clean),
-                _ => quick,
-            },
-            None => quick,
+        let text = if let Some(cmd) = smart::parse_translate_command(&draft) {
+            match self.llm.lock().as_mut() {
+                Some(llm) => match llm.translate_dictation(&cmd.body, cmd.lang_name, style, &vocab, s.latin_tech_terms, "") {
+                    Ok(tr) if !tr.is_empty() => tr,
+                    _ => quick,
+                },
+                None => quick,
+            }
+        } else {
+            let hints = self.store.top_fixes(15);
+            let keep: Vec<String> = self.snippet_pairs().into_iter().map(|(_, paste)| paste).filter(|p| quick.contains(p.as_str())).collect();
+            match self.llm.lock().as_mut() {
+                Some(llm) => match llm.cleanup(&draft, style, &vocab, s.latin_tech_terms, "", &keep, &hints) {
+                    Ok(clean) if !clean.is_empty() => self.store.apply_fixes_preview(&clean),
+                    _ => quick,
+                },
+                None => quick,
+            }
         };
         Ok((raw, text, asr_ms, t.elapsed().as_millis() as i64))
     }
@@ -882,9 +890,7 @@ impl Core {
         let target_hwnd = target.unwrap_or(0);
         let console = win::is_console(target_hwnd);
         let remote = win::is_remote_desktop(&exe, &title, target_hwnd);
-        // Remote desktops (RDP, Citrix, VNC, VMs), terminals, and RTL/BiDi text (Persian, Arabic,
-        // Hebrew, Urdu) cannot safely select back with Shift+Left: wait for polish and paste ONCE.
-        let in_place_safe = !remote && !console && !win::contains_rtl(&quick);
+        let spreadsheet = win::is_spreadsheet(&exe, &title);
         let draft_has_newline_cue = {
             let low = draft.to_lowercase();
             draft.contains('\n')
@@ -899,9 +905,15 @@ impl Core {
                 || draft.contains("换行")
         };
         let format_paste = |body: &str| {
-            // A trailing space, so the next dictation doesn't glue onto this one ("…today.Please").
-            let mut out = if body.ends_with(char::is_whitespace) { body.to_string() } else { format!("{body} ") };
-            if console || remote || (!draft_has_newline_cue && style != llm::STYLE_EMAIL && style != llm::STYLE_TICKET) {
+            // In spreadsheets (Excel/Sheets), omit the trailing space so cells stay formula-clean
+            // and collapse newlines so a single dictation never overwrites rows below.
+            let mut out = if spreadsheet || body.ends_with(char::is_whitespace) {
+                body.to_string()
+            } else {
+                // A trailing space, so the next dictation doesn't glue onto this one ("…today.Please").
+                format!("{body} ")
+            };
+            if spreadsheet || console || remote || (!draft_has_newline_cue && style != llm::STYLE_EMAIL && style != llm::STYLE_TICKET) {
                 out = out.replace("\r\n", " ").replace(['\r', '\n'], " ");
             }
             out
@@ -915,8 +927,12 @@ impl Core {
             let cleaned = match self.llm.try_lock_for(Duration::from_millis(300)) {
                 Some(mut guard) => guard.as_mut().and_then(|llm| {
                     match llm.cleanup(&draft, style, &vocab, s.latin_tech_terms, &context, &keep, &hints) {
-                        Ok(clean) if !clean.is_empty() && clean.chars().count() <= max_clean_chars => {
+                        Ok(clean) if !clean.is_empty() && clean.chars().count() <= max_clean_chars && !cleanup_over_truncated(&draft, &clean) => {
                             Some(self.store.apply_fixes_preview(&clean))
+                        }
+                        Ok(clean) if !clean.is_empty() && cleanup_over_truncated(&draft, &clean) => {
+                            log::log("cleanup rejected: output dropped too much of the speaker's sentence");
+                            None
                         }
                         Ok(clean) if !clean.is_empty() => {
                             log::log("cleanup rejected: output unexpectedly longer than dictation");
@@ -950,47 +966,47 @@ impl Core {
             }
         };
 
-        let (text, llm_ms) = if polish && !in_place_safe {
-            // Single-paste path for RDP / remote desktop / terminal: polish first, then paste once.
-            log::log(format!("single-paste polish (remote={remote}, console={console})"));
+        let (text, llm_ms) = if let Some(cmd) = smart::parse_translate_command(&draft) {
+            // Voice translation ("Translate to <language>: ..."): always translate FIRST and paste
+            // once, so the raw "Translate to..." command is never pasted into the user's chat/email.
+            if !s.cleanup {
+                return self.pill("error", &app_name, "Turn on Writing AI in Settings to use voice translation");
+            }
+            self.pill("polishing", &app_name, format!("Translating to {}…", cmd.short_name));
+            let t = Instant::now();
+            let vocab = self.vocab();
+            let translated = match self.llm.try_lock_for(Duration::from_secs(2)) {
+                Some(mut guard) => match guard.as_mut() {
+                    Some(llm) => llm.translate_dictation(&cmd.body, cmd.lang_name, style, &vocab, s.latin_tech_terms, &context).map_err(|e| format!("{e:#}")),
+                    None => Err("Writing AI is still starting — try again in a moment".into()),
+                },
+                None => Err(AI_BUSY.into()),
+            };
+            let llm_ms = t.elapsed().as_millis() as i64;
+            match translated {
+                Ok(tr) if !tr.trim().is_empty() => {
+                    let final_pasted = format_paste(&tr);
+                    do_paste(&final_pasted, &tr, "done");
+                    log::log(format!("voice translate → {} ({} ms)", cmd.lang_code, llm_ms));
+                    (tr, llm_ms)
+                }
+                Ok(_) => return self.pill("error", &app_name, "Couldn't translate that — try again"),
+                Err(e) => return self.pill("error", &app_name, e),
+            }
+        } else if polish {
+            // Always polish BEFORE pasting (single-paste path): never pastes a raw draft and
+            // sends Shift+Left to overwrite it, which could eat existing letters in chat boxes,
+            // small inputs, Word/Outlook AutoCorrect, Excel cells, or RTL text.
             self.pill("polishing", &app_name, quick.clone());
             let (cleaned, llm_ms) = run_cleanup();
             let final_text = cleaned.unwrap_or_else(|| quick.clone());
             let final_pasted = format_paste(&final_text);
-            if do_paste(&final_pasted, &final_text, "done") {
-                self.paste_seq.fetch_add(1, Ordering::SeqCst);
-            }
+            do_paste(&final_pasted, &final_text, "done");
             (final_text, llm_ms)
         } else {
             let pasted = format_paste(&quick);
-            let typed = do_paste(&pasted, &quick, if polish { "polishing" } else { "done" });
-            let seq = if typed { self.paste_seq.fetch_add(1, Ordering::SeqCst) + 1 } else { 0 };
-            let input_seq = hotkey::user_input_seq();
-
-            if polish {
-                let (cleaned, llm_ms) = run_cleanup();
-                let final_text = cleaned.unwrap_or_else(|| quick.clone());
-                if typed
-                    && smart::meaningfully_different(&pasted, &final_text)
-                    && self.paste_seq.load(Ordering::SeqCst) == seq
-                    && !self.recording.load(Ordering::SeqCst)
-                {
-                    let replacement = format_paste(&final_text);
-                    if target.is_some_and(|h| h != win::foreground()) {
-                        log::log("cleanup finished after the window changed; the first paste stays");
-                    } else if hotkey::user_input_seq() != input_seq {
-                        log::log("user typed or clicked while polishing; leaving the first paste");
-                    } else if let Err(e) = win::replace_tail(&pasted, &replacement) {
-                        log::log(format!("could not replace the first paste: {e:#}"));
-                    }
-                }
-                if typed {
-                    self.pill("done", &app_name, final_text.clone());
-                }
-                (final_text, llm_ms)
-            } else {
-                (quick, 0)
-            }
+            do_paste(&pasted, &quick, "done");
+            (quick, 0)
         };
         log::log(format!("dictation {secs:.1}s audio, speech {asr_ms} ms (conf {asr_conf:.2}), cleanup {llm_ms} ms, style '{style}'"));
 
@@ -1093,6 +1109,14 @@ fn needs_polish(text: &str, style: &str, asr_conf: f32) -> bool {
     let words = text.split_whitespace().count();
     let long_formatted = (style == llm::STYLE_EMAIL || style == llm::STYLE_TICKET) && (words > 30 || text.chars().count() > 160);
     asr_conf < SMART_POLISH_CONF_BELOW || long_formatted || has_correction_cue(text)
+}
+
+/// Guard against an LLM silently dropping a clause (e.g. "Please tell me it's working fine" -> "It's working fine.")
+/// when the speaker did NOT use a self-correction or filler cue.
+fn cleanup_over_truncated(draft: &str, clean: &str) -> bool {
+    let d = draft.trim().chars().count();
+    let c = clean.trim().chars().count();
+    d >= 20 && !has_correction_cue(draft) && c.saturating_mul(100) < d.saturating_mul(60)
 }
 
 fn has_correction_cue(text: &str) -> bool {
@@ -2835,7 +2859,11 @@ fn selftest(args: &[String]) {
         let raw = asr.transcribe(&samples, &s.language, &[]).unwrap_or_default();
         let asr_s = t.elapsed().as_secs_f32();
         let t = Instant::now();
-        let clean = llm.cleanup(&raw, style, &[], s.latin_tech_terms, "", &[], &[]).unwrap_or_default();
+        let clean = if let Some(cmd) = smart::parse_translate_command(&raw) {
+            llm.translate_dictation(&cmd.body, cmd.lang_name, style, &[], s.latin_tech_terms, "").unwrap_or_default()
+        } else {
+            llm.cleanup(&raw, style, &[], s.latin_tech_terms, "", &[], &[]).unwrap_or_default()
+        };
         println!("{f}  [{:.1}s audio | speech {asr_s:.2}s | cleanup {:.2}s]\n  heard: {raw}\n  final: {clean}\n",
             samples.len() as f32 / audio::RATE as f32, t.elapsed().as_secs_f32());
     }
@@ -2927,8 +2955,7 @@ fn tauri_main() {
                     click_stop: false,
                 }),
                 from_dot: AtomicBool::new(false),
-                paste_seq: AtomicU64::new(0),
-            meeting: Mutex::new(None),
+                meeting: Mutex::new(None),
                 call: Mutex::new(CallState::default()),
                 compact_gen: AtomicU64::new(0),
                 downloading_setup: AtomicBool::new(false),
@@ -3225,5 +3252,10 @@ mod tests {
         assert!(has_correction_cue("我们九点开会不对改到十点"));
         assert!(has_correction_cue("بیا ساعت پنج نه ببخشید ساعت شش"));
         assert!(has_correction_cue("nos vemos el martes no espera el miércoles"));
+        // Anti-truncation guard: rejects silent clause deletion without a self-correction cue,
+        // while allowing real self-corrections to drop the abandoned half.
+        assert!(cleanup_over_truncated("Please tell me it's working fine", "It's working fine."));
+        assert!(!cleanup_over_truncated("Please tell me it's working fine", "Please tell me it's working fine."));
+        assert!(!cleanup_over_truncated("Let's meet at the cafe actually no let's just do a call", "Let's just do a call."));
     }
 }

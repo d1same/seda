@@ -18,7 +18,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PWSTR;
 
-const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
 const VK_LSHIFT: u16 = 0xA0;
 const VK_RSHIFT: u16 = 0xA1;
@@ -162,95 +161,22 @@ fn set_private(cb: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::E
     cb.set().exclude_from_history().exclude_from_cloud().text(text.to_string())
 }
 
-const VK_LEFT: u16 = 0x25;
-
 fn open_clipboard() -> anyhow::Result<arboard::Clipboard> {
     let mut last_err = None;
-    for attempt in 0..5 {
+    // Office apps (Excel, Word, Outlook) and clipboard managers can briefly lock the clipboard
+    // for 150-300 ms right around copy/paste; retry gracefully with zero cost when unlocked.
+    for attempt in 0..12 {
         match arboard::Clipboard::new() {
             Ok(cb) => return Ok(cb),
             Err(e) => {
                 last_err = Some(e);
-                if attempt < 4 {
-                    std::thread::sleep(Duration::from_millis(25));
+                if attempt < 11 {
+                    std::thread::sleep(Duration::from_millis(30));
                 }
             }
         }
     }
     Err(anyhow::anyhow!("clipboard busy: {:?}", last_err))
-}
-
-/// True if `s` contains right-to-left (Arabic, Persian, Hebrew, Urdu) characters, where Shift+Left
-/// moves visually left rather than logically back and can corrupt text in-place.
-pub fn contains_rtl(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c,
-            '\u{0590}'..='\u{06FF}'
-                | '\u{0750}'..='\u{077F}'
-                | '\u{08A0}'..='\u{08FF}'
-                | '\u{FB50}'..='\u{FDFF}'
-                | '\u{FE70}'..='\u{FEFF}'
-        )
-    })
-}
-
-/// Select the draft just before the caret, then paste `new` over it.
-/// The caret has to still be at the end of the draft this just typed.
-pub fn replace_tail(old: &str, new: &str) -> anyhow::Result<()> {
-    use unicode_segmentation::UnicodeSegmentation;
-    let hwnd = foreground();
-    if is_console(hwnd) || is_remote_desktop_hwnd(hwnd) {
-        anyhow::bail!("in-place replacement is disabled in remote desktop and terminal windows");
-    }
-    if contains_rtl(old) {
-        anyhow::bail!("in-place replacement is skipped for RTL/BiDi text to prevent visual selection corruption");
-    }
-    if foreground_is_elevated() {
-        copy_private(new)?;
-        anyhow::bail!("This window runs as administrator, so Windows blocks typing into it. The text is on your clipboard — press Ctrl+V.");
-    }
-    // One Left press moves over one grapheme cluster, not one char: CRLF is one step, and combining
-    // marks join the base letter. Counting chars would select past the draft.
-    let raw_old = old.replace('\r', "");
-    let n = raw_old.graphemes(true).count();
-    if n == 0 || n > 1500 {
-        anyhow::bail!("nothing to replace");
-    }
-    // Check the draft is really what sits before the caret (the user may have clicked or typed
-    // since). Apps without a text pattern return nothing; those rely on the caller's user-input guard.
-    let before = text_before_caret(raw_old.chars().count() + 8).replace('\r', "");
-    // A long draft is read back only partly (the reader stops at 800 characters): compare what fits.
-    let tail: String = raw_old.chars().skip(raw_old.chars().count().saturating_sub(before.chars().count())).collect();
-    if !before.is_empty() && !before.ends_with(&tail) {
-        anyhow::bail!("the draft is no longer just before the cursor; leaving the first paste");
-    }
-    select_back(n);
-    std::thread::sleep(Duration::from_millis(50));
-    paste_for(new, false)
-}
-
-fn select_back(n: usize) {
-    // Send Shift+Left in small chunks with KEYEVENTF_EXTENDEDKEY (set by `key`) so long drafts
-    // never overflow the target app's input queue or drop selection steps.
-    send_keys(&[key(VK_SHIFT, false)]);
-    std::thread::sleep(Duration::from_millis(10));
-    let mut remaining = n;
-    while remaining > 0 {
-        let batch = remaining.min(24);
-        let mut inputs = Vec::with_capacity(batch * 2);
-        for _ in 0..batch {
-            inputs.push(key(VK_LEFT, false));
-            inputs.push(key(VK_LEFT, true));
-        }
-        send_keys(&inputs);
-        remaining -= batch;
-        if remaining > 0 {
-            std::thread::sleep(Duration::from_millis(4));
-        }
-    }
-    std::thread::sleep(Duration::from_millis(10));
-    send_keys(&[key(VK_SHIFT, true)]);
 }
 
 /// The text already in the focused box, just before the caret. Empty when the app has no text
@@ -481,6 +407,22 @@ pub fn is_remote_desktop_hwnd(hwnd: isize) -> bool {
     is_remote_desktop_match(&exe, &title, &class)
 }
 
+/// True for spreadsheets (Microsoft Excel, LibreOffice Calc, Google Sheets, Excel for the Web),
+/// where trailing spaces pollute cells and newlines split across rows below.
+pub fn is_spreadsheet(exe: &str, title: &str) -> bool {
+    let exe = exe.to_lowercase();
+    if matches!(exe.as_str(), "excel.exe" | "scalc.exe") {
+        return true;
+    }
+    let t = title.to_lowercase();
+    t.contains("google sheets")
+        || t.contains("microsoft excel")
+        || t.ends_with(" - excel")
+        || t.contains(" - excel - ")
+        || t.contains(".xlsx")
+        || t.contains(".xls")
+}
+
 pub fn foreground() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
@@ -523,7 +465,7 @@ pub fn style_for(exe: &str, title: &str) -> &'static str {
     let t = title.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
     if matches!(exe, "outlook.exe" | "olk.exe" | "thunderbird.exe" | "hxoutlook.exe")
-        || has(&["gmail", "outlook", "inbox", "- mail", "compose", "proton mail"])
+        || has(&["gmail", "outlook", "inbox", "- mail", "compose", "proton mail", "yahoo mail", "icloud mail", "fastmail", "zoho mail", "webmail"])
     {
         crate::llm::STYLE_EMAIL
     } else if has(&["jira", "linear", "asana", "trello", "clickup", "github", "gitlab", "azure devops", "monday.com", "notion"]) {
@@ -546,6 +488,9 @@ pub fn friendly_app_name(exe: &str, title: &str) -> String {
         "msedge" => "Edge",
         "firefox" => "Firefox",
         "winword" => "Word",
+        "excel" => "Excel",
+        "powerpnt" => "PowerPoint",
+        "onenote" => "OneNote",
         "code" => "VS Code",
         "slack" => "Slack",
         "whatsapp" => "WhatsApp",
@@ -970,12 +915,12 @@ mod tests {
 
     #[test]
     fn extended_keys_include_arrows_and_nav() {
-        assert!(is_extended_key(VK_LEFT));
+        assert!(is_extended_key(0x25)); // VK_LEFT
         assert!(is_extended_key(0x27)); // VK_RIGHT
         assert!(is_extended_key(0x2E)); // VK_DELETE
         assert!(is_extended_key(VK_RCONTROL));
         assert!(!is_extended_key(0x56)); // V
-        assert!(!is_extended_key(VK_SHIFT));
+        assert!(!is_extended_key(0x10)); // VK_SHIFT
         assert!(!is_extended_key(VK_CONTROL));
     }
 
@@ -1016,5 +961,20 @@ mod tests {
         assert!(startup_approved_disabled(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(startup_approved_disabled(&[0x07, 0, 0, 0]));
         assert!(!startup_approved_disabled(&[]));
+    }
+
+    #[test]
+    fn spreadsheet_and_office_detection() {
+        assert!(is_spreadsheet("EXCEL.EXE", "Budget.xlsx - Excel"));
+        assert!(is_spreadsheet("scalc.exe", "Sheet1 - LibreOffice Calc"));
+        assert!(is_spreadsheet("chrome.exe", "Q4 Forecast - Google Sheets - Google Chrome"));
+        assert!(is_spreadsheet("msedge.exe", "Invoices.xlsx - Microsoft Excel - Edge"));
+        assert!(!is_spreadsheet("winword.exe", "Proposal.docx - Word"));
+        assert!(!is_spreadsheet("chrome.exe", "How to excel at interviews - Google Chrome"));
+        assert_eq!(friendly_app_name("excel.exe", "Book1 - Excel"), "Excel");
+        assert_eq!(friendly_app_name("winword.exe", "Doc1 - Word"), "Word");
+        assert_eq!(friendly_app_name("powerpnt.exe", "Deck - PowerPoint"), "PowerPoint");
+        assert_eq!(style_for("outlook.exe", "Inbox - Outlook"), crate::llm::STYLE_EMAIL);
+        assert_eq!(style_for("chrome.exe", "Compose - Yahoo Mail - Google Chrome"), crate::llm::STYLE_EMAIL);
     }
 }

@@ -81,11 +81,14 @@
 .quick-hint { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .quick .link { margin-inline-start: auto; }
 
-.tryit-box { display: block; width: 100%; box-sizing: border-box; height: 64px; min-height: 64px; padding: 8px 12px; margin-bottom: 30px; resize: vertical;
+.tryit-box { display: block; width: 100%; box-sizing: border-box; height: 64px; min-height: 64px; padding: 8px 12px; margin-bottom: 8px; resize: vertical;
   border: 1px solid var(--rule); border-radius: var(--r-1); background: var(--paper); color: var(--ink); font: 14px/1.6 var(--sans); user-select: text;
   transition: border-color var(--t-fast), box-shadow var(--t-fast); }
 .tryit-box:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-faint); }
 .tryit-box::placeholder { color: var(--ink-3); }
+.tryit-tip { margin: 0 0 26px; font-size: 12.5px; line-height: 1.5; color: var(--ink-3); }
+.tryit-tip strong { font-weight: 600; color: var(--ink-2); }
+.tryit-tip em { font-style: normal; color: var(--ink); }
 
 .home-section { margin-bottom: 30px; }
 .home-section-head { display: flex; align-items: baseline; justify-content: space-between; padding-bottom: 6px; border-bottom: 1px solid var(--rule); }

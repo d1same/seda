@@ -41,13 +41,6 @@ static CFG: OnceLock<Mutex<Config>> = OnceLock::new();
 static PAUSED: AtomicBool = AtomicBool::new(false);
 /// How many times Windows has called our hooks (diagnostics: proves the hook is alive).
 pub static CALLS: AtomicU64 = AtomicU64::new(0);
-/// Monotonic counter of real (non-Seda) user key presses and mouse clicks. Used to avoid
-/// replacing a pasted draft if the user typed, hit Enter, or clicked while the AI was polishing.
-static USER_INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub fn user_input_seq() -> u64 {
-    USER_INPUT_SEQ.load(Ordering::SeqCst)
-}
 /// Seda's own synthetic keystrokes (its Ctrl+V / Ctrl+C) carry this tag so the hook can ignore them.
 /// All other synthetic input IS accepted: mouse software (Logitech G Hub, Razer Synapse, AutoHotkey)
 /// delivers remapped buttons as synthetic input, and ignoring it broke shortcuts for those users.
@@ -208,9 +201,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code >= 0 && !PAUSED.load(Ordering::Relaxed) {
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let injected = info.dwExtraInfo == SEDA_MARK;
-        if !injected && matches!(msg, 0x0201 | 0x0204 | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
-            USER_INPUT_SEQ.fetch_add(1, Ordering::SeqCst);
-        }
         let button = match msg {
             WM_XBUTTONDOWN | WM_XBUTTONUP => (info.mouseData >> 16) & 0xFFFF, // 1 = X1, 2 = X2
             WM_MBUTTONDOWN | WM_MBUTTONUP => 3,
@@ -249,9 +239,6 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let msg = wparam.0 as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-        if !injected && is_down {
-            USER_INPUT_SEQ.fetch_add(1, Ordering::SeqCst);
-        }
         if !injected && (is_down || is_up) {
             if let Some(mut c) = CFG.get().and_then(|m| m.try_lock()) {
                 // Log only shortcut-like presses (a modifier held), never ordinary typing.

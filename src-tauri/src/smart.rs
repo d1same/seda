@@ -239,6 +239,167 @@ fn unescape(body: &str) -> String {
     out
 }
 
+/// Parsed spoken translation command (e.g. "Translate to Greek: good morning").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslateCmd {
+    pub lang_code: &'static str,
+    pub lang_name: &'static str,
+    pub short_name: &'static str,
+    pub body: String,
+}
+
+const TRANSLATE_LANGS: &[(&str, &str, &str, &[&str])] = &[
+    ("en", "English", "English", &["english", "αγγλικά", "αγγλικα", "انگلیسی", "inglés", "ingles", "英文", "英语"]),
+    ("el", "Greek", "Greek", &["greek", "ελληνικά", "ελληνικα", "یونانی", "griego", "希腊语", "希腊文"]),
+    ("zh", "Chinese (Simplified)", "Chinese", &["simplified chinese", "traditional chinese", "mandarin chinese", "chinese", "mandarin", "中文", "汉语", "普通话", "چینی", "chino", "κινεζικά", "κινεζικα"]),
+    ("fa", "Persian (Farsi)", "Persian", &["persian", "farsi", "فارسی", "پارسی", "persa", "περσικά", "περσικα", "波斯语"]),
+    ("es", "Spanish", "Spanish", &["spanish", "español", "espanol", "اسپانیایی", "ισπανικά", "ισπανικα", "西班牙语"]),
+    ("fr", "French", "French", &["french", "français", "francais", "فرانسوی", "فرانسه", "francés", "frances", "γαλλικά", "γαλλικα", "法语"]),
+    ("de", "German", "German", &["german", "deutsch", "آلمانی", "alemán", "aleman", "γερμανικά", "γερμανικα", "德语"]),
+    ("ar", "Arabic", "Arabic", &["arabic", "عربی", "العربية", "árabe", "arabe", "αραβικά", "αραβικα", "阿拉伯语"]),
+    ("ja", "Japanese", "Japanese", &["japanese", "日本語", "ژاپنی", "japonés", "japones", "ιαπωνικά", "ιαπωνικα", "日语", "日文"]),
+    ("ko", "Korean", "Korean", &["korean", "한국어", "کره‌ای", "کره ای", "coreano", "κορεάτικα", "κορεατικα", "韩语"]),
+    ("hi", "Hindi", "Hindi", &["hindi", "हिन्दी", "هندی", "ίνδικα", "印地语"]),
+    ("pt", "Portuguese", "Portuguese", &["portuguese", "português", "portugues", "پرتغالی", "πορτογαλικά", "πορτογαλικα", "葡萄牙语"]),
+    ("it", "Italian", "Italian", &["italian", "italiano", "ایتالیایی", "ιταλικά", "ιταλικα", "意大利语"]),
+    ("ru", "Russian", "Russian", &["russian", "русский", "روسی", "ruso", "ρωσικά", "ρωσικα", "俄语"]),
+    ("tr", "Turkish", "Turkish", &["turkish", "türkçe", "turkce", "ترکی", "turco", "τουρκικά", "τουρκικα", "土耳其语"]),
+    ("nl", "Dutch", "Dutch", &["dutch", "nederlands", "هلندی", "holandés", "neerlandés", "ολλανδικά", "ολλανδικα", "荷兰语"]),
+    ("pl", "Polish", "Polish", &["polish", "polski", "لهستانی", "polaco", "πολωνικά", "πολωνικα", "波兰语"]),
+    ("uk", "Ukrainian", "Ukrainian", &["ukrainian", "українська", "اوکراینی", "ucraniano", "ουκρανικά", "ουκρανικα", "乌克兰语"]),
+    ("ur", "Urdu", "Urdu", &["urdu", "اردو", "ουρντού", "乌尔都语"]),
+    ("he", "Hebrew", "Hebrew", &["hebrew", "עברית", "عبری", "hebreo", "εβραϊκά", "εβραικα", "希伯来语"]),
+    ("vi", "Vietnamese", "Vietnamese", &["vietnamese", "tiếng việt", "ویتنامی", "vietnamita", "βιετναμέζικα", "越南语"]),
+    ("id", "Indonesian", "Indonesian", &["indonesian", "bahasa indonesia", "اندونزیایی", "indonesio", "ινδονησιακά", "印尼语"]),
+];
+
+fn strip_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut sc = s.char_indices();
+    for pc in prefix.chars() {
+        let (_, ch) = sc.next()?;
+        if ch.to_lowercase().next() != pc.to_lowercase().next() {
+            return None;
+        }
+    }
+    let rest = match sc.next() {
+        Some((idx, _)) => &s[idx..],
+        None => "",
+    };
+    Some(rest)
+}
+
+fn is_sep_or_end(s: &str, cjk_alias: bool) -> bool {
+    match s.chars().next() {
+        None => true,
+        Some(c) if cjk_alias => !c.is_ascii_alphanumeric(),
+        Some(c) => !c.is_alphanumeric() && c != '\u{200c}',
+    }
+}
+
+fn trim_command_sep(s: &str) -> &str {
+    s.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '،' | '，' | ':' | '：' | ';' | '.' | '。' | '-' | '–' | '—' | '"' | '\'' | '“' | '”')
+    })
+    .trim()
+}
+
+fn match_lang_prefix(s: &str) -> Option<(&'static str, &'static str, &'static str, &str)> {
+    let s = s.trim_start();
+    let mut best: Option<(&'static str, &'static str, &'static str, usize, &str)> = None;
+    for &(code, full, short, aliases) in TRANSLATE_LANGS {
+        for &alias in aliases {
+            if let Some(rest) = strip_ci_prefix(s, alias) {
+                let cjk_alias = alias.chars().any(|c| matches!(c, '\u{3040}'..='\u{9FFF}'));
+                if is_sep_or_end(rest, cjk_alias) {
+                    let len = alias.chars().count();
+                    if best.is_none_or(|b| len > b.3) {
+                        best = Some((code, full, short, len, rest));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(code, full, short, _, rest)| (code, full, short, rest))
+}
+
+/// Detect an explicit leading spoken translation command such as:
+/// - "Translate to Greek, good morning" / "Translate this to Spanish: ..." / "Translate into Chinese, ..."
+/// - Native equivalents: "Μετάφρασε στα αγγλικά: ...", "ترجمه به انگلیسی: ...", "به انگلیسی ترجمه کن ...",
+///   "Traduce al inglés: ...", "翻译成英文：..."
+/// Returns `None` for normal sentences mentioning translation (e.g. "Can you translate this document?")
+/// or commands with no sentence body after the language name.
+pub fn parse_translate_command(text: &str) -> Option<TranslateCmd> {
+    let trimmed = text.trim().trim_start_matches(|c: char| matches!(c, '"' | '\'' | '“' | '«'));
+
+    // Standard "<prefix> <language> [sep] <body>" forms
+    const PREFIXES: &[&str] = &[
+        "please translate this into ",
+        "please translate this to ",
+        "please translate this in ",
+        "please translate it into ",
+        "please translate it to ",
+        "please translate it in ",
+        "please translate into ",
+        "please translate to ",
+        "please translate in ",
+        "translate this into ",
+        "translate this to ",
+        "translate this in ",
+        "translate it into ",
+        "translate it to ",
+        "translate it in ",
+        "translate into ",
+        "translate to ",
+        "translate in ",
+        "μετάφρασέ το στα ",
+        "μεταφρασε το στα ",
+        "μετάφρασε στα ",
+        "μεταφρασε στα ",
+        "μετάφραση στα ",
+        "μεταφραση στα ",
+        "ترجمه کن به ",
+        "ترجمه به ",
+        "tradúcelo al ",
+        "traducelo al ",
+        "traduce esto al ",
+        "traduce al ",
+        "traduce a ",
+        "请翻译成",
+        "帮我翻译成",
+        "翻译成",
+    ];
+    for &pfx in PREFIXES {
+        if let Some(after_pfx) = strip_ci_prefix(trimmed, pfx) {
+            if let Some((code, full, short, after_lang)) = match_lang_prefix(after_pfx) {
+                let body = trim_command_sep(after_lang);
+                if body.chars().any(char::is_alphanumeric) {
+                    return Some(TranslateCmd { lang_code: code, lang_name: full, short_name: short, body: body.to_string() });
+                }
+            }
+            return None;
+        }
+    }
+
+    // Persian SOV order: "به <language> ترجمه کن <body>"
+    if let Some(after_be) = strip_ci_prefix(trimmed, "به ") {
+        if let Some((code, full, short, after_lang)) = match_lang_prefix(after_be) {
+            let rest = after_lang.trim_start();
+            for verb in ["ترجمه کن", "ترجمه کنید"] {
+                if let Some(after_verb) = strip_ci_prefix(rest, verb) {
+                    if is_sep_or_end(after_verb, false) {
+                        let body = trim_command_sep(after_verb);
+                        if body.chars().any(char::is_alphanumeric) {
+                            return Some(TranslateCmd { lang_code: code, lang_name: full, short_name: short, body: body.to_string() });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +452,58 @@ mod tests {
         let one = parse_appointment(r#"{"subject":"Caf\u00e9 sync","people":"Bob Driscoll"}"#).unwrap();
         assert_eq!(one.subject, "Café sync");
         assert_eq!(one.people, vec!["Bob Driscoll".to_string()]);
+    }
+
+    #[test]
+    fn parses_leading_translate_commands_and_ignores_normal_sentences() {
+        let el = parse_translate_command("Translate to Greek, good morning, let's meet at 11.").unwrap();
+        assert_eq!(el.lang_code, "el");
+        assert_eq!(el.short_name, "Greek");
+        assert_eq!(el.body, "good morning, let's meet at 11.");
+
+        let es = parse_translate_command("Translate this to Spanish: Please send the invoice.").unwrap();
+        assert_eq!(es.lang_code, "es");
+        assert_eq!(es.body, "Please send the invoice.");
+
+        let zh = parse_translate_command("Translate into Mandarin. We ship tomorrow.").unwrap();
+        assert_eq!(zh.lang_code, "zh");
+        assert_eq!(zh.body, "We ship tomorrow.");
+
+        let fa = parse_translate_command("Translate to Farsi: Hello, how are you?").unwrap();
+        assert_eq!(fa.lang_code, "fa");
+        assert_eq!(fa.body, "Hello, how are you?");
+
+        let en_from_fa = parse_translate_command("به انگلیسی ترجمه کن: سلام فردا جلسه داریم").unwrap();
+        assert_eq!(en_from_fa.lang_code, "en");
+        assert_eq!(en_from_fa.body, "سلام فردا جلسه داریم");
+
+        let en_from_el = parse_translate_command("Μετάφρασε στα αγγλικά, αύριο έχουμε συνάντηση").unwrap();
+        assert_eq!(en_from_el.lang_code, "en");
+        assert_eq!(en_from_el.body, "αύριο έχουμε συνάντηση");
+
+        let en_from_es = parse_translate_command("Traduce al inglés: Hola, enviamos la factura mañana").unwrap();
+        assert_eq!(en_from_es.lang_code, "en");
+        assert_eq!(en_from_es.body, "Hola, enviamos la factura mañana");
+
+        let en_from_zh = parse_translate_command("翻译成英文：我们明天上午十点开会").unwrap();
+        assert_eq!(en_from_zh.lang_code, "en");
+        assert_eq!(en_from_zh.body, "我们明天上午十点开会");
+
+        let zh_in = parse_translate_command("Translate in Chinese, please review the budget.").unwrap();
+        assert_eq!(zh_in.lang_code, "zh");
+        assert_eq!(zh_in.body, "please review the budget.");
+
+        let el_pls = parse_translate_command("Please translate to Greek, see you at five.").unwrap();
+        assert_eq!(el_pls.lang_code, "el");
+        assert_eq!(el_pls.body, "see you at five.");
+
+        // Must NEVER hijack normal sentences, mid-sentence mentions, or empty bodies.
+        assert!(parse_translate_command("Can you translate this to Spanish?").is_none());
+        assert!(parse_translate_command("This, then that. By the way, translate this to Spanish.").is_none());
+        assert!(parse_translate_command("In the meeting we should translate to Chinese later.").is_none());
+        assert!(parse_translate_command("Translate this document to Greek please.").is_none());
+        assert!(parse_translate_command("Please translate this document to Chinese.").is_none());
+        assert!(parse_translate_command("Translate to Spanish.").is_none());
+        assert!(parse_translate_command("Translate to Klingon, hello world").is_none());
     }
 }
