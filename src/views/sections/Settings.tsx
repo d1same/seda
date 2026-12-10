@@ -183,7 +183,7 @@ export default function Settings({ settings, update, status, go, startAdvanced }
       <Row title="Microphone" help="Which mic Seda listens to.">
         <MicPicker settings={settings} update={update} />
       </Row>
-      <Row title="Language" help="Auto-detect covers 99+ languages; Persian uses a dedicated Farsi + English model.">
+      <Row title="Language" help="Pick your main language for highest accuracy, or Auto-detect for multilingual speech. Persian uses a dedicated fine-tuned model.">
         <select className="field" style={{ width: 280 }} value={settings.language} onChange={(e) => update("language", e.target.value)}>
           {LANGUAGES.map((l) => (
             <option key={l.code} value={l.code}>{l.native === l.name ? l.name : `${l.native} — ${l.name}`}</option>

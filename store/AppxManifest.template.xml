@@ -33,7 +33,7 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="Seda"
-        Description="Private, offline voice typing and AI meeting notes in 99+ languages for Windows."
+        Description="Private, offline voice typing and AI meeting notes in 20+ languages for Windows."
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">

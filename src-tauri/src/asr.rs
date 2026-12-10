@@ -30,6 +30,8 @@ const HALLUCINATIONS: &[&str] = &[
     "gracias por ver", "suscríbete", "merci d'avoir regardé", "sous-titres",
     "vielen dank fürs zuschauen", "untertitel", "obrigado por assistir", "grazie per la visione",
     "شكرا للمشاهدة", "اشترك في القناة", "спасибо за просмотр", "izlediğiniz için teşekkürler",
+    "ευχαριστώ που παρακολουθήσατε", "ευχαριστούμε που παρακολουθήσατε", "κάντε εγγραφή", "υπότιτλοι", "υποτιτλισμός",
+    "感谢观看", "谢谢观看", "谢谢收看", "请订阅", "订阅我的频道", "字幕由", "字幕制作",
     "ご視聴ありがとうございました", "시청해 주셔서 감사합니다", "字幕",
 ];
 
@@ -38,6 +40,7 @@ const HALLUCINATIONS: &[&str] = &[
 const SOFT_HALLUCINATIONS: &[&str] = &[
     "thank you", "thanks", "bye", "goodbye", "subscribe", "you", "hmm",
     "خداحافظ", "ممنون", "مرسی", "gracias", "merci", "danke", "obrigado", "شكرا",
+    "ευχαριστώ", "αντίο", "γεια", "谢谢", "再见", "拜拜", "嗯",
 ];
 
 /// Below this Farsi-decode confidence, also try English. Tuned on the bake-off clips:
@@ -425,9 +428,35 @@ fn prefer_english_fa(primary: Decoded, en: Decoded) -> (Decoded, bool) {
     if en.conf > primary.conf { (en, true) } else { (primary, false) }
 }
 
-/// For any other explicit language (Spanish, French, German, Arabic, Chinese, Japanese, etc.):
-/// never bias English over the user's chosen language; switch only when primary failed or English
-/// wins by a clear margin.
+/// Fraction of letters in `text` that belong to `language`'s native non-Latin script.
+fn target_script_fraction(language: &str, text: &str) -> f32 {
+    let (mut matched, mut letters) = (0.0f32, 0.0f32);
+    for c in text.chars() {
+        if !c.is_alphabetic() {
+            continue;
+        }
+        letters += 1.0;
+        let ok = match language {
+            "el" => matches!(c, '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}'),
+            "zh" | "ja" => is_cjk(c),
+            "ko" => matches!(c, '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}'),
+            "fa" | "ar" | "ur" => matches!(c, '\u{0600}'..='\u{06FF}'),
+            "ru" | "uk" => matches!(c, '\u{0400}'..='\u{04FF}'),
+            "hi" | "bn" => matches!(c, '\u{0900}'..='\u{09FF}'),
+            "he" => matches!(c, '\u{0590}'..='\u{05FF}'),
+            "th" => matches!(c, '\u{0E00}'..='\u{0E7F}'),
+            _ => false,
+        };
+        if ok {
+            matched += 1.0;
+        }
+    }
+    if letters == 0.0 { 0.0 } else { matched / letters }
+}
+
+/// For any other explicit language (Greek, Chinese, Spanish, French, German, Arabic, Japanese, etc.):
+/// never overwrite valid speech in the user's chosen language with an English hallucination; switch
+/// to English only when primary failed/noise, or when English wins decisively over weak/Latin output.
 fn prefer_english_other(language: &str, primary: Decoded, en: Decoded) -> (Decoded, bool) {
     if en.text.trim().is_empty() || looping(&en.text) || en.conf < KEEP_ABOVE {
         return (primary, false);
@@ -440,10 +469,15 @@ fn prefer_english_other(language: &str, primary: Decoded, en: Decoded) -> (Decod
         "ar" | "zh" | "ja" | "hi" | "ru" | "ko" | "uk" | "ur" | "he" | "el" | "th" | "bn"
     );
     if non_latin {
-        if latin_fraction(&en.text) >= 0.5 && en.conf > primary.conf + 0.04 {
+        // When the primary decode genuinely produced the user's native script (Greek, Chinese, etc.)
+        // with reasonable confidence, require a decisive English win before switching so accented
+        // Greek/Chinese is never overwritten by Whisper's English bias.
+        let native_frac = target_script_fraction(language, &primary.text);
+        let margin = if native_frac >= 0.5 && primary.conf >= 0.58 { 0.14 } else { 0.05 };
+        if latin_fraction(&en.text) >= 0.5 && en.conf >= 0.76 && en.conf > primary.conf + margin {
             return (en, true);
         }
-    } else if en.conf > primary.conf + 0.08 {
+    } else if en.conf >= 0.78 && en.conf > primary.conf + 0.12 {
         return (en, true);
     }
     (primary, false)
@@ -629,6 +663,16 @@ mod tests {
         let (picked_ar, switched_ar) = prefer_english_other("ar", heard("مرحبا كيف حالك", 0.72), heard("hello how are you", 0.73));
         assert!(!switched_ar);
         assert_eq!(picked_ar.text, "مرحبا كيف حالك");
+        // Greek & Chinese must stay in their native script even when English guesses with slightly higher conf.
+        let (picked_el, switched_el) = prefer_english_other("el", heard("Καλημέρα, αύριο έχουμε συνάντηση με τον πελάτη", 0.68), heard("Good morning we have a meeting", 0.77));
+        assert!(!switched_el);
+        assert_eq!(picked_el.text, "Καλημέρα, αύριο έχουμε συνάντηση με τον πελάτη");
+        let (picked_el_en, switched_el_en) = prefer_english_other("el", heard("οκ σεντ ιτ", 0.52), heard("OK send it to the client", 0.89));
+        assert!(switched_el_en);
+        assert_eq!(picked_el_en.text, "OK send it to the client");
+        let (picked_zh, switched_zh) = prefer_english_other("zh", heard("我们明天上午十点开会讨论预算", 0.69), heard("We will meet tomorrow", 0.79));
+        assert!(!switched_zh);
+        assert_eq!(picked_zh.text, "我们明天上午十点开会讨论预算");
     }
 
     #[test]

@@ -634,10 +634,22 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '\u{200c}' || c == '\''
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
+
 fn fold_fix_char(c: char) -> char {
     match c {
         '\u{064A}' | '\u{0649}' => '\u{06CC}',
         '\u{0643}' => '\u{06A9}',
+        'ς' => 'σ',
+        'ά' | 'Ά' => 'α',
+        'έ' | 'Έ' => 'ε',
+        'ή' | 'Ή' => 'η',
+        'ί' | 'Ί' | 'ϊ' | 'Ϊ' | 'ΐ' => 'ι',
+        'ό' | 'Ό' => 'ο',
+        'ύ' | 'Ύ' | 'ϋ' | 'Ϋ' | 'ΰ' => 'υ',
+        'ώ' | 'Ώ' => 'ω',
         _ => c.to_lowercase().next().unwrap_or(c),
     }
 }
@@ -663,10 +675,14 @@ fn apply_fixes_single_pass(text: &str, fixes: &[Fix]) -> (String, Vec<(String, u
     if text.is_empty() || fixes.is_empty() {
         return (text.to_string(), Vec::new());
     }
-    let mut prepared: Vec<(&Fix, Vec<char>)> = fixes
+    let mut prepared: Vec<(&Fix, Vec<char>, bool)> = fixes
         .iter()
         .filter(|f| !f.wrong.trim().is_empty())
-        .map(|f| (f, f.wrong.chars().map(fold_fix_char).collect::<Vec<_>>()))
+        .map(|f| {
+            let folded_chars: Vec<char> = f.wrong.chars().map(fold_fix_char).collect();
+            let cjk_phrase = folded_chars.len() >= 2 && folded_chars.iter().any(|&c| is_cjk_char(c));
+            (f, folded_chars, cjk_phrase)
+        })
         .collect();
     prepared.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| b.0.hits.cmp(&a.0.hits)));
 
@@ -676,20 +692,21 @@ fn apply_fixes_single_pass(text: &str, fixes: &[Fix]) -> (String, Vec<(String, u
     let mut hits: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut i = 0usize;
     while i < chars.len() {
-        let before_ok = i == 0 || !is_word_char(chars[i - 1]);
+        let word_start = i == 0 || !is_word_char(chars[i - 1]);
         let mut matched = false;
-        if before_ok {
-            for (f, wchars) in &prepared {
-                let wlen = wchars.len();
-                if i + wlen <= chars.len() && folded[i..i + wlen] == wchars[..] {
-                    let after_ok = i + wlen == chars.len() || !is_word_char(chars[i + wlen]);
-                    if after_ok {
-                        out.push_str(&preserve_case(chars[i], &f.right));
-                        *hits.entry(f.wrong.clone()).or_insert(0) += 1;
-                        i += wlen;
-                        matched = true;
-                        break;
-                    }
+        for (f, wchars, cjk_phrase) in &prepared {
+            let wlen = wchars.len();
+            if !*cjk_phrase && !word_start {
+                continue;
+            }
+            if i + wlen <= chars.len() && folded[i..i + wlen] == wchars[..] {
+                let after_ok = *cjk_phrase || i + wlen == chars.len() || !is_word_char(chars[i + wlen]);
+                if after_ok {
+                    out.push_str(&preserve_case(chars[i], &f.right));
+                    *hits.entry(f.wrong.clone()).or_insert(0) += 1;
+                    i += wlen;
+                    matched = true;
+                    break;
                 }
             }
         }
@@ -753,6 +770,8 @@ const LEARN_STOPWORDS: &[&str] = &[
     "el", "la", "los", "las", "de", "del", "en", "que", "por", "para", "con", "un", "una",
     "le", "les", "des", "du", "dans", "pour", "avec", "sur", "est", "une",
     "der", "die", "das", "ein", "eine", "und", "oder", "mit", "von", "zu",
+    "ο", "η", "το", "οι", "τα", "του", "της", "των", "τον", "την", "και", "ή", "με", "σε", "από", "για", "που", "ότι", "είναι", "να", "θα", "δεν",
+    "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一", "一个", "上", "也", "很", "到", "说", "要", "去", "你", "会", "着", "没有",
     "في", "من", "على", "إلى", "عن", "مع", "هذا", "هذه",
 ];
 
@@ -763,8 +782,12 @@ fn script_bits(s: &str) -> u8 {
             bits |= 1;
         } else if ('\u{0600}'..='\u{06FF}').contains(&c) {
             bits |= 2;
-        } else if c.is_alphabetic() {
+        } else if matches!(c, '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}') {
             bits |= 4;
+        } else if is_cjk_char(c) {
+            bits |= 8;
+        } else if c.is_alphabetic() {
+            bits |= 16;
         }
     }
     bits
@@ -1129,5 +1152,20 @@ mod tests {
         // Once notes or fallback title are saved, it is no longer unfinished
         store.set_meeting_notes(stuck_id, "Meeting", "Notes skipped.");
         assert!(store.unfinished_meetings().is_empty());
+    }
+
+    #[test]
+    fn multilingual_fixes_handle_chinese_spaceless_and_greek_tonos() {
+        let fixes = vec![
+            Fix { wrong: "赛达".into(), right: "Seda".into(), hits: 0 },
+            Fix { wrong: "συνεδρίαση".into(), right: "Συνεδρίαση".into(), hits: 0 },
+        ];
+        let (zh_out, zh_counts) = apply_fixes_single_pass("我们明天用赛达开会", &fixes);
+        assert_eq!(zh_out, "我们明天用Seda开会");
+        assert_eq!(zh_counts, vec![("赛达".into(), 1)]);
+
+        let (el_out, el_counts) = apply_fixes_single_pass("έχουμε συνεδριαση αύριο", &fixes);
+        assert_eq!(el_out, "έχουμε Συνεδρίαση αύριο");
+        assert_eq!(el_counts, vec![("συνεδρίαση".into(), 1)]);
     }
 }

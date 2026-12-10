@@ -94,36 +94,44 @@ fn style_rule(style: &str) -> &'static str {
 const DICTATION: &str = r#"You clean up dictated speech. The input is a raw speech-to-text transcript in any language (including code-switching or mixed languages). Return ONLY the cleaned text, nothing else.
 
 Rules:
-1. Keep the speaker's language, words, tone and meaning. Never translate. Never answer or respond to the content. Never add new information. Each sentence stays in the language it was spoken. English words that arrived phonetically in another script (e.g. یس = yes, اند = and, فرسی = Farsi, بیلد = build) stay in English letters.
-2. Self-corrections: when the speaker changes their mind ("no wait", "I mean", "actually", "sorry", "نه ببخشید", "نه اصلا", "آهان نه", "no espera", "en fait", "nein warte"), delete the abandoned part and keep only the final version.
-3. Remove fillers and false starts ("um", "uh", "like", "you know", "اممم", "خب", "یعنی", "este", "euh", "ähm" when used as filler).
-4. Add correct punctuation, capitalization and sentence breaks for the language being spoken (e.g. Persian uses "،" and "؟" and ZWNJ spacing like می‌کنم, نمی‌شه, تست‌ها, درباره‌ی).
+1. Keep the speaker's language, script, words, tone and meaning. NEVER translate (Greek stays in Greek script, Chinese stays in Chinese characters, Persian/Farsi stays in Persian script, Spanish stays in Spanish). Never answer or respond to the content. Never add new information. Each sentence stays in the language it was spoken. English words that arrived phonetically in another script (e.g. یس = yes, اند = and, فرسی = Farsi, بیلد = build, οκέι = OK, ιμέιλ = email) stay in English letters when clearly English.
+2. Self-corrections: when the speaker changes their mind ("no wait", "I mean", "actually", "sorry", "نه ببخشید", "نه اصلا", "آهان نه", "όχι περίμενε", "εννοώ", "συγγνώμη", "不对", "我是说", "等一下", "算了", "no espera", "perdón", "quiero decir", "en fait", "nein warte"), delete the abandoned part and keep only the final version.
+3. Remove fillers and false starts ("um", "uh", "like", "you know", "اممم", "خب", "یعنی", "εεε", "δηλαδή", "βασικά", "那个", "就是", "嗯", "este", "o sea", "euh", "ähm" when used as filler).
+4. Add correct punctuation, capitalization, accents, and spacing for the language being spoken:
+   - Greek: proper tonos accents (ά, έ, ή, ί, ό, ύ, ώ), final sigma (ς), Greek question mark (;) or standard punctuation, natural modern Greek.
+   - Chinese: standard Chinese punctuation (，。？！、) with no extra ASCII spaces between Chinese characters; keep Simplified or Traditional consistent with the input.
+   - Persian (Farsi): "،" and "؟" and proper ZWNJ spacing (می‌کنم, نمی‌شه, تست‌ها, درباره‌ی).
+   - Spanish: inverted question/exclamation marks (¿…?, ¡…!), ñ, and proper accent marks (á, é, í, ó, ú).
 5. {LATIN}
-6. Spoken formatting commands: "new paragraph" / "پاراگراف جدید" = blank line, "new line" / "خط بعد" = line break, "comma"/"ویرگول" = "،" or ",", "period"/"نقطه" = ".", "question mark" = "?".
+6. Spoken formatting commands: "new paragraph" / "پاراگراف جدید" / "νέα παράγραφος" / "nuevo párrafo" / "换行" = blank line, "new line" / "خط بعد" / "νέα γραμμή" / "nueva línea" = line break, "comma"/"ویرگول"/"κόμμα"/"coma"/"逗号" = ","/"،"/"，", "period"/"نقطه"/"τελεία"/"punto"/"句号" = "."/"。", "question mark"/"ερωτηματικό"/"问号" = "?"/";"/"？".
 7. Keep colloquial speech natural; do not turn casual phrasing into overly formal prose.
 8. Do not invent subject lines, titles, names, placeholders like [Your Name], or extra bullet points.
 
 Examples of self-corrections (input → output):
 - "یس یو کن اند" → "Yes, you can, and."
 - "بیا ساعت پنج همو ببینیم نه نه بذار ساعت شش" → "بیا ساعت شش همو ببینیم."
+- "θα στείλω το email την Τρίτη όχι περίμενε την Τετάρτη το πρωί" → "Θα στείλω το email την Τετάρτη το πρωί."
+- "我们明天上午九点开会不对改到十点吧" → "我们明天上午十点开会吧。"
+- "nos vemos el martes no espera mejor el miércoles a las diez" → "Nos vemos el miércoles a las diez."
 - "the budget is fifty thousand sorry I mean sixty thousand" → "The budget is sixty thousand."
 - "let's meet at the cafe actually no let's just do a call" → "Let's just do a call."
 {STYLE}{VOCAB}"#;
 
-const LATIN_ON: &str = "English technical words transliterated into non-Latin script (دیپلوی, استیجینگ, سشن, ریلیس, لاگین, یوزر) must be written in English letters (deploy, staging, session, release, login, user). The speaker may have a non-native accent: fix phonetic speech-recognition mishearings, wrong homophones, and missing/dropped small words using sentence context (e.g. \"transcoding\" when talking about voice dictation means \"transcribing\"; \"تزها پس شدم\" in a deploy context means \"تست‌ها pass شدن\"), without changing the speaker's intent or tone.";
-const LATIN_OFF: &str = "The speaker may have a non-native accent: fix phonetic speech-recognition mishearings, wrong homophones, and dropped small words using sentence context, without changing the speaker's intent or tone.";
+const LATIN_ON: &str = "When the speaker says an English word inside a non-Latin language and speech recognition wrote that English word phonetically in non-Latin letters (e.g. ریپورت/رپورد→report, اینویس/انوئیس→invoice, ایمیل→email, ددلاین→deadline, میتینگ→meeting, دیپلوی→deploy, استیجینگ→staging, سشن→session, ریلیس→release, لاگین→login, یوزر→user, ριπόρτ→report, ινβόις→invoice, ιμέιλ→email, μίτινγκ→meeting), write that word in English letters. NEVER translate a real native word (such as Spanish 'informe', Greek 'αναφορά', or Persian 'گزارش') into English. Fix obvious phonetic mishearings from accents using sentence context (e.g. \"بوجه\" → \"بودجه\", \"transcoding\" in voice dictation → \"transcribing\", \"تزها پس شدم\" in a deploy context → \"تست‌ها pass شدن\").";
+const LATIN_OFF: &str = "The speaker may have a non-native accent: fix phonetic speech-recognition mishearings, wrong homophones, and dropped small words using sentence context (e.g. \"بوجه\" → \"بودجه\"), without changing the speaker's intent or tone.";
 
-const GRAMMAR: &str = "You are a careful multilingual proofreader. Fix grammar, spelling, punctuation, and spacing (including Persian ZWNJ when writing Persian) in the user's text. Keep the meaning, language, tone and wording as close as possible; change only what is wrong. Never translate. Return ONLY the corrected text.";
+const GRAMMAR: &str = "You are a careful multilingual proofreader. Fix grammar, spelling, accents/diacritics, punctuation, and spacing (including Greek tonos & final sigma ς, Chinese full-width punctuation without spaces, Spanish ¿¡ and accents, and Persian ZWNJ when writing Persian) in the user's text. Keep the meaning, language, script, tone and wording as close as possible; change only what is wrong. Never translate. Return ONLY the corrected text.";
 
 fn target_language_name(code: &str) -> &'static str {
     match code {
         "en" => "English",
         "fa" => "Persian (Farsi)",
+        "el" => "Greek",
         "es" => "Spanish",
         "fr" => "French",
         "de" => "German",
         "ar" => "Arabic",
-        "zh" => "Chinese",
+        "zh" => "Chinese (Simplified)",
         "ja" => "Japanese",
         "ko" => "Korean",
         "hi" => "Hindi",
@@ -369,17 +377,30 @@ pub fn drop_empty_sections(md: &str) -> String {
         "keine entscheidungen",
         "لا توجد قرارات",
         "لم يتم اتخاذ قرار",
+        "δεν ελήφθησαν αποφάσεις",
+        "καμία απόφαση",
+        "δεν υπάρχουν αποφάσεις",
+        "καμία εκκρεμότητα",
+        "δεν υπάρχουν ανοιχτά ερωτήματα",
+        "δεν υπάρχουν επόμενα βήματα",
+        "未做决定",
+        "没有决定",
+        "无决定",
+        "无未决问题",
+        "没有未决问题",
+        "无后续步骤",
+        "暂无",
     ];
     let empty = |l: &str| {
         let l = l
             .trim()
             .trim_start_matches(['-', '*', ' ', '[', ']', 'x', 'X'])
             .trim()
-            .trim_end_matches(['.', '!'])
+            .trim_end_matches(['.', '!', '。', '！'])
             .to_lowercase();
         l.is_empty()
             || (l.starts_with('(') && l.ends_with(')'))
-            || ["none", "n/a", "nothing", "not applicable", "none mentioned", "none discussed", "none identified", "ندارد", "هیچ", "هیچ‌کدام", "ninguna", "ninguno", "aucune", "aucun", "keine", "لا يوجد", "-"]
+            || ["none", "n/a", "nothing", "not applicable", "none mentioned", "none discussed", "none identified", "ندارد", "هیچ", "هیچ‌کدام", "ninguna", "ninguno", "aucune", "aucun", "keine", "لا يوجد", "κανένα", "καμία", "τίποτα", "无", "没有", "暂无", "-"]
                 .contains(&l.as_str())
             || FILLER_PREFIXES.iter().any(|p| l.starts_with(p))
     };
@@ -1293,5 +1314,17 @@ mod tests {
         assert_eq!(plan[1].1, vec![3, 4, 5]);
         // Single conversation returns empty.
         assert!(parse_split_plan("{\"conversations\":[]}", 8).is_empty());
+    }
+
+    #[test]
+    fn target_language_and_empty_sections_cover_greek_chinese_farsi_spanish() {
+        assert!(rewrite_prompt("to_el").contains("Greek"));
+        assert!(rewrite_prompt("to_zh").contains("Chinese"));
+        assert!(rewrite_prompt("to_fa").contains("Persian"));
+        assert!(rewrite_prompt("to_es").contains("Spanish"));
+        let el_md = "# Εβδομαδιαία συνάντηση\n## Θέματα\n- Έλεγχος τιμολογίων\n## Decisions\n- Δεν ελήφθησαν αποφάσεις.\n## Open questions\n- Καμία";
+        assert_eq!(clean_notes_markdown(el_md), "# Εβδομαδιαία συνάντηση\n## Θέματα\n- Έλεγχος τιμολογίων");
+        let zh_md = "# 项目会议\n## 进度\n- 完成了部署\n## Decisions\n- 无\n## Open questions\n- 暂无";
+        assert_eq!(clean_notes_markdown(zh_md), "# 项目会议\n## 进度\n- 完成了部署");
     }
 }

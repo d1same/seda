@@ -192,7 +192,7 @@ export function mockInvoke(cmd: string, args: any): any {
       { id: "dialpad", name: "Dialpad", installed: false },
       { id: "discord", name: "Discord", installed: true },
     ];
-    case "app_version": return "0.4.17";
+    case "app_version": return "0.4.18";
     case "is_store_build": return true;
     case "get_pill_state": return { state: settings.idle_dot ? "idle" : "hidden", app: "", message: "", shape: "dot", click_stop: false };
     case "autostart_blocked": return false;
@@ -209,7 +209,7 @@ export function mockInvoke(cmd: string, args: any): any {
     case "meeting_renotes": return;
     case "get_settings": return settings;
     case "update_setting": settings = { ...settings, [args.key]: args.value }; return settings;
-    case "get_status": return { asr: "ready", asr_error: null, asr_model: "Whisper Large v3 Turbo (99+ languages)", asr_gpu: true, llm: "ready", llm_error: null, llm_model: "Gemma 4 E4B (local)" };
+    case "get_status": return { asr: "ready", asr_error: null, asr_model: "Whisper Large v3 Turbo (multilingual)", asr_gpu: true, llm: "ready", llm_error: null, llm_model: "Gemma 4 E4B (local)" };
     case "history": return history;
     case "vocab_list": return ["Alex Morgan", "Sofía Alvarez", "Kenji Sato", "Kubernetes", "PostgreSQL", "Jira", "Node.js", "staging"];
     case "fixes_list": return [
@@ -225,7 +225,7 @@ export function mockInvoke(cmd: string, args: any): any {
     case "setup_info": {
       const item = (id: string, name: string, size_mb: number, state = "missing") =>
         ({ id, name, size_mb, state, path: `C:\\Users\\you\\AppData\\Local\\Seda\\models\\${id}` });
-      const base = [item("speech", "Speech model (99+ languages)", 548, "ready"), item("vad", "Voice detector", 1, "ready")];
+      const base = [item("speech", "Speech model (multilingual)", 548, "ready"), item("vad", "Voice detector", 1, "ready")];
       return {
         hardware: { gpu: "AMD Radeon(TM) Graphics", vram_gb: 3.2, ram_gb: 30.9, integrated: true, recommended: "full" },
         packs: {

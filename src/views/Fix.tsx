@@ -21,6 +21,8 @@ const DEMO_OUT: Record<string, string> = {
   friendly: "Hi Sam! I went to the meeting yesterday and we talked through the budget. It went well, we just need a bit more data before Friday.",
   shorter: "Hi Sam, yesterday's budget meeting went well, but we need more data by Friday.",
   to_fa: "سلام سم، دیروز به جلسه رفتم و درباره‌ی بودجه صحبت کردیم. خوب بود، ولی تا جمعه به داده‌های بیشتری نیاز داریم.",
+  to_el: "Γεια σου Sam, πήγα στη συνάντηση χθες και συζητήσαμε τον προϋπολογισμό. Πήγε καλά, αλλά χρειαζόμαστε περισσότερα δεδομένα μέχρι την Παρασκευή.",
+  to_zh: "你好 Sam，我昨天参加了会议，我们讨论了预算。进展不错，但周五前还需要更多数据。",
   to_es: "Hola Sam, fui a la reunión de ayer y hablamos del presupuesto. Estuvo bien, pero necesitamos más datos antes del viernes.",
   to_en: "Hi Sam, I went to the meeting yesterday and we discussed the budget. It was good, but we need more data before Friday.",
 };

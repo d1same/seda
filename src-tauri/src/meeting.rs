@@ -853,7 +853,9 @@ fn mix_speaker_reference(tracks: &[Vec<f32>], primary: usize) -> Vec<f32> {
 fn is_dense_script_char(c: char) -> bool {
     matches!(
         c,
-        '\u{0400}'..='\u{04FF}' // Cyrillic
+        '\u{0370}'..='\u{03FF}' // Greek
+            | '\u{1F00}'..='\u{1FFF}' // Greek Extended
+            | '\u{0400}'..='\u{04FF}' // Cyrillic
             | '\u{0590}'..='\u{06FF}' // Hebrew, Arabic, Persian
             | '\u{0900}'..='\u{0D7F}' // Indic scripts (Devanagari, etc.)
             | '\u{0E00}'..='\u{0E7F}' // Thai
@@ -890,13 +892,15 @@ fn is_dense_script_segs(segs: &[Segment]) -> bool {
 }
 
 /// Detect the dominant non-Latin language of a transcript accurately (distinguishing Persian from
-/// Arabic, plus CJK/Korean/Russian/Hindi/Hebrew). Returns None for Latin-script languages so the
-/// model preserves Spanish, French, German, English, etc. natively without bias.
+/// Arabic, plus Greek/CJK/Korean/Russian/Hindi/Hebrew). Returns None for Latin-script languages so
+/// the model preserves Spanish, French, German, English, etc. natively without bias.
 pub fn main_language(segs: &[Segment]) -> Option<&'static str> {
     let (mut arabic_script, mut persian_clues, mut arabic_clues) = (0usize, 0usize, 0usize);
-    let (mut cjk, mut kana, mut hangul, mut cyrillic, mut devanagari, mut hebrew, mut latin) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut greek, mut cjk, mut kana, mut hangul, mut cyrillic, mut devanagari, mut hebrew, mut latin) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for c in segs.iter().flat_map(|s| s.text.chars()) {
         match c {
+            '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => greek += 1,
             '\u{067E}' | '\u{0686}' | '\u{0698}' | '\u{06AF}' | '\u{06A9}' | '\u{06CC}' => {
                 arabic_script += 1;
                 persian_clues += 1;
@@ -916,9 +920,12 @@ pub fn main_language(segs: &[Segment]) -> Option<&'static str> {
             _ => {}
         }
     }
-    let non_latin_max = [arabic_script, kana + cjk, hangul, cyrillic, devanagari, hebrew].into_iter().max().unwrap_or(0);
+    let non_latin_max = [greek, arabic_script, kana + cjk, hangul, cyrillic, devanagari, hebrew].into_iter().max().unwrap_or(0);
     if non_latin_max <= latin || non_latin_max == 0 {
         return None;
+    }
+    if greek == non_latin_max {
+        return Some("Greek");
     }
     if arabic_script == non_latin_max {
         // Persian uses پ چ ژ گ ک ی and ZWNJ; Arabic uses ك ي ة ى without Persian-specific letters.
@@ -1273,5 +1280,13 @@ mod tests {
         }
         let cut = quietest_cut(&samples, rate);
         assert!(cut >= rate * 7 + rate / 3 && cut <= rate * 7 + rate * 2 / 3, "cut was {cut}");
+    }
+
+    #[test]
+    fn main_language_detects_greek_chinese_and_persian() {
+        assert_eq!(main_language(&[seg(0.0, "Καλημέρα, αύριο έχουμε συνάντηση για το budget")]), Some("Greek"));
+        assert_eq!(main_language(&[seg(0.0, "我们明天上午十点讨论项目进度")]), Some("Chinese"));
+        assert_eq!(main_language(&[seg(0.0, "سلام، فردا درباره‌ی بودجه صحبت می‌کنیم")]), Some("Persian"));
+        assert_eq!(main_language(&[seg(0.0, "Vamos a revisar el presupuesto mañana")]), None);
     }
 }

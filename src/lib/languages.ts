@@ -1,7 +1,7 @@
-/** Spoken language choices. "auto" lets Whisper large-v3-turbo detect any of 99+ languages
- *  automatically; Persian ("fa") uses its own fine-tuned model; the rest share the multilingual model. */
+/** Spoken language choices. "auto" lets Whisper large-v3-turbo detect your spoken language
+ *  automatically across 20+ supported languages; Persian ("fa") uses its own fine-tuned model. */
 export const LANGUAGES: { code: string; name: string; native: string; rtl?: boolean }[] = [
-  { code: "auto", name: "Any language (99+)", native: "Auto-detect" },
+  { code: "auto", name: "20+ languages", native: "Auto-detect" },
   { code: "en", name: "English", native: "English" },
   { code: "es", name: "Spanish", native: "Español" },
   { code: "fr", name: "French", native: "Français" },

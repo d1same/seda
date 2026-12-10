@@ -44,7 +44,7 @@ fn friendly_model_name(path: &str) -> String {
     let file = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
     match file {
         "ggml-fa-turbo-q5_0.bin" => "Whisper Turbo — Persian + English".into(),
-        "ggml-large-v3-turbo-q5_0.bin" => "Whisper Large v3 Turbo (99+ languages)".into(),
+        "ggml-large-v3-turbo-q5_0.bin" => "Whisper Large v3 Turbo (multilingual)".into(),
         "gemma-4-E4B-it-Q4_K_M.gguf" => "Gemma 4 E4B (local)".into(),
         "gemma-4-E2B-it-Q4_K_M.gguf" => "Gemma 4 E2B (lightweight local)".into(),
         "" => String::new(),
@@ -892,6 +892,11 @@ impl Core {
                 || low.contains("new paragraph")
                 || low.contains("خط بعد")
                 || low.contains("پاراگراف جدید")
+                || low.contains("νέα γραμμή")
+                || low.contains("νέα παράγραφος")
+                || low.contains("nueva línea")
+                || low.contains("nuevo párrafo")
+                || draft.contains("换行")
         };
         let format_paste = |body: &str| {
             // A trailing space, so the next dictation doesn't glue onto this one ("…today.Please").
@@ -1065,10 +1070,13 @@ impl Core {
 const CORRECTION_CUES: &[&str] = &[
     "no wait", "wait no", "i mean", "actually", "sorry", "scratch that", "um", "uh",
     "نه ببخشید", "ببخشید", "نه نه", "یعنی نه", "اصلا", "اصلاً", "آهان", "نه صبر کن", "اممم", "یعنی",
+    // Greek self-corrections & fillers
+    "όχι περίμενε", "περίμενε", "εννοώ", "συγγνώμη", "βασικά", "δηλαδή", "άσε", "όχι όχι",
     // Other supported languages: the most common "I mean / no wait / sorry" words.
-    "no espera", "perdón", "quiero decir", "non attends", "pardon", "je veux dire", "nein warte", "ich meine",
+    "no espera", "perdón", "perdona", "quiero decir", "mejor dicho", "o sea", "en realidad",
+    "non attends", "pardon", "je veux dire", "nein warte", "ich meine",
     "não espera", "desculpa", "quer dizer", "нет подожди", "то есть", "извините", "لا انتظر", "أقصد", "عفوا",
-    "नहीं रुको", "मतलब", "不对", "我是说", "いや", "じゃなくて",
+    "नहीं रुको", "मतलब", "不对", "我是说", "等一下", "不好意思", "算了", "其实", "就是说", "いや", "じゃなくて",
 ];
 
 /// Shown when the writing AI is busy with something long (meeting notes).
@@ -1099,7 +1107,8 @@ fn has_correction_cue(text: &str) -> bool {
     CORRECTION_CUES.iter().any(|c| padded.contains(&format!(" {c} ")) || (!c.is_ascii() && !c.contains(' ') && text.contains(c) && !text.contains(' ')))
 }
 
-/// Light touch without the AI: capitalize first letter (any cased Unicode script) and close with a stop.
+/// Light touch without the AI: capitalize first letter (any cased Unicode script) and close with
+/// the script's natural sentence stop (respecting Greek `;` question mark and Chinese `。`).
 fn finish_sentence(text: &str) -> String {
     let t = text.trim();
     if t.is_empty() {
@@ -1109,8 +1118,11 @@ fn finish_sentence(text: &str) -> String {
         Some(c) if c.is_lowercase() => c.to_uppercase().to_string() + &t[c.len_utf8()..],
         _ => t.to_string(),
     };
-    if !out.ends_with(['.', '!', '?', '؟', '…', ':', '。', '！', '？', '؛', '।']) {
-        out.push('.');
+    let has_greek = out.chars().any(|c| matches!(c, '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}'));
+    let ends_greek_q = has_greek && out.ends_with([';', '\u{037E}']);
+    if !ends_greek_q && !out.ends_with(['.', '!', '?', '؟', '…', ':', '。', '！', '？', '؛', '।']) {
+        let ends_cjk = out.chars().last().is_some_and(|c| matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'));
+        out.push(if ends_cjk { '。' } else { '.' });
     }
     out
 }
@@ -2755,8 +2767,13 @@ fn selftest(args: &[String]) {
         _ => ("", args),
     };
     let mut s = Settings::load();
-    // Benchmarks can point at model files directly.
-    for (var, field) in [("SEDA_WHISPER", &mut s.whisper_model), ("SEDA_SERVER", &mut s.llm_server), ("SEDA_LLM", &mut s.llm_model)] {
+    // Benchmarks can point at model files or language directly.
+    for (var, field) in [
+        ("SEDA_WHISPER", &mut s.whisper_model),
+        ("SEDA_SERVER", &mut s.llm_server),
+        ("SEDA_LLM", &mut s.llm_model),
+        ("SEDA_LANG", &mut s.language),
+    ] {
         if let Ok(v) = std::env::var(var) {
             *field = v;
         }
@@ -3190,5 +3207,23 @@ mod tests {
         let ticked: Vec<store::Meeting> = store.meetings().into_iter().filter(|m| m.id == 1 || m.id == 3).collect();
         let p = pick_meetings(&store, &ticked, "What happened this week?", "", true, &[], 6, now);
         assert_eq!(p.chosen, vec![3, 1]);
+    }
+
+    #[test]
+    fn finish_sentence_and_correction_cues_support_greek_chinese_farsi_spanish() {
+        // Greek question mark ';' must not get a trailing '.'
+        assert_eq!(finish_sentence("τι κάνεις;"), "Τι κάνεις;");
+        assert_eq!(finish_sentence("καλημέρα σε όλους"), "Καλημέρα σε όλους.");
+        // Chinese gets full-width '。'
+        assert_eq!(finish_sentence("我们明天上午十点开会"), "我们明天上午十点开会。");
+        assert_eq!(finish_sentence("今天怎么样？"), "今天怎么样？");
+        // Farsi & Spanish
+        assert_eq!(finish_sentence("سلام حالت چطوره؟"), "سلام حالت چطوره؟");
+        assert_eq!(finish_sentence("¿cómo estás?"), "¿cómo estás?");
+        // Self-correction cues
+        assert!(has_correction_cue("θα στείλω το email την Τρίτη όχι περίμενε την Τετάρτη"));
+        assert!(has_correction_cue("我们九点开会不对改到十点"));
+        assert!(has_correction_cue("بیا ساعت پنج نه ببخشید ساعت شش"));
+        assert!(has_correction_cue("nos vemos el martes no espera el miércoles"));
     }
 }

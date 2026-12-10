@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Local};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-pub const SEARCH_VERSION: &str = "2";
+pub const SEARCH_VERSION: &str = "3";
 
 fn is_cjk(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
@@ -49,7 +49,30 @@ pub fn fold(s: &str) -> String {
                     '\u{0624}' => out.push('\u{0648}'),
                     '\u{06F0}'..='\u{06F9}' => out.push(char::from(b'0' + (other as u32 - 0x06F0) as u8)),
                     '\u{0660}'..='\u{0669}' => out.push(char::from(b'0' + (other as u32 - 0x0660) as u8)),
-                    _ => out.extend(other.to_lowercase()),
+                    _ => {
+                        for lc in other.to_lowercase() {
+                            // Fold Greek tonos/dialytika + final sigma (ς→σ) and Spanish accents so
+                            // accentless queries match accented meeting titles and transcripts.
+                            let norm = match lc {
+                                'ς' => 'σ',
+                                'ά' => 'α',
+                                'έ' => 'ε',
+                                'ή' => 'η',
+                                'ί' | 'ϊ' | 'ΐ' => 'ι',
+                                'ό' => 'ο',
+                                'ύ' | 'ϋ' | 'ΰ' => 'υ',
+                                'ώ' => 'ω',
+                                'á' | 'à' | 'ä' | 'â' => 'a',
+                                'é' | 'è' | 'ë' | 'ê' => 'e',
+                                'í' | 'ì' | 'ï' | 'î' => 'i',
+                                'ó' | 'ò' | 'ö' | 'ô' => 'o',
+                                'ú' | 'ù' | 'ü' | 'û' => 'u',
+                                'ñ' => 'n',
+                                c => c,
+                            };
+                            out.push(norm);
+                        }
+                    }
                 }
             }
         }
@@ -98,8 +121,9 @@ const STOP_FA: &[&str] = &[
     "جلسه", "آیا", "هر", "همه", "یک",
 ];
 const STOP_MULTI: &[&str] = &[
-    // Spanish, French, German, Arabic common function words for Ask queries
+    // Spanish, Greek, French, German, Arabic common function words for Ask queries
     "el", "la", "los", "las", "un", "una", "del", "que", "por", "para", "con", "sobre", "como", "fue", "son",
+    "ο", "η", "το", "οι", "τα", "του", "της", "των", "τον", "την", "ένα", "ένας", "μία", "και", "ή", "με", "σε", "από", "για", "που", "ότι", "τι", "πως", "πώς", "πότε", "πού", "είναι", "ήταν", "μας", "σας", "μου", "σου", "αυτό", "αυτή",
     "le", "les", "des", "une", "dans", "pour", "avec", "sur", "est", "sont", "nous", "vous", "qui",
     "der", "die", "das", "ein", "eine", "und", "oder", "mit", "von", "für", "über", "wie", "was", "wir",
     "في", "من", "على", "إلى", "عن", "مع", "هذا", "هذه", "التي", "الذي", "ماذا", "متى", "أين", "كيف",
@@ -111,14 +135,23 @@ const FILLER: &[&str] = &[
     "will", "need", "today", "yesterday", "week", "weeks", "month", "last", "past", "recent", "recently", "lately", "latest",
     "هنوز", "الان", "امروز", "دیروز", "هفته", "ماه", "پیش", "قبل", "گذشته", "اخیر", "اخیرا", "تازگی",
     "hoy", "ayer", "semana", "mes", "aujourd'hui", "hier", "semaine", "mois", "heute", "gestern", "woche", "monat",
+    "σήμερα", "χθες", "εβδομάδα", "μήνα", "ακόμα", "τώρα", "τελευταία",
+    "今天", "昨天", "本周", "上周", "这个月", "最近",
     "اليوم", "أمس", "أسبوع", "شهر",
 ];
 const INTENT_NEXT: &[&str] = &[
     "agree", "agreed", "promise", "promised", "todo", "to-do", "task", "tasks", "action", "actions", "owe", "follow", "باید", "قول", "کار",
     "وظیفه", "tareas", "pendientes", "tâches", "aufgaben", "مهام",
+    "βήματα", "ενέργειες", "εκκρεμότητες", "συμφωνήσαμε", "任务", "待办", "跟进",
 ];
-const INTENT_DECISIONS: &[&str] = &["decide", "decided", "decision", "decisions", "تصمیم", "decisión", "décision", "entscheidung", "قرار"];
-const INTENT_OPEN: &[&str] = &["open", "unresolved", "pending", "unanswered", "باز", "مانده", "abierto", "ouvert", "offen", "مفتوح"];
+const INTENT_DECISIONS: &[&str] = &[
+    "decide", "decided", "decision", "decisions", "تصمیم", "decisión", "décision", "entscheidung", "قرار",
+    "απόφαση", "αποφάσεις", "αποφασίσαμε", "决定", "决议",
+];
+const INTENT_OPEN: &[&str] = &[
+    "open", "unresolved", "pending", "unanswered", "باز", "مانده", "abierto", "ouvert", "offen", "مفتوح",
+    "ανοιχτά", "εκκρεμή", "αναπάντητα", "未决", "待解决",
+];
 
 fn folded_set(lists: &[&[&str]]) -> HashSet<String> {
     lists.iter().flat_map(|l| l.iter()).map(|w| fold(w)).collect()
@@ -404,7 +437,16 @@ pub fn intent(question: &str) -> Option<Intent> {
             (folded_set(&[INTENT_OPEN]), Intent::Open),
         ]
     });
-    folded_words(question).iter().find_map(|w| TABLE.iter().find(|(set, _)| set.contains(w)).map(|(_, i)| *i))
+    if let Some(found) = folded_words(question).iter().find_map(|w| TABLE.iter().find(|(set, _)| set.contains(w)).map(|(_, i)| *i)) {
+        return Some(found);
+    }
+    // Spaceless CJK queries fold each character separately, so match multi-char CJK intent terms directly.
+    for (list, kind) in [(INTENT_NEXT, Intent::NextSteps), (INTENT_DECISIONS, Intent::Decisions), (INTENT_OPEN, Intent::Open)] {
+        if list.iter().any(|term| term.chars().any(is_cjk) && question.contains(term)) {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 /// The words of a question that name a topic: folded, without stopwords, intent words and time
@@ -617,5 +659,15 @@ mod tests {
         assert_eq!(content_words("درباره بودجه چه تصمیمی گرفتیم"), vec!["بودجه".to_string(), "تصمیمی".to_string(), "گرفتیم".to_string()]);
         assert!(mostly_persian("بودجه و برنامه release"));
         assert!(!mostly_persian("Release plan بودجه"));
+    }
+
+    #[test]
+    fn greek_and_spanish_diacritics_and_final_sigma_fold() {
+        assert_eq!(fold("Συνεδρίασης"), "συνεδριασησ");
+        assert_eq!(fold("συνεδριασησ"), "συνεδριασησ");
+        assert_eq!(fold("Προϋπολογισμός"), "προυπολογισμοσ");
+        assert_eq!(fold("Reunión de España"), "reunion de espana");
+        assert_eq!(intent("Ποιες αποφάσεις πήραμε σήμερα;"), Some(Intent::Decisions));
+        assert_eq!(intent("今天有什么决定"), Some(Intent::Decisions));
     }
 }

@@ -68,7 +68,7 @@ function Welcome({ settings, update, next }: { settings: Settings; update: Updat
       <ul className="onb-facts">
         <li><b>Private.</b> The AI runs on this computer. Nothing you say leaves it.</li>
         <li><b>One-time download.</b> Open-weight AI models (550 MB–5 GB depending on your package). After setup, Seda works 100% offline.</li>
-        <li><b>99+ languages.</b> Speak in any language, switch mid-sentence, or tune for your accent as you go.</li>
+        <li><b>20+ languages.</b> Speak in English, Greek, Chinese, Persian, Spanish, and more — switch mid-sentence, or tune for your accent as you go.</li>
       </ul>
       <label className="onb-name">
         <span>What should Seda call you?</span>
@@ -85,7 +85,7 @@ function Language({ settings, update, next }: { settings: Settings; update: Upda
     <section className="onb-panel">
       <div className="label">Setup · 2 of 6</div>
       <h1>What language do you speak?</h1>
-      <p className="lead">Pick Auto-detect to speak any of 99+ languages seamlessly, or choose your primary language (Persian uses a dedicated fine-tuned Farsi + English model).</p>
+      <p className="lead">Choose your primary language for the sharpest accuracy, or pick Auto-detect to switch naturally across 20+ supported languages (Persian uses a dedicated fine-tuned model).</p>
       <div className="langs">
         {LANGUAGES.map((l) => (
           <button key={l.code} className={`lang ${settings.language === l.code ? "on" : ""}`} onClick={() => update("language", l.code)}>

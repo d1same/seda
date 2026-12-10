@@ -22,12 +22,12 @@ Upload the generated `Seda_<version>_x64.msix` directly to Partner Center (Micro
 ## 3. Store Listing Copy (Ready to Paste)
 
 - **Short description:**
-  Private, offline voice typing and AI meeting notes for Windows in 99+ languages. Works locally on your PC — nothing ever leaves your device.
+  Private, offline voice typing and AI meeting notes for Windows in 20+ languages. Works locally on your PC — nothing ever leaves your device.
 
 - **Description:**
   Seda turns your voice into clean text anywhere on Windows and writes structured notes for your meetings and calls — running 100% locally on your own hardware after a one-time AI model download.
 
-  - **99+ languages & accent-smart recognition:** Speak naturally with automatic language detection across 99+ languages, or pick from 23 direct languages (including English, Spanish, French, German, Arabic, Chinese, Japanese, Korean, Hindi, Portuguese, Italian, Russian, Turkish, and a dedicated fine-tuned Persian + English model). Built-in audio normalization and GPU beam-search rescue handle quiet microphones, fast speech, and diverse accents.
+  - **20+ languages & accent-smart recognition:** Speak naturally with automatic language detection or pick directly from 22 major languages (including English, Greek, Chinese, Spanish, French, German, Arabic, Japanese, Korean, Hindi, Portuguese, Italian, Russian, Turkish, and a dedicated fine-tuned Persian + English model). Built-in high-pass filtering, anti-alias resampling, dynamic speech leveling, and GPU beam-search rescue handle quiet microphones, fast speech, code-switching, and diverse accents.
   - **Self-learning as you go:** Fix a misspelled name, accent mishearing, or technical term in History or your meeting notes and Seda learns it safely — feeding your personal vocabulary, learned fixes, and meeting attendees directly back into speech recognition and writing cleanup.
   - **Push-to-talk voice typing & Fix My Text:** Hold or tap a global shortcut to dictate cleanly into email, chat, tickets, docs, or code editors with automatic punctuation, self-correction ("no wait, actually…") cleanup, and app-aware formatting. Select text anywhere to polish grammar, adjust tone, or translate locally.
   - **Private meeting & call notes for 30+ apps:** Automatically detects calls across Microsoft Teams, Zoom, Google Meet & browser calls, Webex, Slack, RingCentral, Amazon Chime, 8x8, Vonage, Dialpad, Aircall, Nextiva, 3CX, Cisco Jabber, Mitel, Avaya, Skype, SIP softphones, and more — capturing your mic and system audio locally with echo cancellation and zero meeting bots.
@@ -35,7 +35,7 @@ Upload the generated `Seda_<version>_x64.msix` directly to Partner Center (Micro
   - **100% offline & private after setup:** No account, no cloud uploads, no telemetry. On first launch, Seda downloads open-weight Whisper and Gemma AI model files locally to your PC (SHA-256 verified); after setup, everything runs completely offline.
 
 - **Product features (Microsoft Store bullets):**
-  1. Offline voice typing in 99+ languages with auto-detect & 23 direct language presets
+  1. Offline voice typing in 20+ languages (English, Greek, Chinese, Persian, Spanish & more) with auto-detect & direct presets
   2. Accent-friendly speech recognition with audio normalization and GPU beam rescue
   3. Self-learning personal dictionary & safe accent/name fixes that improve as you use it
   4. Automatic call detection across 30+ apps (Teams, Zoom, Meet, Webex, Slack, RingCentral, 3CX & more)
