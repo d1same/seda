@@ -138,6 +138,17 @@ impl Track {
     /// names, and jargon continuously across speakers.
     fn transcribe(&mut self, core: &Core, language: &str, vocab: &[String], context_hint: &str, all: bool) -> Vec<Segment> {
         let rate = audio::RATE as f32;
+        let lead_in = (audio::RATE as usize * 6) / 10; // keep 0.6 s quiet lead-in if speech starts next tick
+        // Fast-path for silent tracks (e.g. idle HDMI/DisplayPort monitor outputs during a call):
+        // drop silence immediately without running high-pass, dynamic leveling, or Silero VAD.
+        if !all && self.pending.len() > audio::RATE as usize * 2 && audio::peak_window_rms(&self.pending) <= 0.0015 {
+            let drop_n = self.pending.len().saturating_sub(lead_in);
+            if drop_n > 0 {
+                self.pending.drain(..drop_n);
+                self.pending_start += drop_n as f32 / rate;
+            }
+            return Vec::new();
+        }
         let mut out = Vec::new();
         loop {
             let max = (MAX_CHUNK_SECS * rate) as usize;

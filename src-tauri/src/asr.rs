@@ -48,9 +48,10 @@ const SOFT_HALLUCINATIONS: &[&str] = &[
 const FALLBACK_BELOW: f32 = 0.90;
 /// Below this confidence on other non-English languages, also check English for code-switching.
 const OTHER_FALLBACK_BELOW: f32 = 0.74;
-/// Below this confidence on GPU, run a beam-search rescue pass (beam_size = 5). Accented speech
-/// and compressed remote meeting voices often score 0.72–0.84 on greedy while mishearing words.
-const BEAM_RESCUE_BELOW: f32 = 0.84;
+/// Below this confidence on GPU, run a beam-search rescue pass (beam_size = 4). Accented speech
+/// and compressed remote meeting voices that greedy mishears typically score below 0.80, while
+/// clean speech stays on the single fast greedy pass.
+const BEAM_RESCUE_BELOW: f32 = 0.80;
 /// On CPU-only machines, still rescue very uncertain clips with a lightweight beam_size = 2 pass.
 const CPU_BEAM_RESCUE_BELOW: f32 = 0.68;
 /// Coupled noise filter: allows heavily accented speech (low no_speech + moderate conf) while
@@ -179,9 +180,9 @@ impl Asr {
         };
 
         // Accent & meeting-speaker rescue: when greedy decode is uncertain, empty on real speech,
-        // or looped, retry with beam search (beam_size = 5 on GPU, 2 on CPU).
+        // or looped, retry with beam search (beam_size = 4 on GPU, 2 on CPU).
         let rescue_threshold = if self.gpu { BEAM_RESCUE_BELOW } else { CPU_BEAM_RESCUE_BELOW };
-        let rescue_beams = if self.gpu { 5 } else { 2 };
+        let rescue_beams = if self.gpu { 4 } else { 2 };
         if best.conf < rescue_threshold
             || looping(&best.text)
             || (best.text.trim().is_empty() && best.no_speech < 0.65)
@@ -224,8 +225,7 @@ impl Asr {
         let _guard = self.decode_lock.lock();
         let secs = audio.len() as f32 / crate::audio::RATE as f32;
         let strategy = if beam_size > 1 {
-            let patience = if beam_size >= 5 { 1.0 } else { -1.0 };
-            SamplingStrategy::BeamSearch { beam_size, patience }
+            SamplingStrategy::BeamSearch { beam_size, patience: -1.0 }
         } else {
             // Greedy decoding: ~2x faster than beam search with the same text on clear clips.
             SamplingStrategy::Greedy { best_of: 1 }
