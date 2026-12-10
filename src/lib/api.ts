@@ -28,6 +28,7 @@ export type Settings = {
   latin_tech_terms: boolean;
   save_audio: boolean;
   sounds: boolean;
+  sound_volume: "low" | "medium" | "high";
   pill_position: "bottom" | "top";
   idle_dot: boolean;
   autostart: boolean;
@@ -47,6 +48,8 @@ export type Settings = {
 };
 
 export type Snippet = { say: string; paste: string };
+
+export type PillState = { state: string; app: string; message: string; shape?: string; click_stop?: boolean };
 
 export type CallApp = { id: string; name: string; installed: boolean };
 export type UpdateInfo = { version: string; notes: string };
@@ -103,6 +106,9 @@ export const api = {
   dotClick: () => invoke<void>("dot_click"),
   dotNudge: (dx: number, dy: number) => invoke<void>("dot_nudge", { dx, dy }),
   dotSave: () => invoke<void>("dot_save"),
+  getPillState: () => invoke<PillState>("get_pill_state"),
+  autostartBlocked: () => invoke<boolean>("autostart_blocked"),
+  openStartupSettings: () => invoke<void>("open_startup_settings"),
   appVersion: () => invoke<string>("app_version"),
   isStoreBuild: () => invoke<boolean>("is_store_build"),
   updateStatus: () => invoke<UpdateInfo | null>("update_status"),

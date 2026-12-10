@@ -45,6 +45,9 @@ pub struct Settings {
     pub latin_tech_terms: bool,
     pub save_audio: bool,
     pub sounds: bool,
+    /// Chime loudness: "low" | "medium" | "high".
+    #[serde(default = "default_sound_volume")]
+    pub sound_volume: String,
     pub pill_position: String, // "bottom" | "top"
     pub idle_dot: bool,        // show a circle while idle: click to dictate, drag to move
     /// Where the user left that circle, in physical pixels. Empty = bottom centre of the screen.
@@ -79,6 +82,10 @@ pub struct Settings {
     pub templates: Vec<crate::templates::Template>,
 }
 
+fn default_sound_volume() -> String {
+    "medium".into()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -91,6 +98,7 @@ impl Default for Settings {
             latin_tech_terms: true,
             save_audio: true,
             sounds: true,
+            sound_volume: default_sound_volume(),
             pill_position: "bottom".into(),
             idle_dot: false,
             dot_x: None,

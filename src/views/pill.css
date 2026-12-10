@@ -19,18 +19,41 @@ html.view-pill:has(.pill-stage.dot) #root { background: transparent !important; 
 @keyframes pill-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
 .pill {
-  display: flex; align-items: center; gap: 8px;
-  width: 100vw; height: 100vh; padding: 0 10px 0 7px; box-sizing: border-box;
+  position: relative;
+  display: flex; align-items: center; gap: 9px;
+  width: 100vw; height: 100vh; padding: 0 12px 0 9px; box-sizing: border-box;
   background: var(--float-bg); color: var(--float-ink);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   font-family: var(--sans);
 }
+.pill.listening {
+  border-color: color-mix(in srgb, var(--accent) 70%, rgba(255, 255, 255, 0.2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.pill.transcribing, .pill.polishing {
+  border-color: color-mix(in srgb, var(--warn) 65%, rgba(255, 255, 255, 0.18));
+}
+.pill.done {
+  border-color: rgba(114, 214, 152, 0.5);
+}
+.pill-working-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px; overflow: hidden;
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  pointer-events: none;
+}
+.pill-working-bar::after {
+  content: ""; position: absolute; top: 0; bottom: 0; width: 38%;
+  background: linear-gradient(90deg, transparent, var(--warn), transparent);
+  animation: working-sweep 1s ease-in-out infinite alternate;
+}
+@keyframes working-sweep { from { left: -12%; } to { left: 74%; } }
 
 .idle-dot {
   position: relative;
   width: 100%;
   height: 100%;
-  max-width: 48px;
-  max-height: 48px;
+  max-width: 50px;
+  max-height: 50px;
   aspect-ratio: 1;
   border: 0;
   padding: 0;
@@ -61,7 +84,7 @@ html.view-pill:has(.pill-stage.dot) #root { background: transparent !important; 
 .pill-logo circle { fill: var(--float-ink-2); }
 .pill-logo.rec circle, .pill-logo.err circle { fill: var(--accent); }
 .pill-logo.work circle { fill: var(--warn); }
-.pill-logo.ok circle { fill: var(--float-ink); }
+.pill-logo.ok circle { fill: #72d698; }
 .logo-pulse { animation: tally 1.2s ease-in-out infinite; }
 @keyframes tally { 50% { opacity: .35; } }
 
@@ -92,6 +115,7 @@ html.view-pill:has(.pill-stage.dot) #root { background: transparent !important; 
 .pill-text > span { flex: none; }
 .pill-text.over { justify-content: flex-end; -webkit-mask-image: linear-gradient(90deg, transparent, #000 24px); mask-image: linear-gradient(90deg, transparent, #000 24px); }
 .pill-text.over:dir(rtl) { -webkit-mask-image: linear-gradient(270deg, transparent, #000 24px); mask-image: linear-gradient(270deg, transparent, #000 24px); }
+.pill.transcribing .pill-text { color: var(--float-ink); font-weight: 500; }
 .pill.polishing .pill-text { color: var(--float-ink-2); }
 .pill.cancelled .pill-text { color: var(--float-ink-2); }
 .pill.error .pill-text, .pill.empty .pill-text { color: var(--float-err); font-size: 11.5px; }
@@ -100,4 +124,5 @@ html.view-pill:has(.pill-stage.dot) #root { background: transparent !important; 
   .pill-stage.in:not(.dot) .pill { animation: none; }
   .logo-pulse { animation: none; }
   .sweep { animation: none; left: 0; width: 100%; height: 2px; top: auto; bottom: 0; }
+  .pill-working-bar::after { animation: none; left: 0; width: 100%; }
 }

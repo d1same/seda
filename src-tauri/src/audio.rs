@@ -149,42 +149,123 @@ pub fn silence_reason(samples: &[f32]) -> Option<&'static str> {
     }
 }
 
-/// Gently normalize quiet microphone / speaker audio before VAD and Whisper so soft-spoken voices,
-/// laptop mic arrays, and distant call participants transcribe accurately without clipping clicks.
+/// Peak 50 ms window RMS across `samples`. Unlike whole-chunk RMS, this stays sensitive to a
+/// quiet 1-second remark sitting inside a mostly silent 20-second meeting chunk.
+pub fn peak_window_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let win = (RATE as usize / 20).max(1);
+    samples.chunks(win).map(rms).fold(0.0f32, f32::max)
+}
+
+/// 2nd-order Butterworth high-pass filter at 80 Hz (16 kHz sample rate).
+/// Removes DC offset, HVAC/fan rumble, and desk thumps without touching vocal fundamentals (>85 Hz).
+pub fn highpass_speech(samples: &[f32]) -> Vec<f32> {
+    if samples.len() < 4 {
+        return samples.to_vec();
+    }
+    // Pre-computed bilinear-transform biquad coefficients for fc = 80 Hz, fs = 16000 Hz, Q = 1/sqrt(2).
+    let w0 = std::f64::consts::TAU * 80.0 / RATE as f64;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / std::f64::consts::SQRT_2;
+    let a0 = 1.0 + alpha;
+    let b0 = ((1.0 + cos_w0) * 0.5) / a0;
+    let b1 = -(1.0 + cos_w0) / a0;
+    let b2 = b0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha) / a0;
+
+    let mut out = Vec::with_capacity(samples.len());
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for &s in samples {
+        let x0 = s as f64;
+        let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+        out.push(y0 as f32);
+    }
+    out
+}
+
+/// Prepare microphone or meeting speaker audio for VAD and Whisper:
+/// 1. 80 Hz high-pass filter removes DC offset and low-frequency room rumble.
+/// 2. Smooth windowed dynamic leveling gently lifts quiet/distant speakers (even in the same
+///    meeting chunk as a loud speaker) toward Whisper's ~0.13 RMS sweet spot while leaving
+///    room-noise silence untouched and soft-limiting peaks cleanly.
 pub fn normalize_for_asr(samples: &[f32]) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
-    // Measure 50 ms window RMS values so a single mouse click or key tap doesn't mask quiet speech.
-    let win = (RATE as usize / 20).max(1);
-    let mut top1 = 0.0f32;
-    let mut top2 = 0.0f32;
-    for chunk in samples.chunks(win) {
+    let hp = highpass_speech(samples);
+    let frame = (RATE as usize / 10).max(1); // 100 ms analysis frames
+    let n_frames = hp.len().div_ceil(frame);
+    let mut target_gains = Vec::with_capacity(n_frames);
+    let mut any_speech = false;
+    for chunk in hp.chunks(frame) {
         let r = rms(chunk);
-        if r > top1 {
-            top2 = top1;
-            top1 = r;
-        } else if r > top2 {
-            top2 = r;
+        if r < 0.0022 {
+            // Pure silence / noise floor: never amplify hiss.
+            target_gains.push(1.0f32);
+        } else {
+            any_speech = true;
+            // Bring quiet voices up cleanly (up to +20 dB) and gently tame overly hot tracks.
+            let g = if r < 0.10 {
+                (0.13 / r).min(10.0)
+            } else if r > 0.28 {
+                (0.22 / r).max(0.55)
+            } else {
+                1.0
+            };
+            target_gains.push(g);
         }
     }
-    let speech_rms = if samples.len() >= win * 4 && top2 > 0.0 { top2 } else { top1 };
-    // Leave true silence / noise floor alone, and leave already-healthy audio untouched.
-    if speech_rms < 0.0025 || speech_rms >= 0.08 {
-        return samples.to_vec();
+    if !any_speech {
+        return hp;
     }
-    let gain = (0.12 / speech_rms).min(12.0);
-    samples
-        .iter()
-        .map(|&s| {
+
+    // Bidirectional smoothing so gain rises slightly ahead of a quiet word and decays smoothly
+    // without pumping or clipping sudden loud syllables.
+    let mut smoothed = target_gains.clone();
+    // Backward look-ahead pass prevents clipping on loud onsets right after a quiet frame.
+    for i in (0..smoothed.len().saturating_sub(1)).rev() {
+        if smoothed[i] > smoothed[i + 1] {
+            smoothed[i] = smoothed[i].min(smoothed[i + 1] * 1.4 + 0.25);
+        }
+    }
+    // Forward attack/release smoothing.
+    for i in 1..smoothed.len() {
+        let prev = smoothed[i - 1];
+        let cur = smoothed[i];
+        smoothed[i] = if cur < prev {
+            // Fast gain reduction (attack) when a loud speaker jumps in.
+            prev * 0.25 + cur * 0.75
+        } else {
+            // Gentle gain recovery (release) so background noise doesn't breathe between words.
+            prev * 0.55 + cur * 0.45
+        };
+    }
+
+    let mut out = Vec::with_capacity(hp.len());
+    for (fi, chunk) in hp.chunks(frame).enumerate() {
+        let g0 = if fi == 0 { smoothed[0] } else { smoothed[fi - 1] };
+        let g1 = smoothed[fi];
+        let len = chunk.len().max(1) as f32;
+        for (j, &s) in chunk.iter().enumerate() {
+            let t = j as f32 / len;
+            let gain = g0 + (g1 - g0) * t;
             let y = s * gain;
-            if y.abs() > 0.95 {
+            let limited = if y.abs() > 0.95 {
                 y.signum() * (0.95 + 0.04 * ((y.abs() - 0.95) / 0.04).tanh())
             } else {
                 y
-            }
-        })
-        .collect()
+            };
+            out.push(limited);
+        }
+    }
+    out
 }
 
 pub fn start(device: &str) -> Result<Recording> {
@@ -372,12 +453,33 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             })
             .collect();
     }
-    // Average over the source span of each output sample (cheap anti-aliasing for downsampling).
+    // Hann-windowed sinc low-pass resampler for downsampling (e.g. 48/44.1 kHz → 16 kHz).
+    // Prevents high-frequency hiss/sibilants above 8 kHz from aliasing into the 4-8 kHz consonant
+    // band that Whisper relies on for accented speech and remote VoIP speakers.
+    let cutoff = 0.92 / ratio; // slightly below target Nyquist
+    let half_taps = ((4.0 * ratio).ceil() as isize).clamp(6, 20);
+    let len = input.len() as isize;
     (0..n)
         .map(|i| {
-            let start = (i as f64 * ratio) as usize;
-            let end = (((i + 1) as f64 * ratio) as usize).clamp(start + 1, input.len());
-            input[start..end].iter().sum::<f32>() / (end - start) as f32
+            let center = (i as f64 + 0.5) * ratio;
+            let lo = (center.floor() as isize - half_taps).max(0);
+            let hi = (center.ceil() as isize + half_taps).min(len - 1);
+            let mut sum = 0.0f64;
+            let mut wsum = 0.0f64;
+            for k in lo..=hi {
+                let d = k as f64 - center;
+                let norm_d = d / (half_taps as f64 + 1.0);
+                if norm_d.abs() >= 1.0 {
+                    continue;
+                }
+                let x = std::f64::consts::PI * cutoff * d;
+                let sinc = if x.abs() < 1e-8 { 1.0 } else { x.sin() / x };
+                let hann = 0.5 * (1.0 + (std::f64::consts::PI * norm_d).cos());
+                let w = sinc * hann;
+                sum += input[k as usize] as f64 * w;
+                wsum += w;
+            }
+            if wsum.abs() > 1e-9 { (sum / wsum) as f32 } else { 0.0 }
         })
         .collect()
 }
@@ -394,4 +496,71 @@ pub fn save_wav(path: &std::path::Path, samples: &[f32]) -> Result<()> {
     }
     w.finalize()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(freq: f32, rate: u32, secs: f32, amp: f32) -> Vec<f32> {
+        let n = (rate as f32 * secs) as usize;
+        (0..n).map(|i| amp * (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin()).collect()
+    }
+
+    #[test]
+    fn highpass_removes_dc_and_rumble_while_keeping_voice() {
+        let mut sig = sine(400.0, RATE, 0.5, 0.2);
+        // Add heavy DC offset + 25 Hz rumble.
+        for (i, s) in sig.iter_mut().enumerate() {
+            *s += 0.35 + 0.25 * (std::f32::consts::TAU * 25.0 * i as f32 / RATE as f32).sin();
+        }
+        let filtered = highpass_speech(&sig);
+        let tail = &filtered[RATE as usize / 8..]; // after filter settles
+        let dc = tail.iter().sum::<f32>() / tail.len() as f32;
+        assert!(dc.abs() < 0.01, "DC offset remained: {dc}");
+        let r = rms(tail);
+        // 400 Hz sine of amplitude 0.2 has RMS ~0.141.
+        assert!(r > 0.12 && r < 0.18, "unexpected speech RMS after highpass: {r}");
+    }
+
+    #[test]
+    fn dynamic_leveling_lifts_quiet_speaker_beside_loud_speaker() {
+        let loud = sine(350.0, RATE, 1.0, 0.35);
+        let quiet = sine(500.0, RATE, 1.0, 0.02);
+        let silence = vec![0.0f32; RATE as usize];
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&loud);
+        combined.extend_from_slice(&quiet);
+        combined.extend_from_slice(&silence);
+
+        let out = normalize_for_asr(&combined);
+        let quiet_in_rms = rms(&quiet);
+        let quiet_out_rms = rms(&out[RATE as usize + 3200..RATE as usize * 2 - 1600]);
+        let silence_out_rms = rms(&out[RATE as usize * 2 + 3200..]);
+        assert!(quiet_out_rms > quiet_in_rms * 3.0, "quiet speaker was not lifted enough: {quiet_in_rms} -> {quiet_out_rms}");
+        assert!(silence_out_rms < 0.001, "silence should remain silent: {silence_out_rms}");
+    }
+
+    #[test]
+    fn windowed_sinc_resample_attenuates_high_freq_aliasing() {
+        let voice = sine(1000.0, 48_000, 0.25, 0.5);
+        let voice_16k = resample(&voice, 48_000, 16_000);
+        let voice_rms = rms(&voice_16k[400..voice_16k.len() - 400]);
+        assert!(voice_rms > 0.30, "1 kHz speech lost too much energy: {voice_rms}");
+
+        // 14 kHz tone is above 8 kHz Nyquist for 16 kHz output; must be strongly rejected.
+        let alias = sine(14_000.0, 48_000, 0.25, 0.5);
+        let alias_16k = resample(&alias, 48_000, 16_000);
+        let alias_rms = rms(&alias_16k[400..alias_16k.len() - 400]);
+        assert!(alias_rms < 0.04, "14 kHz aliased too strongly into 16 kHz output: {alias_rms}");
+    }
+
+    #[test]
+    fn peak_window_rms_detects_quiet_short_speech_in_long_silence() {
+        let mut buf = vec![0.0f32; RATE as usize * 15];
+        let burst = sine(440.0, RATE, 0.5, 0.01);
+        buf[RATE as usize * 5..RATE as usize * 5 + burst.len()].copy_from_slice(&burst);
+        assert!(rms(&buf) < 0.0015);
+        assert!(peak_window_rms(&buf) > 0.005);
+    }
 }

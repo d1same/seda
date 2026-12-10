@@ -35,6 +35,9 @@ pub struct Llm {
     key: String,
     /// Random free port, new on every launch.
     port: u16,
+    /// Saved paths so the engine can transparently restart after Windows sleep/GPU TDR.
+    server: String,
+    model: String,
 }
 
 impl Drop for Llm {
@@ -107,8 +110,8 @@ Examples of self-corrections (input → output):
 - "let's meet at the cafe actually no let's just do a call" → "Let's just do a call."
 {STYLE}{VOCAB}"#;
 
-const LATIN_ON: &str = "English technical words transliterated into non-Latin script (دیپلوی, استیجینگ, سشن, ریلیس, لاگین, یوزر) must be written in English letters (deploy, staging, session, release, login, user). Fix obvious mis-hearings using context (e.g. \"تزها پس شدم\" in a deploy context means \"تست‌ها pass شدن\").";
-const LATIN_OFF: &str = "Fix obvious mis-hearings using context.";
+const LATIN_ON: &str = "English technical words transliterated into non-Latin script (دیپلوی, استیجینگ, سشن, ریلیس, لاگین, یوزر) must be written in English letters (deploy, staging, session, release, login, user). The speaker may have a non-native accent: fix phonetic speech-recognition mishearings, wrong homophones, and missing/dropped small words using sentence context (e.g. \"transcoding\" when talking about voice dictation means \"transcribing\"; \"تزها پس شدم\" in a deploy context means \"تست‌ها pass شدن\"), without changing the speaker's intent or tone.";
+const LATIN_OFF: &str = "The speaker may have a non-native accent: fix phonetic speech-recognition mishearings, wrong homophones, and dropped small words using sentence context, without changing the speaker's intent or tone.";
 
 const GRAMMAR: &str = "You are a careful multilingual proofreader. Fix grammar, spelling, punctuation, and spacing (including Persian ZWNJ when writing Persian) in the user's text. Keep the meaning, language, tone and wording as close as possible; change only what is wrong. Never translate. Return ONLY the corrected text.";
 
@@ -170,7 +173,7 @@ const NOTE_RULES: &str = "Rules:
   Include every open commitment, follow-up, or agreed recurring action (\"I'll follow up with Alex\", \"sign out and back in every other day\", \"prep for Monday's meeting\"). Never list something already finished on the call, and never list call chatter (\"hold on\", \"share your screen\", \"can you hear me\", \"let me check\").
 - ## Open questions: ONLY genuine questions still unanswered at the end of the call (not general observations like \"root cause remains unclear\", and omit anything answered later or already in Next steps). If none remain, OMIT the heading completely.
 - Real names: \"You\" in the transcript is the speaker running Seda and \"Them\" is the other speaker(s). Whenever a speaker's actual first name is spoken in the call, use their real name everywhere (including title and Next steps)—never write \"Them\", \"the user\", or \"the other party\" when a name was spoken.
-- Never invent facts, names, dates, or numbers that were not said. Speech recognition occasionally mishears words: write the clearly intended meaning, or leave an unintelligible word out—never keep a garbled word with a guess in parentheses.
+- Never invent facts, names, dates, or numbers that were not said. Speakers on calls often have diverse accents or compressed phone/VoIP audio, so speech recognition occasionally produces phonetic mishearings: silently resolve clearly intended technical terms, names, and phrases using the calendar title, attendee list, and surrounding conversation, or leave a genuinely unintelligible word out—never keep a garbled word with a guess in parentheses.
 - Preserve spoken languages: each bullet stays in the language it was spoken. Never translate one spoken language into another (keep English in English, Spanish in Spanish, Persian in Persian, Arabic in Arabic, etc.). English words that arrived phonetically in another script (یس، فرسی، دیپلوی) are English—write them in English letters.
 
 Example of the target depth, structure, and tone:
@@ -290,7 +293,7 @@ const TEMPLATE_RULES: &str = "Rules:
   Include every open commitment (\"I'll send the photo\", \"Sam, can you…\"). Never list something already finished, and never list chatter (\"wait a moment\", \"share your screen\", \"can you hear me\", \"let me check\").
 - Omit any section that has nothing concrete—never write \"None\" or \"No decisions were made\". Leave out an open question that was answered later or is already a next step.
 - Use speakers' real first names whenever spoken in the transcript instead of \"Them\", \"the user\", or \"the other party\".
-- Never invent anything that was not said. Speech recognition mishears words: write the clearly intended meaning, or leave the word out. Never keep the bad word with a guess in parentheses.
+- Never invent anything that was not said. Speakers on calls may have diverse accents or compressed VoIP audio: silently resolve phonetic speech-recognition mishearings using the calendar title, attendees, and surrounding context, or leave a genuinely unintelligible word out. Never keep the bad word with a guess in parentheses.
 - Preserve spoken languages: each bullet stays in the language it was spoken. Never translate one spoken language into another. English written phonetically in another script (یس، فرسی) is English—write it in English letters.
 - Section headings stay exactly as given, in the language they are given in, even when the bullets under them are in another language.
 
@@ -519,7 +522,7 @@ impl Llm {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .build()?;
-        let mut me = Self { child, http, key, port };
+        let mut me = Self { child, http, key, port, server: server.to_string(), model: model.to_string() };
         let t = Instant::now();
         let mut noted = false;
         loop {
@@ -570,16 +573,23 @@ impl Llm {
         self.chat_messages(vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": user})], max_tokens, timeout)
     }
 
+    /// Transparently restart `llama-server` if Windows sleep/hibernate or a GPU reset killed it.
+    fn ensure_running(&mut self) -> Result<()> {
+        let alive = matches!(self.child.try_wait(), Ok(None));
+        if alive {
+            let pids = crate::win::tcp_listener_pids(self.port);
+            if pids.len() == 1 && pids[0] == self.child.id() {
+                return Ok(());
+            }
+        }
+        crate::log::log("writing AI exited or lost its port; restarting automatically");
+        let fresh = Self::start(&self.server, &self.model)?;
+        *self = fresh;
+        Ok(())
+    }
+
     fn chat_messages(&mut self, messages: Vec<serde_json::Value>, max_tokens: usize, timeout: Duration) -> Result<String> {
-        // If the engine has died or another process shares its port, never send it text or credentials.
-        if !matches!(self.child.try_wait(), Ok(None)) {
-            return Err(anyhow!("the writing AI stopped — restart Seda"));
-        }
-        let pids = crate::win::tcp_listener_pids(self.port);
-        if pids.len() != 1 || pids[0] != self.child.id() {
-            return Err(anyhow!("the writing AI port is no longer owned exclusively by Seda — restart Seda"));
-        }
-        let port = self.port;
+        self.ensure_running()?;
         let body = json!({
             "messages": messages,
             "temperature": 0.2,
@@ -587,24 +597,39 @@ impl Llm {
             "cache_prompt": true,
             "chat_template_kwargs": {"enable_thinking": false},
         });
-        let r: serde_json::Value = self
-            .http
-            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-            .bearer_auth(&self.key)
-            .timeout(timeout)
-            .json(&body)
-            .send()?
-            .json()?;
-        // llama-server answers a request it can't take (e.g. longer than its context) with an error object.
-        if let Some(err) = r.get("error").filter(|e| !e.is_null()) {
-            let msg = err["message"].as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
-            return Err(anyhow!("AI engine: {msg}"));
+        let mut last_err = None;
+        for attempt in 0..4 {
+            // Re-verify port ownership before every request so another process can never receive text or credentials.
+            let pids = crate::win::tcp_listener_pids(self.port);
+            if pids.len() != 1 || pids[0] != self.child.id() {
+                return Err(anyhow!("the writing AI port is no longer owned exclusively by Seda — restart Seda"));
+            }
+            let r: serde_json::Value = self
+                .http
+                .post(format!("http://127.0.0.1:{}/v1/chat/completions", self.port))
+                .bearer_auth(&self.key)
+                .timeout(timeout)
+                .json(&body)
+                .send()?
+                .json()?;
+            // llama-server answers a request it can't take (e.g. longer than its context, or briefly
+            // waking from --sleep-idle-seconds) with an error object.
+            if let Some(err) = r.get("error").filter(|e| !e.is_null()) {
+                let msg = err["message"].as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
+                if attempt < 3 && msg.to_lowercase().contains("loading model") {
+                    std::thread::sleep(Duration::from_millis(600));
+                    last_err = Some(msg);
+                    continue;
+                }
+                return Err(anyhow!("AI engine: {msg}"));
+            }
+            if let Some(n) = r["usage"]["prompt_tokens"].as_u64().filter(|n| *n > 2000) {
+                crate::log::log(format!("ai request: {n} prompt tokens"));
+            }
+            let text = r["choices"][0]["message"]["content"].as_str().ok_or_else(|| anyhow!("empty AI reply"))?;
+            return Ok(text.trim().trim_matches('"').trim().to_string());
         }
-        if let Some(n) = r["usage"]["prompt_tokens"].as_u64().filter(|n| *n > 2000) {
-            crate::log::log(format!("ai request: {n} prompt tokens"));
-        }
-        let text = r["choices"][0]["message"]["content"].as_str().ok_or_else(|| anyhow!("empty AI reply"))?;
-        Ok(text.trim().trim_matches('"').trim().to_string())
+        Err(anyhow!("AI engine: {}", last_err.unwrap_or_else(|| "still loading model".into())))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -650,8 +675,8 @@ impl Llm {
         } else {
             format!("<box_context>\n{ctx_clipped}\n</box_context>\n<dictation>\n{raw}\n</dictation>")
         };
-        // The draft is already on screen. Past 14 s (allowing a ~3.5s wake from idle sleep) it stays as typed.
-        self.chat_limited(&system, &user, Duration::from_secs(14))
+        // The draft is already on screen. Past 22 s (allowing a cold wake from idle sleep) it stays as typed.
+        self.chat_limited(&system, &user, Duration::from_secs(22))
     }
 
     pub fn rewrite(&mut self, text: &str, mode: &str) -> Result<String> {

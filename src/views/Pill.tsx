@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
-import { api } from "../lib/api";
+import { api, type PillState } from "../lib/api";
 import { emitLocal, inTauri, on } from "../lib/events";
+import { playCue, type SoundVolume } from "../lib/sound";
 import Logo from "./Logo";
 import "./pill.css";
 
@@ -40,48 +41,15 @@ function runDemo(): () => void {
   return () => timers.forEach(clearTimeout);
 }
 
-type PillState = { state: string; app: string; message: string; shape?: string; click_stop?: boolean };
 const BARS = 16;
-
-let audioCtx: AudioContext | null = null;
-let audioSuspendTimer: number | undefined;
-function blip(freqs: number[], gain = 0.05) {
-  try {
-    audioCtx ??= new AudioContext();
-    if (audioCtx.state === "suspended") {
-      audioCtx.resume().catch(() => {});
-    }
-    clearTimeout(audioSuspendTimer);
-    const t0 = audioCtx.currentTime;
-    freqs.forEach((f, i) => {
-      const o = audioCtx!.createOscillator();
-      const g = audioCtx!.createGain();
-      o.type = "sine";
-      o.frequency.value = f;
-      const t = t0 + i * 0.055;
-      g.gain.setValueAtTime(0, t);
-      g.gain.linearRampToValueAtTime(gain, t + 0.008);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
-      o.connect(g).connect(audioCtx!.destination);
-      o.start(t);
-      o.stop(t + 0.1);
-    });
-    // Suspend the AudioContext right after the tone finishes so WebView2 releases the WASAPI audio
-    // thread and audio-process memory while Seda sits idle.
-    const totalMs = Math.ceil((freqs.length * 0.055 + 0.18) * 1000);
-    audioSuspendTimer = window.setTimeout(() => {
-      audioCtx?.suspend().catch(() => {});
-    }, totalMs);
-  } catch { /* sound is optional */ }
-}
 
 const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
-/** No word while working: the meter and the sweep are the signal. The backend's message wins when present. */
+/** Clear status wording for every phase so you always know whether Seda is listening, transcribing, or done. */
 const LABEL: Record<string, string> = {
   listening: "",
-  transcribing: "",
-  polishing: "",
+  transcribing: "Transcribing…",
+  polishing: "Polishing…",
   done: "Pasted",
   empty: "Nothing heard",
   error: "Couldn't paste",
@@ -99,21 +67,43 @@ export default function Pill() {
   const levels = useRef<number[]>(new Array(BARS).fill(0));
   const [, force] = useState(0);
   const sounds = useRef(true);
+  const volume = useRef<SoundVolume>("medium");
   const phase = useRef(st.state);
 
   useEffect(() => {
-    const syncSounds = () => { api.getSettings().then((s) => { sounds.current = s.sounds; }).catch(() => {}); };
+    const syncSounds = () => {
+      api.getSettings().then((s) => {
+        sounds.current = s.sounds;
+        volume.current = (s.sound_volume as SoundVolume) || "medium";
+      }).catch(() => {});
+    };
     syncSounds();
+    // Sync current backend pill state on mount so a slow cold boot or WebView reload never
+    // leaves the idle circle or an active recording stuck in "hidden".
+    if (inTauri) {
+      api.getPillState().then((cur) => {
+        if (cur && cur.state) {
+          phase.current = cur.state;
+          setSt(cur);
+        }
+      }).catch(() => {});
+    }
     const unSettings = on("settings-changed", syncSounds);
     const un1 = on<PillState>("pill", (s) => {
+      const prev = phase.current;
       phase.current = s.state;
       if (s.state === "listening") {
         levels.current = new Array(BARS).fill(0);
         setSecs(0);
         setLive("");
-        if (sounds.current) blip([740, 1110], 0.04);
-      } else if (s.state === "transcribing" && sounds.current) blip([880, 590], 0.04);
-      else if (s.state === "done" && sounds.current) blip([1320], 0.025);
+        if (sounds.current) void playCue("start", volume.current);
+      } else if (s.state === "transcribing" && sounds.current) {
+        void playCue("stop", volume.current);
+      } else if (s.state === "done" && sounds.current) {
+        void playCue("done", volume.current);
+      } else if ((s.state === "cancelled" || s.state === "empty" || s.state === "error") && prev !== s.state && sounds.current) {
+        void playCue("error", volume.current);
+      }
       setSt(s);
     });
     const unLive = on<string>("live-text", (text) => {
@@ -143,12 +133,14 @@ export default function Pill() {
   const showText = s === "done" || s === "empty" || s === "error" || s === "cancelled";
   const caption = showText
     ? st.message || LABEL[s]
-    : s === "polishing"
-      ? st.message || LABEL.polishing
-      : s === "listening"
-        ? live
-        : "";
-  const showCaption = caption.length > 0 && (showText || s === "polishing" || s === "listening");
+    : s === "transcribing"
+      ? st.message || LABEL.transcribing
+      : s === "polishing"
+        ? st.message || LABEL.polishing
+        : s === "listening"
+          ? live
+          : "";
+  const showCaption = caption.length > 0 && (showText || working || s === "listening");
   const lamp = s === "listening" ? "rec" : working ? "work" : s === "done" ? "ok" : s === "error" || s === "empty" ? "err" : "idle";
 
   // Tail-anchor the caption only when it overflows; a short one sits at the start, unfaded.
@@ -222,7 +214,7 @@ export default function Pill() {
         onClick={stoppable ? stopCapsule : undefined}
         onKeyDown={stoppable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); stopCapsule(); } } : undefined}
       >
-        <span className={`pill-logo ${lamp}`}><Logo size={16} pulse={lamp === "rec" || lamp === "work"} outline={false} /></span>
+        <span className={`pill-logo ${lamp}`}><Logo size={18} pulse={lamp === "rec" || lamp === "work"} outline={false} /></span>
         {showCaption ? (
           <div key="text" ref={textRef} className={`pill-text${over ? " over" : ""}`} dir="auto" title={caption}>
             <span>{caption}</span>
@@ -235,6 +227,7 @@ export default function Pill() {
             {working && <span className="sweep" />}
           </div>
         )}
+        {working && <span className="pill-working-bar" aria-hidden />}
         {s === "listening" && <span className="pill-time">{fmt(secs)}</span>}
         {stoppable && <span className="pill-stop" aria-hidden />}
       </div>

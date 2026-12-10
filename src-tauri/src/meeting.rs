@@ -134,7 +134,9 @@ impl Track {
     }
 
     /// Transcribe finished sentences (up to the last pause), or everything when `all`.
-    fn transcribe(&mut self, core: &Core, language: &str, vocab: &[String], all: bool) -> Vec<Segment> {
+    /// `context_hint` supplies the meeting topic and recent lines so Whisper resolves accents,
+    /// names, and jargon continuously across speakers.
+    fn transcribe(&mut self, core: &Core, language: &str, vocab: &[String], context_hint: &str, all: bool) -> Vec<Segment> {
         let rate = audio::RATE as f32;
         let mut out = Vec::new();
         loop {
@@ -159,12 +161,14 @@ impl Track {
             let chunk: Vec<f32> = self.pending.drain(..cut).collect();
             let start = self.pending_start;
             self.pending_start += cut as f32 / rate;
-            if audio::rms(&chunk) > 0.001 {
-                let text = core.asr.read().as_ref().map(|a| a.transcribe(&chunk, language, vocab));
-                if let Some(Ok(text)) = text {
-                    if !text.trim().is_empty() {
+            // Use peak 50 ms window RMS instead of whole-chunk RMS so a quiet remote speaker's
+            // short remark inside a mostly silent chunk is never dropped before normalization/VAD.
+            if audio::peak_window_rms(&chunk) > 0.0015 {
+                let text = core.asr.read().as_ref().map(|a| a.transcribe_with_context(&chunk, language, vocab, context_hint));
+                if let Some(Ok(res)) = text {
+                    if !res.text.trim().is_empty() {
                         // Corrections you taught Seda while dictating apply here too.
-                        let text = core.store.apply_fixes(&text);
+                        let text = core.store.apply_fixes(&res.text);
                         out.push(Segment { who: self.who.to_string(), start, end: self.pending_start, text });
                     }
                 }
@@ -496,16 +500,31 @@ impl Meeting {
                     _ => new,
                 };
                 // "Them" first, so the echo check can see what they said.
+                let hint = {
+                    let subj = appt_for_lines.lock().subject.clone();
+                    let all = segs.lock();
+                    recent_context_hint(&subj, &all)
+                };
                 for (t, f) in them.iter_mut().zip(fresh) {
                     t.take(f);
-                    let segs = t.transcribe(&core, &language, &vocab, false);
+                    let segs = t.transcribe(&core, &language, &vocab, &hint, false);
                     add(segs, &core);
                 }
                 mic.take(new);
-                let segs = mic.transcribe(&core, &language, &vocab, false);
+                let hint_mic = {
+                    let subj = appt_for_lines.lock().subject.clone();
+                    let all = segs.lock();
+                    recent_context_hint(&subj, &all)
+                };
+                let segs = mic.transcribe(&core, &language, &vocab, &hint_mic, false);
                 add(segs, &core);
             }
             // The last words: stop each recorder and transcribe whatever is left.
+            let final_hint = {
+                let subj = appt_for_lines.lock().subject.clone();
+                let all = segs.lock();
+                recent_context_hint(&subj, &all)
+            };
             let mut speaker_tails: Vec<Vec<f32>> = Vec::with_capacity(them.len());
             for mut t in them.into_iter() {
                 if let Some(Ok(rest)) = t.rec.take().map(|r| r.stop()) {
@@ -514,7 +533,7 @@ impl Meeting {
                 } else {
                     speaker_tails.push(Vec::new());
                 }
-                let segs = t.transcribe(&core, &language, &vocab, true);
+                let segs = t.transcribe(&core, &language, &vocab, &final_hint, true);
                 add(segs, &core);
                 t.finish();
             }
@@ -528,7 +547,7 @@ impl Meeting {
                 None => rest,
             };
             mic.take(rest);
-            let segs = mic.transcribe(&core, &language, &vocab, true);
+            let segs = mic.transcribe(&core, &language, &vocab, &final_hint, true);
             add(segs, &core);
             mic.finish();
         });
@@ -795,6 +814,20 @@ fn merge_vocab(base: &[String], people: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Build a concise rolling topic + recent-speech hint for Whisper's `initial_prompt` during a call.
+fn recent_context_hint(subject: &str, segs: &[Segment]) -> String {
+    let mut parts = Vec::new();
+    let subj = subject.trim();
+    if !subj.is_empty() {
+        parts.push(subj.to_string());
+    }
+    let tail: Vec<&str> = segs.iter().rev().take(3).collect::<Vec<_>>().into_iter().rev().map(|s| s.text.trim()).filter(|t| !t.is_empty()).collect();
+    if !tail.is_empty() {
+        parts.push(tail.join(" "));
+    }
+    parts.join(". ")
 }
 
 /// Mix all active speaker loopback tracks into one mono AEC3 reference aligned to the primary

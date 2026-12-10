@@ -19,8 +19,8 @@ pub struct Asr {
 }
 
 /// Less real speech than this (after the detector) is treated as "nothing said".
-/// Low enough to keep crisp one-word replies ("Yes", "OK", "بله", "Sí").
-const MIN_SPEECH_SECS: f32 = 0.18;
+/// Low enough to keep crisp one-word replies ("Yes", "OK", "بله", "Sí") and quiet call interjections.
+const MIN_SPEECH_SECS: f32 = 0.16;
 
 /// Unconditional Whisper watermark / caption hallucinations on silence or noise (multilingual).
 const HALLUCINATIONS: &[&str] = &[
@@ -45,8 +45,11 @@ const SOFT_HALLUCINATIONS: &[&str] = &[
 const FALLBACK_BELOW: f32 = 0.90;
 /// Below this confidence on other non-English languages, also check English for code-switching.
 const OTHER_FALLBACK_BELOW: f32 = 0.74;
-/// Below this confidence on GPU, run a beam-search rescue pass (helps heavy accents & jargon).
-const BEAM_RESCUE_BELOW: f32 = 0.72;
+/// Below this confidence on GPU, run a beam-search rescue pass (beam_size = 5). Accented speech
+/// and compressed remote meeting voices often score 0.72–0.84 on greedy while mishearing words.
+const BEAM_RESCUE_BELOW: f32 = 0.84;
+/// On CPU-only machines, still rescue very uncertain clips with a lightweight beam_size = 2 pass.
+const CPU_BEAM_RESCUE_BELOW: f32 = 0.68;
 /// Coupled noise filter: allows heavily accented speech (low no_speech + moderate conf) while
 /// still rejecting background noise and silence hallucinations.
 const NO_SPEECH_HARD: f32 = 0.78;
@@ -81,7 +84,7 @@ impl Asr {
     pub fn warmup(&self, language: &str) -> Result<()> {
         let lang = if language.is_empty() { "auto" } else { language };
         let silence = vec![0.0f32; crate::audio::RATE as usize];
-        let _ = self.decode(&silence, lang, &[], false)?;
+        let _ = self.decode(&silence, lang, &[], "", 0)?;
         Ok(())
     }
 
@@ -96,8 +99,8 @@ impl Asr {
         }
         let norm = crate::audio::normalize_for_asr(audio);
         let mut params = WhisperVadParams::new();
-        params.set_threshold(0.45);
-        params.set_min_speech_duration(150);
+        params.set_threshold(0.38);
+        params.set_min_speech_duration(130);
         params.set_min_silence_duration(500);
         let segments: Vec<_> = vad.lock().segments_from_samples(params, &norm).ok()?.collect();
         let len_s = audio.len() as f32 / rate;
@@ -112,8 +115,10 @@ impl Asr {
     fn speech_only(&self, audio: &[f32]) -> Option<Vec<f32>> {
         let Some(vad) = &self.vad else { return Some(audio.to_vec()) };
         let mut params = WhisperVadParams::new();
-        params.set_threshold(0.42);
-        params.set_min_speech_duration(120);
+        // 0.32 keeps soft-spoken accents and compressed VoIP meeting voices without clipping onsets;
+        // real room noise is still filtered by `is_noise` and `is_hallucination`.
+        params.set_threshold(0.32);
+        params.set_min_speech_duration(100);
         let segments: Vec<_> = vad.lock().segments_from_samples(params, audio).ok()?.collect();
         let rate = crate::audio::RATE as f32;
         let speech: f32 = segments.iter().map(|s| (s.end - s.start) / 100.0).sum();
@@ -128,18 +133,26 @@ impl Asr {
         Some(audio[start..end.max(start)].to_vec())
     }
 
+    /// Transcribe audio without extra conversational context.
+    pub fn transcribe(&self, audio: &[f32], language: &str, vocab: &[String]) -> Result<String> {
+        Ok(self.transcribe_with_context(audio, language, vocab, "")?.text)
+    }
+
     /// Every explicit language also tolerates English code-switching: decode in the chosen language
     /// first, and only check English when Whisper looks unsure (or when Persian decoded English
-    /// phonetically in Persian script). On GPU, low-confidence clips get a beam-search rescue pass
-    /// to improve accuracy on heavy accents and unfamiliar names.
-    pub fn transcribe(&self, audio: &[f32], language: &str, vocab: &[String]) -> Result<String> {
+    /// phonetically in Persian script). Uncertain clips get a beam-search rescue pass to improve
+    /// accuracy on accents, distant meeting speakers, and technical terms. `context_hint` supplies
+    /// recent conversation or topic text to prime Whisper's decoder cleanly.
+    pub fn transcribe_with_context(&self, audio: &[f32], language: &str, vocab: &[String], context_hint: &str) -> Result<Transcript> {
         let norm = crate::audio::normalize_for_asr(audio);
-        let Some(trimmed) = self.speech_only(&norm) else { return Ok(String::new()) };
+        let Some(trimmed) = self.speech_only(&norm) else {
+            return Ok(Transcript { text: String::new(), conf: 1.0 });
+        };
         let audio = &trimmed[..];
         let (mut best, best_lang) = if language == "en" || language == "auto" {
-            (self.decode(audio, language, vocab, false)?, language)
+            (self.decode(audio, language, vocab, context_hint, 0)?, language)
         } else if language == "fa" {
-            let first = self.decode(audio, "fa", vocab, false)?;
+            let first = self.decode(audio, "fa", vocab, context_hint, 0)?;
             // A confident decode that is actually Persian skips the second pass.
             // English spoken into the Persian model is confident too, but it is not Persian
             // (یس، فرسی): decode that again as English.
@@ -147,35 +160,38 @@ impl Asr {
             if confident_persian {
                 (first, "fa")
             } else {
-                let en = self.decode(audio, "en", vocab, false)?;
+                let en = self.decode(audio, "en", vocab, context_hint, 0)?;
                 let (picked, switched) = prefer_english_fa(first, en);
                 (picked, if switched { "en" } else { "fa" })
             }
         } else {
-            let first = self.decode(audio, language, vocab, false)?;
+            let first = self.decode(audio, language, vocab, context_hint, 0)?;
             if first.conf >= OTHER_FALLBACK_BELOW && !first.text.trim().is_empty() && !looping(&first.text) {
                 (first, language)
             } else {
-                let en = self.decode(audio, "en", vocab, false)?;
+                let en = self.decode(audio, "en", vocab, context_hint, 0)?;
                 let (picked, switched) = prefer_english_other(language, first, en);
                 (picked, if switched { "en" } else { language })
             }
         };
 
-        // Accent & jargon rescue on GPU: if greedy decode was uncertain or looped on real speech,
-        // retry once with beam search (beam_size = 3) before accepting or dropping.
-        if self.gpu
-            && (best.conf < BEAM_RESCUE_BELOW
-                || looping(&best.text)
-                || (best.text.trim().is_empty() && best.no_speech < 0.65))
+        // Accent & meeting-speaker rescue: when greedy decode is uncertain, empty on real speech,
+        // or looped, retry with beam search (beam_size = 5 on GPU, 2 on CPU).
+        let rescue_threshold = if self.gpu { BEAM_RESCUE_BELOW } else { CPU_BEAM_RESCUE_BELOW };
+        let rescue_beams = if self.gpu { 5 } else { 2 };
+        if best.conf < rescue_threshold
+            || looping(&best.text)
+            || (best.text.trim().is_empty() && best.no_speech < 0.65)
         {
-            if let Ok(beam) = self.decode(audio, best_lang, vocab, true) {
+            if let Ok(beam) = self.decode(audio, best_lang, vocab, context_hint, rescue_beams) {
                 if !beam.text.trim().is_empty()
                     && !looping(&beam.text)
-                    && (best.text.trim().is_empty() || looping(&best.text) || beam.conf > best.conf + 0.02)
+                    && (best.text.trim().is_empty()
+                        || looping(&best.text)
+                        || (beam.conf >= best.conf - 0.01 && beam.no_speech <= best.no_speech + 0.05))
                 {
                     crate::log::log(format!(
-                        "beam rescue ({best_lang}): conf {:.2} -> {:.2}",
+                        "beam-{rescue_beams} rescue ({best_lang}): conf {:.2} -> {:.2}",
                         best.conf, beam.conf
                     ));
                     best = beam;
@@ -185,27 +201,28 @@ impl Asr {
 
         if looping(&best.text) {
             crate::log::log("dropped as noise: decoder looped");
-            return Ok(String::new());
+            return Ok(Transcript { text: String::new(), conf: 0.0 });
         }
         if is_noise(&best) {
             crate::log::log(format!("dropped as noise: conf {:.2}, no_speech {:.2}", best.conf, best.no_speech));
-            return Ok(String::new());
+            return Ok(Transcript { text: String::new(), conf: 0.0 });
         }
-        Ok(best.text)
+        Ok(Transcript { text: best.text, conf: best.conf })
     }
 
     /// Both decodes with their scores, for the self-test.
     pub fn scores(&self, audio: &[f32]) -> Result<[Decoded; 2]> {
-        Ok([self.decode(audio, "fa", &[], false)?, self.decode(audio, "en", &[], false)?])
+        Ok([self.decode(audio, "fa", &[], "", 0)?, self.decode(audio, "en", &[], "", 0)?])
     }
 
     /// One decode: the text, its confidence (mean token probability, 0–1) and Whisper's
-    /// probability that the clip holds no speech at all.
-    fn decode(&self, audio: &[f32], language: &str, vocab: &[String], beam: bool) -> Result<Decoded> {
+    /// probability that the clip holds no speech at all. `beam_size == 0` uses fast greedy decoding.
+    fn decode(&self, audio: &[f32], language: &str, vocab: &[String], context_hint: &str, beam_size: i32) -> Result<Decoded> {
         let _guard = self.decode_lock.lock();
         let secs = audio.len() as f32 / crate::audio::RATE as f32;
-        let strategy = if beam {
-            SamplingStrategy::BeamSearch { beam_size: 3, patience: -1.0 }
+        let strategy = if beam_size > 1 {
+            let patience = if beam_size >= 5 { 1.0 } else { -1.0 };
+            SamplingStrategy::BeamSearch { beam_size, patience }
         } else {
             // Greedy decoding: ~2x faster than beam search with the same text on clear clips.
             SamplingStrategy::Greedy { best_of: 1 }
@@ -231,10 +248,7 @@ impl Asr {
         if lang.is_some() && secs < 25.0 {
             params.set_audio_ctx(((secs * 50.0) as i32 + 250).min(1500));
         }
-        let sep = if language == "fa" || language == "ar" || language == "ur" { "، " } else { ", " };
-        // Whisper silently truncates initial_prompt past 224 tokens; keep the first 40 entries
-        // (user's name + custom terms + learned corrections + attendees).
-        let prompt = vocab.iter().take(40).cloned().collect::<Vec<_>>().join(sep);
+        let prompt = build_initial_prompt(language, vocab, context_hint);
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
@@ -272,11 +286,72 @@ impl Asr {
         let conf = if n == 0 { 0.0 } else { sum / n as f32 };
         let text = parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
         let text = collapse_repeats(&text);
-        if is_hallucination(&text, conf, no_speech) {
+        if is_hallucination(&text, conf, no_speech) || is_prompt_echo(&text, &prompt, conf, no_speech) {
             return Ok(Decoded { text: String::new(), conf: 0.0, no_speech: 1.0 });
         }
         Ok(Decoded { text, conf, no_speech })
     }
+}
+
+/// Build a bounded `initial_prompt` combining personal vocabulary/attendee names with a short tail
+/// of recent conversation or meeting topic so Whisper resolves accents, names, and domain terms
+/// without overflowing its 224-token prompt window.
+pub(crate) fn build_initial_prompt(language: &str, vocab: &[String], context_hint: &str) -> String {
+    let sep = if language == "fa" || language == "ar" || language == "ur" { "، " } else { ", " };
+    let mut vocab_part = String::new();
+    for term in vocab.iter().take(32) {
+        let t = term.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !vocab_part.is_empty() && vocab_part.chars().count() + sep.len() + t.chars().count() > 240 {
+            break;
+        }
+        if !vocab_part.is_empty() {
+            vocab_part.push_str(sep);
+        }
+        vocab_part.push_str(t);
+    }
+
+    let hint_clean: String = context_hint.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hint_tail = if hint_clean.chars().count() > 160 {
+        // Keep complete words at the tail of the recent context.
+        let skipped: String = hint_clean.chars().skip(hint_clean.chars().count() - 160).collect();
+        skipped.split_once(' ').map(|(_, rest)| rest.to_string()).unwrap_or(skipped)
+    } else {
+        hint_clean
+    };
+
+    match (vocab_part.is_empty(), hint_tail.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => vocab_part,
+        (true, false) => hint_tail,
+        (false, false) => format!("{vocab_part}. {hint_tail}"),
+    }
+}
+
+/// Guard against Whisper parroting `initial_prompt` verbatim on faint clicks/noise.
+fn is_prompt_echo(text: &str, prompt: &str, conf: f32, no_speech: f32) -> bool {
+    if prompt.is_empty() || text.trim().is_empty() {
+        return false;
+    }
+    let norm = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric() && c != '\u{200c}')
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    let t_words = norm(text);
+    if t_words.len() < 3 {
+        return false;
+    }
+    let p_words = norm(prompt);
+    if p_words.len() < t_words.len() {
+        return false;
+    }
+    // Check if the decoded text is a contiguous slice of the prompt (most common prompt-bleed mode).
+    let contiguous = p_words.windows(t_words.len()).any(|w| w == t_words.as_slice());
+    contiguous && (no_speech > 0.25 || conf < 0.85 || t_words.len() >= 5)
 }
 
 fn is_noise(d: &Decoded) -> bool {
@@ -498,6 +573,11 @@ fn collapse_phrase_repeats(text: &str) -> String {
     words.join(" ")
 }
 
+pub struct Transcript {
+    pub text: String,
+    pub conf: f32,
+}
+
 pub struct Decoded {
     pub text: String,
     pub conf: f32,
@@ -590,5 +670,23 @@ mod tests {
         assert_eq!(collapse_repeats("no, no, that is fine"), "no, no, that is fine");
         assert_eq!(collapse_repeats("I know, I know"), "I know, I know");
         assert_eq!(collapse_repeats("we should we should we should go"), "we should go");
+    }
+
+    #[test]
+    fn initial_prompt_combines_vocab_and_recent_context_within_budget() {
+        let vocab = vec!["Kubernetes".into(), "Alex".into(), "PostgreSQL".into()];
+        let p = build_initial_prompt("en", &vocab, "We are migrating the staging database before Thursday.");
+        assert_eq!(p, "Kubernetes, Alex, PostgreSQL. We are migrating the staging database before Thursday.");
+        let long_ctx = "word ".repeat(80);
+        let bounded = build_initial_prompt("en", &vocab, &long_ctx);
+        assert!(bounded.chars().count() <= 420, "prompt too long: {}", bounded.chars().count());
+    }
+
+    #[test]
+    fn prompt_echo_guard_rejects_parroted_vocab_without_blocking_real_speech() {
+        let prompt = "Kubernetes, Alex, PostgreSQL, Jira, Node.js. Let's review the release plan.";
+        assert!(is_prompt_echo("Kubernetes, Alex, PostgreSQL, Jira", prompt, 0.72, 0.35));
+        assert!(is_prompt_echo("Kubernetes Alex PostgreSQL Jira Node js", prompt, 0.92, 0.05));
+        assert!(!is_prompt_echo("Alex is deploying Kubernetes today", prompt, 0.80, 0.05));
     }
 }

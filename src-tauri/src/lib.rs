@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use store::Store;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 #[derive(Serialize, Clone, Default)]
 pub struct Status {
@@ -76,14 +76,21 @@ struct ActiveRec {
 }
 
 /// Text transcribed while you were still talking: everything up to sample `done` (16 kHz).
-#[derive(Default)]
 struct LiveText {
     done: usize,
     /// Samples already transcribed and drained from `audio` when `save_audio` is off.
     dropped_samples: usize,
     parts: Vec<String>,
+    /// Lowest Whisper token confidence across live chunks (used to auto-trigger smart polish on accents).
+    min_conf: f32,
     /// The audio taken from the recorder so far (16 kHz). The recorder keeps only what came after.
     audio: Vec<f32>,
+}
+
+impl Default for LiveText {
+    fn default() -> Self {
+        Self { done: 0, dropped_samples: 0, parts: Vec::new(), min_conf: 1.0, audio: Vec::new() }
+    }
 }
 
 struct FixSession {
@@ -106,10 +113,10 @@ struct CallState {
     starting: bool,
 }
 
-/// Pop-up sizes (logical px): listening capsule, capsule with words, idle circle.
-const PILL: (f64, f64) = (148.0, 30.0);
-const PILL_TEXT: (f64, f64) = (420.0, 30.0);
-const PILL_IDLE: (f64, f64) = (48.0, 48.0);
+/// Pop-up sizes (logical px): listening/transcribing capsule, capsule with words, idle circle.
+const PILL: (f64, f64) = (184.0, 36.0);
+const PILL_TEXT: (f64, f64) = (430.0, 36.0);
+const PILL_IDLE: (f64, f64) = (50.0, 50.0);
 
 /// The idle circle is a small square. The status capsule is a wide short bar, so a late clip
 /// can tell them apart and will not turn the capsule into a disc.
@@ -129,6 +136,8 @@ pub struct Core {
     rec: Mutex<Option<ActiveRec>>,
     recording: Arc<AtomicBool>,
     pill_gen: AtomicU64,
+    /// Latest pill state so the pill WebView can sync immediately on cold boot or reload.
+    pill_state: Mutex<PillState>,
     /// This dictation was started from the on-screen circle, so the circle stays put and a second click stops it.
     from_dot: AtomicBool,
     /// Bumps on every paste, so a slow cleanup cannot type over a newer dictation.
@@ -296,6 +305,24 @@ impl Core {
 
     // ---------- pill ----------
 
+    /// Look up the DPI scale factor for a Win32 monitor rectangle from Tauri's monitor list.
+    fn scale_for_bounds(&self, b: win::MonitorBounds, fallback_win: &tauri::WebviewWindow) -> f64 {
+        if let Ok(monitors) = self.app.available_monitors() {
+            for m in monitors {
+                let p = m.position();
+                let s = m.size();
+                if p.x == b.monitor_left
+                    && p.y == b.monitor_top
+                    && s.width as i32 == b.monitor_width()
+                    && s.height as i32 == b.monitor_height()
+                {
+                    return m.scale_factor();
+                }
+            }
+        }
+        fallback_win.scale_factor().unwrap_or(1.0)
+    }
+
     fn pill(&self, state: &'static str, app: &str, message: impl Into<String>) {
         let message = message.into();
         // Never log what was said (the log ends up in "Copy diagnostics"): Seda's own error and
@@ -311,14 +338,14 @@ impl Core {
         // A click on the desktop icon starts the same capsule the shortcut uses.
         // That capsule accepts one more click to stop and paste, because there is no key to release.
         let click_stop = state == "listening" && self.from_dot.load(Ordering::SeqCst);
-        let _ = self.app.emit_to("pill", "pill", PillState { state, app: app.to_string(), message, shape: "pill", click_stop });
-        if let Some(w) = self.app.get_webview_window("pill") {
-            self.present_pill(&w, state, false);
-        }
+        let payload = PillState { state, app: app.to_string(), message, shape: "pill", click_stop };
+        *self.pill_state.lock() = payload.clone();
+        let _ = self.app.emit_to("pill", "pill", payload);
+        self.present_pill_on_main(state, false, generation);
         let linger = match state {
-            "done" => Some(1600),
-            "empty" | "cancelled" => Some(1300),
-            "error" => Some(3500),
+            "done" => Some(1800),
+            "empty" | "cancelled" => Some(1500),
+            "error" => Some(3800),
             _ => None,
         };
         if let Some(ms) = linger {
@@ -335,37 +362,60 @@ impl Core {
 
     /// Back to idle: either the circle (if the user wants one) or nothing at all.
     /// `generation` is the pill update this rest belongs to. A newer update (a click that
-    /// already started dictation) wins, so a late rest cannot cover the listening circle.
+    /// already started dictation) wins, so a late rest cannot cover the listening capsule.
     fn rest_pill(&self, generation: u64) {
         if self.pill_gen.load(Ordering::SeqCst) != generation {
             return;
         }
-        let Some(w) = self.app.get_webview_window("pill") else { return };
         let dot = self.settings.read().idle_dot;
         let state = if dot { "idle" } else { "hidden" };
-        let _ = self.app.emit_to("pill", "pill", PillState { state, app: String::new(), message: String::new(), shape: "dot", click_stop: false });
+        let payload = PillState { state, app: String::new(), message: String::new(), shape: "dot", click_stop: false };
+        *self.pill_state.lock() = payload.clone();
+        let _ = self.app.emit_to("pill", "pill", payload);
         if dot {
-            self.present_pill(&w, "idle", true);
+            self.present_pill_on_main("idle", true, generation);
             return;
         }
         std::thread::sleep(Duration::from_millis(220)); // let the exit animation play
-        if self.pill_gen.load(Ordering::SeqCst) == generation {
-            if let Ok(h) = w.hwnd() {
-                win::hide(h.0 as isize);
+        let app = self.app.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            let core = app.state::<Arc<Core>>().inner().clone();
+            // Checked ON the main thread right next to win::hide so a concurrent `pill("listening")`
+            // dispatched to the main thread can never be hidden by a stale rest.
+            if core.pill_gen.load(Ordering::SeqCst) == generation {
+                if let Some(w) = app.get_webview_window("pill") {
+                    if let Ok(h) = w.hwnd() {
+                        win::hide(h.0 as isize);
+                    }
+                }
             }
-        }
+        });
+    }
+
+    /// Run pill styling, placement, and `HWND_TOPMOST` presentation strictly on the UI thread,
+    /// guarded by `generation` so rapid state changes never race or hide each other.
+    fn present_pill_on_main(&self, state: &'static str, dot: bool, generation: u64) {
+        let app = self.app.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            let core = app.state::<Arc<Core>>().inner().clone();
+            if core.pill_gen.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if let Some(w) = app.get_webview_window("pill") {
+                core.present_pill(&w, state, dot, generation);
+            }
+        });
     }
 
     /// Show the pill window as either the round button (`dot`) or the status capsule.
-    /// The circle accepts clicks and stays where the user dragged it. The capsule lets clicks through.
-    fn present_pill(&self, w: &tauri::WebviewWindow, state: &str, dot: bool) {
+    /// Must run on the main UI thread.
+    fn present_pill(&self, w: &tauri::WebviewWindow, state: &str, dot: bool, generation: u64) {
         let wide = matches!(state, "error" | "empty" | "done" | "polishing");
         let size = if dot { PILL_IDLE } else if wide { PILL_TEXT } else { PILL };
-        let generation = self.pill_gen.load(Ordering::SeqCst);
-        let resized = self.shape_pill(w, size, dot);
+        self.style_pill(w, dot);
         if dot {
             self.place_idle_dot(w);
-        } else if resized || state == "listening" {
+        } else {
             self.place_pill(w, size);
         }
         if let Ok(h) = w.hwnd() {
@@ -374,80 +424,82 @@ impl Core {
             // click can stop and paste. A shortcut capsule stays click-through.
             let click_stop = !dot && state == "listening" && self.from_dot.load(Ordering::SeqCst);
             win::make_overlay(hwnd, !dot && !click_stop);
-            // set_size finishes on the next window message, so the size we asked for may not be
-            // the size on screen yet. Clip to the real window once it is a small square.
-            // No hard window outline. A GDI clip is a jagged edge; the icon's own
-            // anti-aliased corners are what should show, with the desktop in the rest.
             win::clip_icon(hwnd, false, 0, 0);
             win::show_no_activate(hwnd);
         }
         if dot {
-            // A resize can clear the clip and leave the light square frame. Put the disc back
-            // once the new size has landed, and skip it if a newer update already showed the capsule.
+            // A resize can clear DWM attributes and leave a light square frame. Re-apply once the
+            // new size lands, skipping if a newer update already showed the capsule.
             let app = self.app.clone();
             std::thread::spawn(move || {
                 for delay in [50u64, 150] {
                     std::thread::sleep(Duration::from_millis(delay));
-                    let core = app.state::<Arc<Core>>().inner().clone();
-                    if core.pill_gen.load(Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    let Some(win) = app.get_webview_window("pill") else { return };
-                    let Ok(outer) = win.outer_size() else { return };
-                    let width = outer.width as i32;
-                    let height = outer.height as i32;
-                    if !small_square(width, height) {
-                        continue;
-                    }
-                    let Ok(h) = win.hwnd() else { return };
-                    let hwnd = h.0 as isize;
-                    win::round_corners(hwnd, false);
-                    win::clear_dark_corners(hwnd);
-                    win::clip_icon(hwnd, false, 0, 0);
+                    let app_inner = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        let core = app_inner.state::<Arc<Core>>().inner().clone();
+                        if core.pill_gen.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        let Some(win) = app_inner.get_webview_window("pill") else { return };
+                        let Ok(outer) = win.outer_size() else { return };
+                        if !small_square(outer.width as i32, outer.height as i32) {
+                            return;
+                        }
+                        let Ok(h) = win.hwnd() else { return };
+                        let hwnd = h.0 as isize;
+                        win::round_corners(hwnd, false);
+                        win::clear_dark_corners(hwnd);
+                        win::clip_icon(hwnd, false, 0, 0);
+                        win::raise_topmost(hwnd);
+                    });
                 }
             });
         }
     }
 
-    /// The circle's saved spot, or the bottom centre the first time.
+    /// The circle's saved spot (clamped onto a live monitor), or the bottom centre the first time.
     fn place_idle_dot(&self, w: &tauri::WebviewWindow) {
         let (x, y) = {
             let s = self.settings.read();
             (s.dot_x, s.dot_y)
         };
         if let (Some(x), Some(y)) = (x, y) {
-            if self.point_on_screen(x, y) {
-                let _ = w.set_position(PhysicalPosition::new(x, y));
-                return;
+            if let Some((cx, cy, scale)) = self.clamp_dot_to_monitor(x, y) {
+                let px = (PILL_IDLE.0 * scale).round() as i32;
+                let py = (PILL_IDLE.1 * scale).round() as i32;
+                if let Ok(h) = w.hwnd() {
+                    win::place_topmost_overlay(h.0 as isize, cx, cy, px, py);
+                    return;
+                }
             }
         }
         self.place_pill(w, PILL_IDLE);
     }
 
-    fn point_on_screen(&self, x: i32, y: i32) -> bool {
-        let Ok(monitors) = self.app.available_monitors() else { return false };
-        monitors.into_iter().any(|m| {
-            // Full screen, not the work area: the taskbar is a normal place to leave the circle.
-            // 200px of slack keeps a circle that hangs off an edge.
+    /// Find the monitor containing `(x, y)` and clamp the idle circle fully inside it so a
+    /// disconnected or rearranged screen never leaves the circle off-screen.
+    fn clamp_dot_to_monitor(&self, x: i32, y: i32) -> Option<(i32, i32, f64)> {
+        let monitors = self.app.available_monitors().ok()?;
+        for m in monitors {
             let p = m.position();
             let s = m.size();
-            x > p.x - 200 && y > p.y - 200 && x < p.x + s.width as i32 + 200 && y < p.y + s.height as i32 + 200
-        })
+            let left = p.x;
+            let top = p.y;
+            let right = p.x + s.width as i32;
+            let bottom = p.y + s.height as i32;
+            if x >= left - 40 && y >= top - 40 && x <= right + 40 && y <= bottom + 40 {
+                let scale = m.scale_factor();
+                let pw = (PILL_IDLE.0 * scale).round() as i32;
+                let ph = (PILL_IDLE.1 * scale).round() as i32;
+                let (cx, cy) = win::clamp_to_rect(x, y, pw, ph, left, top, right, bottom);
+                return Some((cx, cy, scale));
+            }
+        }
+        None
     }
 
-    /// The pill window is a plain window exactly the size of what it shows (the capsule, or the
-    /// idle icon). The capsule gets native rounded corners. The icon does not, and it leaves
-    /// dark mode, so the corners outside the mark stay clear instead of turning white.
-    /// Returns true when the size changed (the caller then re-centres it).
-    fn shape_pill(&self, w: &tauri::WebviewWindow, (width, height): (f64, f64), dot: bool) -> bool {
-        let changed = w
-            .inner_size()
-            .ok()
-            .zip(w.scale_factor().ok())
-            .is_none_or(|(s, f)| ((s.width as f64 / f) - width).abs() > 1.0);
-        // Always (re)set: it also makes the page fill the window after its frame was removed,
-        // otherwise a light strip of bare window shows around the pill.
-        let _ = w.set_size(tauri::LogicalSize::new(width, height));
+    /// Configure the pill window's background alpha and Windows 11 corner rounding.
+    fn style_pill(&self, w: &tauri::WebviewWindow, dot: bool) {
         // Alpha 0 lets the desktop show through the icon's corners. The capsule stays solid.
         let _ = w.set_background_color(Some(tauri::window::Color(
             if dot { 0 } else { 0x14 },
@@ -462,30 +514,28 @@ impl Core {
                 win::clear_dark_corners(hwnd);
             }
         }
-        changed
     }
 
-    /// Bottom centre of the screen you're typing on: the one holding the active window (where the
-    /// text will be pasted), falling back to the mouse's screen. Sized for that screen's scaling.
+    /// Bottom (or top) centre of the active screen: determined directly via Win32 `MonitorFromWindow`
+    /// with cursor/primary fallback, sized for that monitor's DPI, clamped strictly inside `rcWork`,
+    /// and placed atomically as `HWND_TOPMOST` so mixed-DPI multi-monitor setups never lose it.
     fn place_pill(&self, w: &tauri::WebviewWindow, (lw, lh): (f64, f64)) {
-        let monitor = win::foreground_center()
-            .or_else(|| self.app.cursor_position().ok().map(|p| (p.x as i32, p.y as i32)))
-            .and_then(|(x, y)| self.app.monitor_from_point(x as f64, y as f64).ok().flatten())
-            .or_else(|| self.app.primary_monitor().ok().flatten());
-        let Some(m) = monitor else { return };
-        let size = tauri::PhysicalSize::new((lw * m.scale_factor()).round() as u32, (lh * m.scale_factor()).round() as u32);
-        let area = m.work_area();
-        let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
-        let margin = (28.0 * m.scale_factor()) as i32;
+        let Ok(h) = w.hwnd() else { return };
+        let hwnd = h.0 as isize;
+        let Some(bounds) = win::target_monitor_bounds(hwnd) else { return };
+        let scale = self.scale_for_bounds(bounds, w);
+        let pw = ((lw * scale).round() as i32).min(bounds.work_width().saturating_sub(16)).max(32);
+        let ph = ((lh * scale).round() as i32).min(bounds.work_height().saturating_sub(16)).max(24);
+        let margin = (24.0 * scale).round() as i32;
         let at_top = self.settings.read().pill_position == "top";
-        let y = if at_top {
-            area.position.y + margin
+        let raw_x = bounds.work_left + (bounds.work_width() - pw) / 2;
+        let raw_y = if at_top {
+            bounds.work_top + margin
         } else {
-            area.position.y + area.size.height as i32 - size.height as i32 - margin
+            bounds.work_bottom - ph - margin
         };
-        let _ = w.set_position(PhysicalPosition::new(x, y));
-        let _ = w.set_size(size);
-        let _ = w.set_position(PhysicalPosition::new(x, y)); // again: a DPI change on the move can shift it
+        let (x, y) = win::clamp_to_rect(raw_x, raw_y, pw, ph, bounds.work_left, bounds.work_top, bounds.work_right, bounds.work_bottom);
+        win::place_topmost_overlay(hwnd, x, y, pw, ph);
     }
 
     // ---------- dictation ----------
@@ -586,10 +636,28 @@ impl Core {
     fn spawn_level_meter(self: &Arc<Self>) {
         let me = self.clone();
         std::thread::spawn(move || {
+            let mut ticks = 0u32;
             while me.recording.load(Ordering::SeqCst) {
                 let payload = me.rec.lock().as_ref().map(|r| (r.rec.level(), r.started.elapsed().as_secs_f32()));
                 if let Some((level, secs)) = payload {
                     let _ = me.app.emit_to("pill", "level", serde_json::json!({ "level": level, "secs": secs }));
+                }
+                ticks = ticks.wrapping_add(1);
+                // Every ~1.5 s while recording, gently re-assert HWND_TOPMOST on the UI thread so a
+                // fullscreen app, taskbar, or call bar cannot silently bury the recording capsule.
+                if ticks % 45 == 0 {
+                    let app = me.app.clone();
+                    let _ = me.app.run_on_main_thread(move || {
+                        let core = app.state::<Arc<Core>>().inner().clone();
+                        if !core.recording.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Some(w) = app.get_webview_window("pill") {
+                            if let Ok(h) = w.hwnd() {
+                                win::raise_topmost(h.0 as isize);
+                            }
+                        }
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(33));
             }
@@ -628,13 +696,14 @@ impl Core {
                 let from = l.done;
                 // The speech lock is released before the capsule updates. Finishing still waits:
                 // this loop holds `l` until the chunk is done.
+                let live_hint = l.parts.last().cloned().unwrap_or_default();
                 let step = {
                     let guard = me.asr.read();
                     let Some(asr) = guard.as_ref() else { break };
                     // `cut` counts samples from `from`, the start of this tail.
                     let Some(cut) = asr.pause_cut(&l.audio[from..]) else { continue };
                     let t = Instant::now();
-                    let spoken = asr.transcribe(&l.audio[from..from + cut], &language, &vocab);
+                    let spoken = asr.transcribe_with_context(&l.audio[from..from + cut], &language, &vocab, &live_hint);
                     (cut, t.elapsed(), spoken)
                 };
                 let (cut, took, spoken) = step;
@@ -645,10 +714,11 @@ impl Core {
                 } else {
                     l.done += cut;
                 }
-                if let Ok(text) = spoken {
-                    log::log(format!("live chunk {:.1}s → {} ms", cut as f32 / audio::RATE as f32, took.as_millis()));
-                    if !text.trim().is_empty() {
-                        l.parts.push(text);
+                if let Ok(res) = spoken {
+                    log::log(format!("live chunk {:.1}s → {} ms (conf {:.2})", cut as f32 / audio::RATE as f32, took.as_millis(), res.conf));
+                    if !res.text.trim().is_empty() {
+                        l.min_conf = l.min_conf.min(res.conf);
+                        l.parts.push(res.text);
                         let shown = l.parts.join(" ");
                         drop(l);
                         me.show_live(&shown);
@@ -669,10 +739,18 @@ impl Core {
         }
         log::log(format!("live text {} chars", shown.chars().count()));
         let _ = self.app.emit_to("pill", "live-text", &shown);
-        let Some(w) = self.app.get_webview_window("pill") else { return };
-        if self.shape_pill(&w, PILL_TEXT, false) {
-            self.place_pill(&w, PILL_TEXT);
-        }
+        let generation = self.pill_gen.load(Ordering::SeqCst);
+        let app = self.app.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            let core = app.state::<Arc<Core>>().inner().clone();
+            if !core.recording.load(Ordering::SeqCst) || core.pill_gen.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if let Some(w) = app.get_webview_window("pill") {
+                core.style_pill(&w, false);
+                core.place_pill(&w, PILL_TEXT);
+            }
+        });
     }
 
     fn finish(self: &Arc<Self>) {
@@ -710,22 +788,28 @@ impl Core {
         std::thread::spawn(move || me.process(samples, secs, active.exe, active.title, app_name, Some(active.target), Some(live), context));
     }
 
-    /// Speech → text → learned fixes → spoken snippets. Returns (raw, draft, asr ms).
+    /// Speech → text → learned fixes → spoken snippets. Returns (raw, draft, asr ms, min confidence).
     /// `live` holds text already transcribed during recording; only the rest is transcribed here.
-    fn transcribe_draft(&self, samples: &[f32], live: Option<Arc<Mutex<LiveText>>>) -> Result<(String, String, i64), String> {
+    fn transcribe_draft(&self, samples: &[f32], live: Option<Arc<Mutex<LiveText>>>, context: &str) -> Result<(String, String, i64, f32), String> {
         let s = self.settings.read().clone();
         let vocab = self.vocab();
         let t = Instant::now();
         // Waits here if a live chunk is still being transcribed.
-        let (start, mut parts) = match &live {
+        let (start, mut parts, mut min_conf) = match &live {
             Some(l) => {
                 let l = l.lock();
-                (l.done.min(samples.len()), l.parts.clone())
+                (l.done.min(samples.len()), l.parts.clone(), l.min_conf)
             }
-            None => (0, Vec::new()),
+            None => (0, Vec::new(), 1.0),
         };
-        let tail = match self.asr.read().as_ref().map(|a| a.transcribe(&samples[start..], &s.language, &vocab)) {
-            Some(Ok(t)) => t,
+        let hint = parts.last().map(String::as_str).filter(|p| !p.trim().is_empty()).unwrap_or(context);
+        let tail = match self.asr.read().as_ref().map(|a| a.transcribe_with_context(&samples[start..], &s.language, &vocab, hint)) {
+            Some(Ok(res)) => {
+                if !res.text.trim().is_empty() {
+                    min_conf = min_conf.min(res.conf);
+                }
+                res.text
+            }
             Some(Err(e)) => return Err(e.to_string()),
             None => return Err("Speech model not loaded".into()),
         };
@@ -736,17 +820,17 @@ impl Core {
         }
         let asr_ms = t.elapsed().as_millis() as i64;
         if raw.trim().is_empty() {
-            return Ok((raw, String::new(), asr_ms));
+            return Ok((raw, String::new(), asr_ms, min_conf));
         }
         let fixed = self.store.apply_fixes(&raw);
         let pairs = self.snippet_pairs();
         let refs: Vec<(&str, &str)> = pairs.iter().map(|(say, paste)| (say.as_str(), paste.as_str())).collect();
-        Ok((raw, smart::expand_snippets(&fixed, &refs), asr_ms))
+        Ok((raw, smart::expand_snippets(&fixed, &refs), asr_ms, min_conf))
     }
 
     /// The Engine test: the same speech, snippets, and cleanup as a dictation, without pasting.
     fn transcribe_and_clean(&self, samples: &[f32], style: &str) -> Result<(String, String, i64, i64), String> {
-        let (raw, draft, asr_ms) = self.transcribe_draft(samples, None)?;
+        let (raw, draft, asr_ms, _) = self.transcribe_draft(samples, None, "")?;
         if draft.trim().is_empty() {
             return Ok((raw, String::new(), asr_ms, 0));
         }
@@ -786,7 +870,7 @@ impl Core {
     fn process(self: &Arc<Self>, samples: Vec<f32>, secs: f64, exe: String, title: String, app_name: String, target: Option<isize>, live: Option<Arc<Mutex<LiveText>>>, context: String) {
         let s = self.settings.read().clone();
         let style = if s.app_styles { win::style_for(&exe, &title) } else { "" };
-        let (raw, draft, asr_ms) = match self.transcribe_draft(&samples, live) {
+        let (raw, draft, asr_ms, asr_conf) = match self.transcribe_draft(&samples, live, &context) {
             Ok(r) => r,
             Err(e) => return self.pill("error", &app_name, e),
         };
@@ -794,7 +878,7 @@ impl Core {
             return self.pill("empty", &app_name, "Didn't catch that");
         }
         let quick = finish_sentence(&draft);
-        let polish = s.cleanup && (s.polish == "always" || needs_polish(&draft, style));
+        let polish = s.cleanup && (s.polish == "always" || needs_polish(&draft, style, asr_conf));
         let target_hwnd = target.unwrap_or(0);
         let console = win::is_console(target_hwnd);
         let remote = win::is_remote_desktop(&exe, &title, target_hwnd);
@@ -903,7 +987,7 @@ impl Core {
                 (quick, 0)
             }
         };
-        log::log(format!("dictation {secs:.1}s audio, speech {asr_ms} ms, cleanup {llm_ms} ms, style '{style}'"));
+        log::log(format!("dictation {secs:.1}s audio, speech {asr_ms} ms (conf {asr_conf:.2}), cleanup {llm_ms} ms, style '{style}'"));
 
         let audio_path = if s.save_audio {
             let p = settings::data_dir().join("audio").join(format!("{}.wav", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")));
@@ -990,14 +1074,17 @@ const CORRECTION_CUES: &[&str] = &[
 /// Shown when the writing AI is busy with something long (meeting notes).
 const AI_BUSY: &str = "Seda is writing meeting notes right now. Try again in a minute.";
 
-/// "Smart" polish: the writing AI runs only when it changes something that matters — a
-/// self-correction or filler words, or a long email/ticket that needs layout. Everything else
-/// (most dictations) pastes straight after transcription: the speech model already punctuates,
-/// and skipping the AI makes quick messages paste in about a second.
-fn needs_polish(text: &str, style: &str) -> bool {
+/// Below this Whisper confidence, "smart" polish automatically invokes the writing AI so
+/// accented words or phonetic ASR mishearings get repaired from sentence context.
+const SMART_POLISH_CONF_BELOW: f32 = 0.88;
+
+/// "Smart" polish: the writing AI runs when it changes something that matters — a
+/// self-correction or filler words, a long email/ticket that needs layout, or lower Whisper
+/// confidence (typical of accented speech, tricky homophones, or background noise).
+fn needs_polish(text: &str, style: &str, asr_conf: f32) -> bool {
     let words = text.split_whitespace().count();
     let long_formatted = (style == llm::STYLE_EMAIL || style == llm::STYLE_TICKET) && (words > 30 || text.chars().count() > 160);
-    long_formatted || has_correction_cue(text)
+    asr_conf < SMART_POLISH_CONF_BELOW || long_formatted || has_correction_cue(text)
 }
 
 fn has_correction_cue(text: &str) -> bool {
@@ -1316,6 +1403,27 @@ fn fix_cancel(core: CoreState) {
     core.fix_close(None);
 }
 
+/// Current pill state so the pill WebView syncs immediately after cold boot or reload.
+#[tauri::command]
+fn get_pill_state(core: CoreState) -> PillState {
+    core.pill_state.lock().clone()
+}
+
+/// True when Windows Task Manager / Startup Apps has externally disabled Seda's startup entry.
+#[tauri::command]
+fn autostart_blocked() -> bool {
+    if update::is_store_managed() {
+        return false;
+    }
+    win::is_autostart_blocked_by_windows()
+}
+
+/// Opens Windows Settings → Apps → Startup so Microsoft Store or Windows users can manage startup directly.
+#[tauri::command]
+fn open_startup_settings() {
+    let _ = std::process::Command::new("explorer").arg("ms-settings:startupapps").spawn();
+}
+
 /// Builds run straight from cargo's target folder (it has a `build` dir next to the exe).
 fn is_dev_build() -> bool {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("build").is_dir())).unwrap_or(true)
@@ -1328,8 +1436,22 @@ fn sync_autostart(app: &AppHandle, on: bool) {
     if is_dev_build() || update::is_store_managed() {
         return;
     }
+    if let Ok(exe) = std::env::current_exe() {
+        match win::sync_windows_autostart(&exe, on) {
+            Ok(()) => {
+                log::log(format!("autostart {}: {}", if on { "enabled" } else { "disabled" }, exe.display()));
+                return;
+            }
+            Err(e) => {
+                log::log(format!("direct autostart sync failed ({e}); falling back to plugin"));
+            }
+        }
+    }
     let launcher = app.autolaunch();
-    let _ = if on { launcher.enable() } else { launcher.disable() };
+    let res = if on { launcher.enable() } else { launcher.disable() };
+    if let Err(e) = res {
+        log::log(format!("autostart plugin failed: {e}"));
+    }
 }
 
 // ---------- first-run setup ----------
@@ -1584,24 +1706,37 @@ impl Core {
     /// ended | hidden.
     fn call_card(&self, state: &str, app: &str) {
         let _ = self.app.emit_to("call", "call", serde_json::json!({ "state": state, "app": app }));
-        let Some(w) = self.app.get_webview_window("call") else { return };
-        let Ok(h) = w.hwnd() else { return };
-        if state == "hidden" {
-            return win::hide(h.0 as isize);
-        }
-        let _ = w.set_size(tauri::LogicalSize::new(340.0, 84.0));
-        win::round_corners(h.0 as isize, true);
-        let monitor = win::foreground_center()
-            .and_then(|(x, y)| self.app.monitor_from_point(x as f64, y as f64).ok().flatten())
-            .or_else(|| self.app.primary_monitor().ok().flatten());
-        if let (Some(m), Ok(size)) = (monitor, w.outer_size()) {
-            let area = m.work_area();
-            let margin = (16.0 * m.scale_factor()) as i32;
-            let x = area.position.x + area.size.width as i32 - size.width as i32 - margin;
-            let y = area.position.y + area.size.height as i32 - size.height as i32 - margin;
-            let _ = w.set_position(PhysicalPosition::new(x, y));
-        }
-        win::show_no_activate(h.0 as isize);
+        let hide = state == "hidden";
+        let app_handle = self.app.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            let core = app_handle.state::<Arc<Core>>().inner().clone();
+            let Some(w) = app_handle.get_webview_window("call") else { return };
+            let Ok(h) = w.hwnd() else { return };
+            let hwnd = h.0 as isize;
+            if hide {
+                return win::hide(hwnd);
+            }
+            win::round_corners(hwnd, true);
+            if let Some(bounds) = win::target_monitor_bounds(hwnd) {
+                let scale = core.scale_for_bounds(bounds, &w);
+                let pw = (340.0 * scale).round() as i32;
+                let ph = (84.0 * scale).round() as i32;
+                let margin = (16.0 * scale).round() as i32;
+                let (x, y) = win::clamp_to_rect(
+                    bounds.work_right - pw - margin,
+                    bounds.work_bottom - ph - margin,
+                    pw,
+                    ph,
+                    bounds.work_left,
+                    bounds.work_top,
+                    bounds.work_right,
+                    bounds.work_bottom,
+                );
+                win::place_topmost_overlay(hwnd, x, y, pw, ph);
+            } else {
+                win::show_no_activate(hwnd);
+            }
+        });
     }
 }
 
@@ -2743,6 +2878,7 @@ fn tauri_main() {
             meetings_search, meeting_templates, meeting_set_template, meeting_rebuild, meetings_ask, meetings_ask_log,
             meetings_ask_clear, meeting_copy, meeting_export, meetings_export_all, exports_info, open_exports_folder,
             call_start, call_dismiss, call_hide, call_open, call_apps, local_hotkey, dot_click, dot_nudge, dot_save,
+            get_pill_state, autostart_blocked, open_startup_settings,
             app_version, is_store_build, update_status, update_check, update_install, meeting_resume
         ])
         .setup(|app| {
@@ -2766,6 +2902,13 @@ fn tauri_main() {
                 rec: Mutex::new(None),
                 recording: Arc::new(AtomicBool::new(false)),
                 pill_gen: AtomicU64::new(0),
+                pill_state: Mutex::new(PillState {
+                    state: if settings.idle_dot { "idle" } else { "hidden" },
+                    app: String::new(),
+                    message: String::new(),
+                    shape: "dot",
+                    click_stop: false,
+                }),
                 from_dot: AtomicBool::new(false),
                 paste_seq: AtomicU64::new(0),
             meeting: Mutex::new(None),

@@ -9,11 +9,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::PWSTR;
 
@@ -562,26 +563,201 @@ pub fn friendly_app_name(exe: &str, title: &str) -> String {
     name.to_string()
 }
 
-/// Make an overlay window never take focus and let clicks pass through it.
-/// Turn the pill window into a bare overlay: no title bar or frame (some systems drew a "Seda pill"
-/// caption and a grey box), never takes focus, clicks pass through.
-/// Frameless, never takes focus, not in Alt+Tab. click_through: clicks pass to the window below.
+/// Frameless, never takes focus, always on top, not in Alt+Tab. `click_through`: clicks pass to the window below.
 pub fn make_overlay(hwnd: isize, click_through: bool) {
     unsafe {
         let h = HWND(hwnd as _);
         let style = GetWindowLongPtrW(h, GWL_STYLE);
-        let strip = (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_BORDER.0 | WS_DLGFRAME.0) as isize;
+        let strip = (WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_BORDER.0
+            | WS_DLGFRAME.0
+            | WS_MINIMIZE.0) as isize;
         SetWindowLongPtrW(h, GWL_STYLE, (style & !strip) | WS_POPUP.0 as isize);
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         // Drop TRANSPARENT too, or turning click-through off would leave the old flag in place
         // and the circle could never receive a click.
         let drop = (WS_EX_WINDOWEDGE.0 | WS_EX_CLIENTEDGE.0 | WS_EX_DLGMODALFRAME.0 | WS_EX_TRANSPARENT.0) as isize;
-        let mut flags = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
+        let mut flags = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
         if click_through {
             flags |= WS_EX_TRANSPARENT.0 as isize;
         }
         SetWindowLongPtrW(h, GWL_EXSTYLE, (ex & !drop) | flags);
-        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Physical-pixel geometry of a Windows monitor from `GetMonitorInfoW`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorBounds {
+    pub monitor_left: i32,
+    pub monitor_top: i32,
+    pub monitor_right: i32,
+    pub monitor_bottom: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_right: i32,
+    pub work_bottom: i32,
+}
+
+impl MonitorBounds {
+    pub fn monitor_width(&self) -> i32 {
+        (self.monitor_right - self.monitor_left).max(1)
+    }
+    pub fn monitor_height(&self) -> i32 {
+        (self.monitor_bottom - self.monitor_top).max(1)
+    }
+    pub fn work_width(&self) -> i32 {
+        (self.work_right - self.work_left).max(1)
+    }
+    pub fn work_height(&self) -> i32 {
+        (self.work_bottom - self.work_top).max(1)
+    }
+}
+
+fn is_shell_window_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "ForegroundStaging"
+    )
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut cloaked: u32 = 0;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+fn monitor_bounds_from_handle(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<MonitorBounds> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    if hmon.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let ok = unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() };
+    if !ok || info.rcMonitor.right <= info.rcMonitor.left || info.rcMonitor.bottom <= info.rcMonitor.top {
+        return None;
+    }
+    Some(MonitorBounds {
+        monitor_left: info.rcMonitor.left,
+        monitor_top: info.rcMonitor.top,
+        monitor_right: info.rcMonitor.right,
+        monitor_bottom: info.rcMonitor.bottom,
+        work_left: info.rcWork.left,
+        work_top: info.rcWork.top,
+        work_right: info.rcWork.right,
+        work_bottom: info.rcWork.bottom,
+    })
+}
+
+/// Target monitor for overlays (pill / call card) in exact physical screen coordinates:
+/// 1. Monitor owning the active foreground window (via Win32 `MonitorFromWindow`, which handles
+///    negative multi-monitor coordinates, maximized borders, and mixed DPI accurately) — unless
+///    the foreground window is null, minimized, invisible, cloaked, desktop/taskbar, or `exclude_hwnd`.
+/// 2. Monitor under the mouse cursor (`GetCursorPos` + `MonitorFromPoint`).
+/// 3. Primary monitor fallback.
+pub fn target_monitor_bounds(exclude_hwnd: isize) -> Option<MonitorBounds> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        let usable_fg = !fg.0.is_null()
+            && (fg.0 as isize) != exclude_hwnd
+            && IsWindowVisible(fg).as_bool()
+            && !IsIconic(fg).as_bool()
+            && !is_window_cloaked(fg)
+            && !is_shell_window_class(&window_class(fg.0 as isize));
+        if usable_fg {
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if let Some(b) = monitor_bounds_from_handle(hmon) {
+                return Some(b);
+            }
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if let Some(b) = monitor_bounds_from_handle(hmon) {
+                return Some(b);
+            }
+        }
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        monitor_bounds_from_handle(hmon)
+    }
+}
+
+/// Clamp `(x, y)` so a window of size `(w, h)` stays completely inside `[left..right, top..bottom]`.
+pub fn clamp_to_rect(x: i32, y: i32, w: i32, h: i32, left: i32, top: i32, right: i32, bottom: i32) -> (i32, i32) {
+    let max_x = (right - w).max(left);
+    let max_y = (bottom - h).max(top);
+    (x.clamp(left, max_x), y.clamp(top, max_y))
+}
+
+/// Atomically position, size, and show an overlay as `HWND_TOPMOST` without stealing focus.
+/// Clears any minimized style and re-applies `SetWindowPos` once if a mixed-DPI jump shifted the rect.
+pub fn place_topmost_overlay(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let h = HWND(hwnd as _);
+        let style = GetWindowLongPtrW(h, GWL_STYLE);
+        if (style & WS_MINIMIZE.0 as isize) != 0 {
+            SetWindowLongPtrW(h, GWL_STYLE, style & !(WS_MINIMIZE.0 as isize));
+        }
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, width, height, flags);
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        // When crossing monitors with different DPI scaling, Windows may send WM_DPICHANGED during
+        // the first move and adjust the rect. Verify and re-apply once so coordinates are exact.
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_ok()
+            && (r.left != x || r.top != y || (r.right - r.left) != width || (r.bottom - r.top) != height)
+        {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, width, height, flags);
+        }
+    }
+}
+
+/// Re-assert `HWND_TOPMOST` and visibility without moving, resizing, or stealing focus.
+pub fn raise_topmost(hwnd: isize) {
+    unsafe {
+        let h = HWND(hwnd as _);
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
 }
 
@@ -648,30 +824,106 @@ pub fn clear_dark_corners(hwnd: isize) {
     }
 }
 
-/// Centre of the active window (screen pixels): tells which monitor you're typing on.
-pub fn foreground_center() -> Option<(i32, i32)> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
-    unsafe {
-        let h = GetForegroundWindow();
-        if h.0.is_null() {
-            return None;
-        }
-        let mut r = RECT::default();
-        GetWindowRect(h, &mut r).ok()?;
-        (r.right > r.left).then_some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
-    }
-}
-
 pub fn show_no_activate(hwnd: isize) {
     unsafe {
-        let _ = ShowWindow(HWND(hwnd as _), SW_SHOWNOACTIVATE);
+        let h = HWND(hwnd as _);
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
 }
 
 pub fn hide(hwnd: isize) {
     unsafe {
         let _ = ShowWindow(HWND(hwnd as _), SW_HIDE);
+    }
+}
+
+/// First byte of `Explorer\StartupApproved\Run\<name>`: even (0x02, 0x06) = enabled, odd (0x03, 0x05, 0x07) = disabled by user in Task Manager / Windows Settings.
+pub fn startup_approved_disabled(bytes: &[u8]) -> bool {
+    bytes.first().is_some_and(|&b| (b & 1) == 1)
+}
+
+/// True when Windows Task Manager / Startup Apps has explicitly disabled Seda's HKCU\Run entry.
+pub fn is_autostart_blocked_by_windows() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_BINARY, RegCloseKey, RegGetValueW, RegOpenKeyExW};
+    use windows::core::PCWSTR;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0".encode_utf16().collect();
+    let name: Vec<u16> = "Seda\0".encode_utf16().collect();
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 16];
+        let mut len = buf.len() as u32;
+        let ok = RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && len > 0 && startup_approved_disabled(&buf[..len as usize])
+    }
+}
+
+/// Directly write or remove `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Seda` pointing to
+/// `"{exe}" --hidden`, and clear any disabled flag in `Explorer\StartupApproved\Run\Seda` when enabling
+/// so Windows actually launches Seda after a restart.
+pub fn sync_windows_autostart(exe: &std::path::Path, enable: bool) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+        RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+    let run_subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0".encode_utf16().collect();
+    let approved_subkey: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0".encode_utf16().collect();
+    let name: Vec<u16> = "Seda\0".encode_utf16().collect();
+
+    unsafe {
+        if enable {
+            let mut hkey = Default::default();
+            RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(run_subkey.as_ptr()), Some(0), PCWSTR::null(), Default::default(), KEY_SET_VALUE, None, &mut hkey, None)
+                .ok()
+                .map_err(|e| format!("open Run key: {e}"))?;
+            let cmd = format!("\"{}\" --hidden\0", exe.display());
+            let wide: Vec<u16> = cmd.encode_utf16().collect();
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            let res = RegSetValueExW(hkey, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes))
+                .ok()
+                .map_err(|e| format!("write Run value: {e}"));
+            let _ = RegCloseKey(hkey);
+            res?;
+
+            // Clear any Task Manager disabled state in StartupApproved\Run so Windows honors the Run entry.
+            let mut ahkey = Default::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(approved_subkey.as_ptr()), Some(0), KEY_SET_VALUE, &mut ahkey).is_ok() {
+                let enabled_flag: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                let _ = RegSetValueExW(ahkey, PCWSTR(name.as_ptr()), Some(0), REG_BINARY, Some(&enabled_flag));
+                let _ = RegCloseKey(ahkey);
+            }
+            Ok(())
+        } else {
+            let mut hkey = Default::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(run_subkey.as_ptr()), Some(0), KEY_SET_VALUE, &mut hkey).is_ok() {
+                let _ = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+                let _ = RegCloseKey(hkey);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -735,5 +987,34 @@ mod tests {
         assert!(is_remote_desktop_match("chrome.exe", "Office PC - Chrome Remote Desktop - Google Chrome", "Chrome_WidgetWin_1"));
         assert!(!is_remote_desktop_match("chrome.exe", "Gmail - Google Chrome", "Chrome_WidgetWin_1"));
         assert!(!is_remote_desktop_match("code.exe", "lib.rs - Visual Studio Code", "Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn clamp_keeps_overlay_inside_negative_and_positive_monitors() {
+        // Left monitor with negative X coordinates (-1920..0, 0..1040).
+        assert_eq!(clamp_to_rect(-2100, 1200, 184, 36, -1920, 0, 0, 1040), (-1920, 1004));
+        assert_eq!(clamp_to_rect(-1052, 976, 184, 36, -1920, 0, 0, 1040), (-1052, 976));
+        assert_eq!(clamp_to_rect(50, -30, 184, 36, -1920, 0, 0, 1040), (-184, 0));
+        // Primary monitor (0..2560, 0..1400).
+        assert_eq!(clamp_to_rect(3000, 1500, 430, 36, 0, 0, 2560, 1400), (2130, 1364));
+    }
+
+    #[test]
+    fn shell_window_classes_fall_back_to_cursor_monitor() {
+        assert!(is_shell_window_class("Progman"));
+        assert!(is_shell_window_class("WorkerW"));
+        assert!(is_shell_window_class("Shell_TrayWnd"));
+        assert!(is_shell_window_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_shell_window_class("Chrome_WidgetWin_1"));
+        assert!(!is_shell_window_class("Notepad"));
+    }
+
+    #[test]
+    fn startup_approved_flag_detection() {
+        assert!(!startup_approved_disabled(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!startup_approved_disabled(&[0x06, 0, 0, 0]));
+        assert!(startup_approved_disabled(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(startup_approved_disabled(&[0x07, 0, 0, 0]));
+        assert!(!startup_approved_disabled(&[]));
     }
 }

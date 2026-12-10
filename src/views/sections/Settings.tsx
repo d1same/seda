@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type CallApp, type ExportsInfo, type Settings as S, type Status } from "../../lib/api";
+import { playCue, type SoundVolume } from "../../lib/sound";
 import ShortcutPicker from "../ShortcutPicker";
 import CopyDiagnostics from "../CopyDiagnostics";
 import MicPicker from "../MicPicker";
@@ -156,8 +157,12 @@ const DETECT_HELP: Record<S["meeting_detect"], string> = {
 export default function Settings({ settings, update, status, go, startAdvanced }: { settings: S; update: Update; status: Status; go: (s: SectionId) => void; startAdvanced?: boolean }) {
   const [advanced, setAdvanced] = useState(!!startAdvanced);
   const [isStore, setIsStore] = useState(false);
+  const [startupBlocked, setStartupBlocked] = useState(false);
   useEffect(() => { if (startAdvanced) setAdvanced(true); }, [startAdvanced]);
-  useEffect(() => { api.isStoreBuild().then(setIsStore).catch(() => {}); }, []);
+  useEffect(() => {
+    api.isStoreBuild().then(setIsStore).catch(() => {});
+    api.autostartBlocked().then(setStartupBlocked).catch(() => {});
+  }, []);
 
   return (
     <>
@@ -229,13 +234,56 @@ export default function Settings({ settings, update, status, go, startAdvanced }
       <Row title="Fix selected text" help="Select text anywhere and press this to correct or rewrite it.">
         <ShortcutPicker which="fix" settings={settings} update={update} />
       </Row>
-      <ToggleRow title="Sounds" on={settings.sounds} onChange={(v) => update("sounds", v)} />
+      <ToggleRow title="Sounds" help="Plays distinct chimes when recording starts, stops, finishes, or cancels." on={settings.sounds} onChange={(v) => { update("sounds", v); if (v) void playCue("start", settings.sound_volume ?? "medium"); }} />
+      {settings.sounds && (
+        <Row title="Sound volume" help="Adjust how loud the start, stop, and pasted chimes play.">
+          <Segmented
+            value={settings.sound_volume ?? "medium"}
+            options={[["low", "Soft"], ["medium", "Medium"], ["high", "Loud"]]}
+            onChange={(v) => {
+              update("sound_volume", v);
+              void playCue("start", v as SoundVolume);
+            }}
+          />
+          <button type="button" className="btn small" onClick={() => void playCue("start", settings.sound_volume ?? "medium")}>Test</button>
+        </Row>
+      )}
       {isStore ? (
-        <Row title="Start with Windows" help="Managed by Windows for Microsoft Store apps (Settings → Apps → Startup).">
-          <span className="faint" style={{ fontSize: 13 }}>Windows Startup Apps</span>
+        <Row title="Start with Windows" help="Microsoft Store apps require enabling Seda once in Windows Startup Apps so it opens automatically after a restart.">
+          <button type="button" className="btn small" onClick={() => { api.openStartupSettings().catch(() => {}); }}>Open Windows Startup Apps</button>
         </Row>
       ) : (
-        <ToggleRow title="Start with Windows" help="Opens quietly in the tray so your shortcut always works." on={settings.autostart} onChange={(v) => update("autostart", v)} />
+        <Row
+          title="Start with Windows"
+          help={
+            startupBlocked && settings.autostart
+              ? "Windows Task Manager currently has Seda disabled at startup. Click Fix startup to re-enable it."
+              : "Opens quietly in the tray after you restart so your shortcut always works."
+          }
+        >
+          <button
+            className={`switch ${settings.autostart ? "on" : ""}`}
+            role="switch"
+            aria-checked={settings.autostart}
+            onClick={() => {
+              const next = !settings.autostart;
+              update("autostart", next);
+              if (next) setStartupBlocked(false);
+            }}
+          />
+          {startupBlocked && settings.autostart && (
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => {
+                update("autostart", true);
+                setStartupBlocked(false);
+              }}
+            >
+              Fix startup
+            </button>
+          )}
+        </Row>
       )}
       <VersionRow />
 
