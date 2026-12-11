@@ -4,15 +4,19 @@ import { inTauri, on } from "./events";
 
 export function useSettings() {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
   useEffect(() => {
     api.getSettings().then(setSettings);
     return on("settings-changed", () => api.getSettings().then(setSettings));
   }, []);
-  // Send only the changed field; the backend merges it and returns the full, current settings.
-  // (Sending a whole stale copy once wiped out model paths that setup had just filled in.)
+  // Serialize updates through a promise queue so multi-field changes (like Writing AI Off -> Always
+  // updating both `cleanup` and `polish`) never race or flash stale state.
   const update = useCallback(<K extends keyof Settings>(key: K, value: Settings[K]) => {
     setSettings((prev) => (prev ? { ...prev, [key]: value } : prev));
-    api.updateSetting(key, value).then(setSettings).catch(() => api.getSettings().then(setSettings));
+    queue.current = queue.current
+      .then(() => api.updateSetting(key, value))
+      .then((next) => setSettings(next as Settings))
+      .catch(() => api.getSettings().then(setSettings));
   }, []);
   return { settings, update };
 }

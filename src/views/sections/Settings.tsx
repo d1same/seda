@@ -76,14 +76,16 @@ function VersionRow() {
 /** Saved when you leave the field (not on every key). */
 export function NameField({ settings, update, autoFocus }: { settings: S; update: Update; autoFocus?: boolean }) {
   const [v, setV] = useState(settings.user_name);
-  const save = () => { if (v.trim() !== settings.user_name) update("user_name", v.trim()); };
-  return <input className="field" style={{ width: 240 }} dir="auto" placeholder="e.g. Alex" value={v} autoFocus={autoFocus} onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === "Enter" && save()} />;
+  useEffect(() => { setV(settings.user_name); }, [settings.user_name]);
+  const save = () => { const next = v.trim(); if (next !== settings.user_name) update("user_name", next); };
+  return <input className="field" style={{ width: 240 }} dir="auto" placeholder="e.g. Alex" value={v} autoFocus={autoFocus} onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />;
 }
 
 function EmailField({ settings, update }: { settings: S; update: Update }) {
   const [v, setV] = useState(settings.email);
+  useEffect(() => { setV(settings.email); }, [settings.email]);
   const save = () => { const next = v.trim(); if (next !== settings.email) update("email", next); };
-  return <input className="field" style={{ width: 240 }} dir="auto" placeholder="you@company.com" value={v} onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === "Enter" && (e.currentTarget.blur())} />;
+  return <input className="field" style={{ width: 240 }} dir="auto" placeholder="you@company.com" value={v} onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />;
 }
 
 function SnippetEditor({ settings, update }: { settings: S; update: Update }) {
@@ -158,10 +160,22 @@ export default function Settings({ settings, update, status, go, startAdvanced }
   const [advanced, setAdvanced] = useState(!!startAdvanced);
   const [isStore, setIsStore] = useState(false);
   const [startupBlocked, setStartupBlocked] = useState(false);
+  const [storeStartup, setStoreStartup] = useState<"enabled" | "disabled" | "disabled_by_user" | "unavailable">("unavailable");
   useEffect(() => { if (startAdvanced) setAdvanced(true); }, [startAdvanced]);
   useEffect(() => {
-    api.isStoreBuild().then(setIsStore).catch(() => {});
-    api.autostartBlocked().then(setStartupBlocked).catch(() => {});
+    const syncStartup = () => {
+      api.isStoreBuild().then((store) => {
+        setIsStore(store);
+        if (store) {
+          api.startupState().then(setStoreStartup).catch(() => {});
+        } else {
+          api.autostartBlocked().then(setStartupBlocked).catch(() => {});
+        }
+      }).catch(() => {});
+    };
+    syncStartup();
+    window.addEventListener("focus", syncStartup);
+    return () => window.removeEventListener("focus", syncStartup);
   }, []);
 
   return (
@@ -194,7 +208,7 @@ export default function Settings({ settings, update, status, go, startAdvanced }
         title="Writing AI"
         help={
           !settings.cleanup ? "Off: pastes speech as heard. Fastest."
-          : settings.polish === "always" ? "Polishes every dictation in place right after pasting."
+          : settings.polish === "always" ? "Polishes every dictation before pasting."
           : "Polishes only when you correct yourself, hesitate, or dictate a long email."
         }
       >
@@ -249,8 +263,34 @@ export default function Settings({ settings, update, status, go, startAdvanced }
         </Row>
       )}
       {isStore ? (
-        <Row title="Start with Windows" help="Microsoft Store apps require enabling Seda once in Windows Startup Apps so it opens automatically after a restart.">
-          <button type="button" className="btn small" onClick={() => { api.openStartupSettings().catch(() => {}); }}>Open Windows Startup Apps</button>
+        <Row
+          title="Start with Windows"
+          help={
+            storeStartup === "disabled_by_user"
+              ? "Currently turned off in Windows Startup Apps. Click Open Windows Startup Apps to re-enable Seda there."
+              : storeStartup === "unavailable"
+                ? "Enable Seda in Windows Startup Apps so it opens quietly in the tray after a restart."
+                : "Opens quietly in the tray after you restart so your shortcut always works."
+          }
+        >
+          {storeStartup !== "unavailable" && (
+            <button
+              className={`switch ${storeStartup === "enabled" ? "on" : ""}`}
+              role="switch"
+              aria-checked={storeStartup === "enabled"}
+              onClick={() => {
+                if (storeStartup === "disabled_by_user") {
+                  api.openStartupSettings().catch(() => {});
+                  return;
+                }
+                const next = storeStartup !== "enabled";
+                api.setStoreStartup(next).then(setStoreStartup).catch(() => {});
+              }}
+            />
+          )}
+          {(storeStartup === "disabled_by_user" || storeStartup === "unavailable") && (
+            <button type="button" className="btn small" onClick={() => { api.openStartupSettings().catch(() => {}); }}>Open Windows Startup Apps</button>
+          )}
         </Row>
       ) : (
         <Row

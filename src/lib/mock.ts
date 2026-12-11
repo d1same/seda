@@ -192,11 +192,16 @@ export function mockInvoke(cmd: string, args: any): any {
       { id: "dialpad", name: "Dialpad", installed: false },
       { id: "discord", name: "Discord", installed: true },
     ];
-    case "app_version": return "0.4.20";
+    case "app_version": return "0.4.21";
     case "is_store_build": return true;
     case "get_pill_state": return { state: settings.idle_dot ? "idle" : "hidden", app: "", message: "", shape: "dot", click_stop: false };
     case "autostart_blocked": return false;
     case "open_startup_settings": return;
+    case "startup_state": return settings.autostart ? "enabled" : "disabled";
+    case "set_store_startup": {
+      settings = { ...settings, autostart: !!args?.enable };
+      return settings.autostart ? "enabled" : "disabled";
+    }
     case "update_status": case "update_check": return null;
     case "update_install": return;
     case "call_start": case "call_dismiss": case "call_hide": case "call_open": return;

@@ -872,6 +872,67 @@ pub fn sync_windows_autostart(exe: &std::path::Path, enable: bool) -> Result<(),
     }
 }
 
+/// Map a WinRT `StartupTaskState` to a simple UI string.
+fn startup_task_state_str(state: windows::ApplicationModel::StartupTaskState) -> &'static str {
+    use windows::ApplicationModel::StartupTaskState;
+    match state {
+        StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy => "enabled",
+        StartupTaskState::Disabled => "disabled",
+        StartupTaskState::DisabledByUser | StartupTaskState::DisabledByPolicy => "disabled_by_user",
+        _ => "unavailable",
+    }
+}
+
+/// Live state of the MSIX `SedaStartup` task via the official WinRT StartupTask API.
+/// Returns `"enabled"`, `"disabled"`, `"disabled_by_user"`, or `"unavailable"` (non-MSIX).
+pub fn store_startup_state() -> String {
+    use windows::ApplicationModel::StartupTask;
+    use windows::core::HSTRING;
+    let Ok(op) = StartupTask::GetAsync(&HSTRING::from("SedaStartup")) else {
+        return "unavailable".into();
+    };
+    let Ok(task) = op.get() else {
+        return "unavailable".into();
+    };
+    let Ok(state) = task.State() else {
+        return "unavailable".into();
+    };
+    startup_task_state_str(state).into()
+}
+
+/// Enable or disable the MSIX `SedaStartup` task directly in-app via WinRT `StartupTask`.
+pub fn set_store_startup(enable: bool) -> Result<String, String> {
+    use windows::ApplicationModel::StartupTask;
+    use windows::core::HSTRING;
+    let task = StartupTask::GetAsync(&HSTRING::from("SedaStartup"))
+        .map_err(|e| format!("Startup task unavailable: {e}"))?
+        .get()
+        .map_err(|e| format!("Could not query Windows startup task: {e}"))?;
+    if enable {
+        let state = task
+            .RequestEnableAsync()
+            .map_err(|e| format!("Could not request Windows startup: {e}"))?
+            .get()
+            .map_err(|e| format!("Windows startup request failed: {e}"))?;
+        Ok(startup_task_state_str(state).into())
+    } else {
+        task.Disable().map_err(|e| format!("Could not disable Windows startup: {e}"))?;
+        let state = task.State().map_err(|e| format!("Could not read Windows startup state: {e}"))?;
+        Ok(startup_task_state_str(state).into())
+    }
+}
+
+/// True when this MSIX process was launched automatically on Windows login by `windows.startupTask`,
+/// which cannot pass CLI flags like `--hidden`. Lets Store builds start quietly in the tray.
+pub fn launched_by_startup_task() -> bool {
+    use windows::ApplicationModel::Activation::ActivationKind;
+    use windows::ApplicationModel::AppInstance;
+    let Ok(args) = AppInstance::GetActivatedEventArgs() else {
+        return false;
+    };
+    matches!(args.Kind(), Ok(ActivationKind::StartupTask))
+}
+
 /// All processes listening on loopback/wildcard:`port` (IPv4). Seda only talks to its writing AI
 /// when the sole listener on `port` is the exact child process it started.
 pub fn tcp_listener_pids(port: u16) -> Vec<u32> {

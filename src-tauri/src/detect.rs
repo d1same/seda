@@ -3,10 +3,14 @@
 //! An app whose stop time is 0 is using the mic right now. If that app is a call app, a call
 //! has probably started.
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_QWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
@@ -75,18 +79,20 @@ const STORE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAcc
 /// Visible browser window title fragments that indicate a live call/meeting rather than voice search
 /// or AI chat (ChatGPT Voice, Duolingo, Loom, etc.).
 const BROWSER_CALL_CUES: &[&str] = &[
-    "meet - ", "google meet", "meet.google", "microsoft teams", "| teams", " - teams",
+    "meet - ", "meet.", "google meet", "meet.google", "microsoft teams", "| teams", " - teams",
     "zoom", "webex", "huddle", "discord", "whereby", "jitsi", "amazon chime", "chime",
     "ringcentral", "dialpad", "goto meeting", "gotomeeting", "8x8", "vonage", "aircall",
-    "nextiva", "bluejeans", "riverside", "gather", "around", "tuple", "facetime", "skype",
-    "slack", "bigbluebutton", "daily.co", "livestorm", "zoho meeting", "google voice",
+    "nextiva", "3cx", "web client", "bluejeans", "riverside", "gather", "around", "tuple",
+    "facetime", "skype", "slack", "whatsapp", "telegram", "messenger",
+    "bigbluebutton", "daily.co", "livestorm", "zoho meeting", "google voice",
     "openphone", "genesys", "talkdesk", "webinar", "video call", "voice call",
     "conference", "meeting", "in a call", "on a call", "call with",
 ];
 
-/// Remember when a browser call tab was last seen so switching tabs right after joining doesn't
-/// drop the call banner while the browser is still actively using the microphone.
-static LAST_BROWSER_CALL: Mutex<Option<Instant>> = Mutex::new(None);
+/// True while a browser call has been confirmed on the current continuous browser-mic session.
+/// Staying true until the browser actually releases the mic means switching to Gmail/Docs/Jira
+/// tabs mid-call never kills automatic recording after 30 seconds.
+static BROWSER_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Short-lived cache of running process basenames & paths (5 s) so active calls don't re-open
 /// every running Windows process handle on every poll tick.
 static LIVE_PROCS: Mutex<Option<(Instant, HashSet<String>, Vec<String>)>> = Mutex::new(None);
@@ -276,12 +282,86 @@ fn is_self(key: &str) -> bool {
     key.ends_with("#seda.exe") || key.starts_with("disame.seda_")
 }
 
+fn is_webview_key(key: &str) -> bool {
+    key.rsplit_once('#').is_some_and(|(_, exe)| exe == "msedgewebview2.exe")
+}
+
+/// Pure ancestor walker: given `(pid -> (parent_pid, exe_lower))` and Seda's own PID, returns the
+/// lowercased ancestor `.exe` names of every non-Seda `msedgewebview2.exe` process.
+/// New Microsoft Teams, RingCentral, Slack, and other WebView2 apps often capture audio inside
+/// their child `msedgewebview2.exe`, which Windows logs under `NonPackaged\...#msedgewebview2.exe`.
+fn webview_parent_exes_from_map(procs: &HashMap<u32, (u32, String)>, self_pid: u32) -> HashSet<String> {
+    let mut parents = HashSet::new();
+    for (&pid, (ppid, exe)) in procs {
+        if exe != "msedgewebview2.exe" {
+            continue;
+        }
+        let mut cur = *ppid;
+        let mut chain = Vec::new();
+        let mut owned_by_self = false;
+        for _ in 0..5 {
+            if cur == 0 || cur == pid {
+                break;
+            }
+            if cur == self_pid {
+                owned_by_self = true;
+                break;
+            }
+            let Some((next_ppid, pexe)) = procs.get(&cur) else { break };
+            if pexe == "seda.exe" {
+                owned_by_self = true;
+                break;
+            }
+            if pexe != "msedgewebview2.exe" {
+                chain.push(pexe.clone());
+            }
+            if *next_ppid == cur {
+                break;
+            }
+            cur = *next_ppid;
+        }
+        if !owned_by_self {
+            parents.extend(chain);
+        }
+    }
+    parents
+}
+
+/// Snapshot process parent relationships via ToolHelp32 to attribute `msedgewebview2.exe` mic use
+/// to the real host call app (e.g. `ms-teams.exe`, `zoom.exe`, `ringcentral.exe`, `3cxdesktopapp.exe`).
+fn webview_call_parents() -> HashSet<String> {
+    let mut procs: HashMap<u32, (u32, String)> = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return HashSet::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                procs.insert(entry.th32ProcessID, (entry.th32ParentProcessID, exe));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    webview_parent_exes_from_map(&procs, std::process::id())
+}
+
 /// Test mode only: pretend this app (an id from APPS) is on a call.
 pub static TEST_ACTIVE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 /// Call apps using the microphone right now (Seda itself never counts).
-/// Verifies a live process to filter crashed-app ghosts, and checks visible browser window titles
-/// so voice search / AI voice tabs (ChatGPT, Duolingo, Loom) do not trigger false meeting popups.
+/// Verifies a live process to filter crashed-app ghosts, attributes WebView2 (`msedgewebview2.exe`)
+/// audio sessions back to their host call app (such as New Microsoft Teams), and checks visible
+/// browser window titles so voice search / AI voice tabs do not trigger false meeting popups while
+/// keeping confirmed browser calls active across tab switches.
 pub fn active() -> Vec<&'static CallApp> {
     let users: Vec<String> = mic_users()
         .into_iter()
@@ -289,9 +369,11 @@ pub fn active() -> Vec<&'static CallApp> {
         .map(|(k, _)| k)
         .collect();
     let test = TEST_ACTIVE.lock().clone();
+    let webview_mic = users.iter().any(|k| is_webview_key(k));
+    let wv_parents = if webview_mic { webview_call_parents() } else { HashSet::new() };
     // Only enumerate live processes when an actual call-app key is active in ConsentStore, so
     // non-call mic apps (games, OBS, audio editors) incur zero process-enumeration overhead.
-    let any_call_candidate = users.iter().any(|k| APPS.iter().any(|a| matches(a, k)));
+    let any_call_candidate = users.iter().any(|k| APPS.iter().any(|a| matches(a, k))) || !wv_parents.is_empty();
     let live = if any_call_candidate {
         running_processes()
     } else {
@@ -307,32 +389,24 @@ pub fn active() -> Vec<&'static CallApp> {
             if test.as_deref() == Some(a.id) {
                 return true;
             }
-            let Some(k) = users.iter().find(|k| matches(a, k) && is_alive(a, k, &live)) else {
+            let direct = users.iter().any(|k| matches(a, k) && is_alive(a, k, &live));
+            let via_webview = !wv_parents.is_empty() && a.exes.iter().any(|exe| wv_parents.contains(*exe));
+            if !direct && !via_webview {
                 return false;
-            };
-            let _ = k;
-            if a.id == "browser" {
+            }
+            if a.id == "browser" && direct {
                 browser_mic = true;
                 if browser_window_in_call(a.exes) {
-                    if let Ok(mut last) = LAST_BROWSER_CALL.lock() {
-                        *last = Some(Instant::now());
-                    }
+                    BROWSER_CALL_ACTIVE.store(true, Ordering::SeqCst);
                     return true;
                 }
-                if let Ok(last) = LAST_BROWSER_CALL.lock() {
-                    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
-                        return true;
-                    }
-                }
-                return false;
+                return BROWSER_CALL_ACTIVE.load(Ordering::SeqCst);
             }
             true
         })
         .collect();
     if !browser_mic {
-        if let Ok(mut last) = LAST_BROWSER_CALL.lock() {
-            *last = None;
-        }
+        BROWSER_CALL_ACTIVE.store(false, Ordering::SeqCst);
     }
     out
 }
@@ -361,9 +435,10 @@ pub struct AppInfo {
     installed: bool,
 }
 
-/// The call apps, and whether each is on this PC (installed, or seen using the mic before).
+/// The call apps, and whether each is on this PC (installed, running, or seen using the mic before).
 pub fn apps() -> Vec<AppInfo> {
     let seen: Vec<String> = mic_users().into_iter().map(|(k, _)| k).collect();
+    let live = running_processes();
     let expand = |p: &str| {
         let mut s = p.to_string();
         for var in ["LOCALAPPDATA", "APPDATA", "PROGRAMFILES(X86)", "PROGRAMFILES"] {
@@ -372,10 +447,34 @@ pub fn apps() -> Vec<AppInfo> {
         s
     };
     APPS.iter()
-        .map(|a| AppInfo {
-            id: a.id,
-            name: a.name,
-            installed: seen.iter().any(|k| matches(a, k)) || a.paths.iter().any(|p| std::path::Path::new(&expand(p)).exists()),
+        .map(|a| {
+            let running = live.as_ref().is_some_and(|(exes, _)| a.exes.iter().any(|e| exes.contains(*e)));
+            AppInfo {
+                id: a.id,
+                name: a.name,
+                installed: running || seen.iter().any(|k| matches(a, k)) || a.paths.iter().any(|p| std::path::Path::new(&expand(p)).exists()),
+            }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webview_parent_attribution_maps_teams_and_skips_seda() {
+        let mut procs = HashMap::new();
+        procs.insert(100, (1, "explorer.exe".into()));
+        procs.insert(200, (100, "ms-teams.exe".into()));
+        procs.insert(201, (200, "msedgewebview2.exe".into()));
+        procs.insert(202, (201, "msedgewebview2.exe".into()));
+        procs.insert(300, (100, "seda.exe".into()));
+        procs.insert(301, (300, "msedgewebview2.exe".into()));
+        let parents = webview_parent_exes_from_map(&procs, 300);
+        assert!(parents.contains("ms-teams.exe"));
+        assert!(!parents.contains("seda.exe"));
+        assert!(is_webview_key("c:#program files (x86)#microsoft#edgewebview#application#151#msedgewebview2.exe"));
+        assert!(!is_webview_key("c:#program files#google#chrome#application#chrome.exe"));
+    }
 }

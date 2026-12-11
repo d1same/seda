@@ -1056,8 +1056,8 @@ impl Core {
                 Some(l) => l.rewrite(&original, &mode).map_err(|e| e.to_string()),
                 None => Err(match me.status.lock().llm.as_str() {
                     "loading" => "The text AI is still starting — try again in a moment.".to_string(),
-                    "off" => "The text AI is turned off in Settings → Writing.".to_string(),
-                    _ => "The text AI isn't running. Check Settings → Engine.".to_string(),
+                    "off" => "Writing AI is turned off in Settings → Writing AI.".to_string(),
+                    _ => "Writing AI isn't running. Check Settings → Advanced → Engine.".to_string(),
                 }),
             };
             let payload = match result {
@@ -1201,12 +1201,13 @@ fn apply_settings(core: &CoreState, mut settings: Settings) -> Result<(), String
             None => settings.onboarded = false, // setup downloads it, with this language preselected
         }
     }
-    let (reload_asr, reload_llm, idle_changed) = {
+    let (reload_asr, reload_llm, idle_changed, call_detect_changed) = {
         let old = core.settings.read();
         (
             old.whisper_model != settings.whisper_model,
             old.llm_model != settings.llm_model || old.llm_server != settings.llm_server || old.cleanup != settings.cleanup,
             old.idle_dot != settings.idle_dot || old.pill_position != settings.pill_position,
+            old.meeting_detect != settings.meeting_detect || old.meeting_apps != settings.meeting_apps,
         )
     };
     settings.save().map_err(|e| e.to_string())?;
@@ -1214,6 +1215,20 @@ fn apply_settings(core: &CoreState, mut settings: Settings) -> Result<(), String
     sync_autostart(&core.app, settings.autostart);
     *core.settings.write() = settings;
     let _ = core.app.emit("settings-changed", ());
+    if call_detect_changed {
+        // Switching "When a call starts" (e.g. Ask -> Record automatically, or -> Off) or
+        // toggling call apps must take effect immediately even if a call is already active.
+        let hide_card = {
+            let mut c = core.call.lock();
+            c.dismissed.clear();
+            c.asking.take().is_some()
+        };
+        if hide_card || core.settings.read().meeting_detect == "off" {
+            core.call_card("hidden", "");
+        }
+        let c = core.inner().clone();
+        std::thread::spawn(move || watch_calls_once(&c));
+    }
     if reload_asr {
         core.load_asr();
     }
@@ -1460,6 +1475,27 @@ fn open_startup_settings() {
     let _ = std::process::Command::new("explorer").arg("ms-settings:startupapps").spawn();
 }
 
+/// Live Microsoft Store StartupTask state ("enabled" | "disabled" | "disabled_by_user" | "unavailable").
+#[tauri::command]
+fn startup_state() -> String {
+    if !update::is_store_managed() {
+        return "unavailable".into();
+    }
+    win::store_startup_state()
+}
+
+/// Toggle the Microsoft Store StartupTask ("SedaStartup") directly in-app via WinRT.
+#[tauri::command]
+fn set_store_startup(window: tauri::WebviewWindow, enable: bool) -> Result<String, String> {
+    only(&window, "main")?;
+    if !update::is_store_managed() {
+        return Err("Only available in Microsoft Store builds".into());
+    }
+    let state = win::set_store_startup(enable)?;
+    log::log(format!("store startup set({enable}) -> {state}"));
+    Ok(state)
+}
+
 /// Builds run straight from cargo's target folder (it has a `build` dir next to the exe).
 fn is_dev_build() -> bool {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("build").is_dir())).unwrap_or(true)
@@ -1637,15 +1673,18 @@ fn diagnostics(core: CoreState, window: tauri::WebviewWindow) -> Result<String, 
         .unwrap_or_default();
     let report = format!(
         "Seda {} diagnostics\nexe: {}\ngpu: {} (vram {:.1} GB, integrated {}) · ram {:.0} GB · monitors: {}\n\
-         speech: {} on {} {}\nwriting AI: {} {}\nbindings: dictate {:?} / fix {:?} · mode {} · language {} · cleanup {}\n\
-         models: {} | {} | {}\nonboarded: {}\n--- log ---\n{}",
+         speech: {} on {} {}\nwriting AI: {} {}\nbindings: dictate {:?} / fix {:?} · mode {} · language {} · cleanup {} · polish {}\n\
+         calls: detect {} ({} apps) · keep_audio {} · sounds {} ({})\n\
+         models: {} | {} | {}\nonboarded: {}\n--- calls ---\n{}\n--- log ---\n{}",
         env!("CARGO_PKG_VERSION"),
         std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         hw.gpu, hw.vram_gb, hw.integrated, hw.ram_gb, monitors,
         status.asr, gpu, status.asr_error.unwrap_or_default(),
         status.llm, status.llm_error.unwrap_or_default(),
-        s.dictate_binding, s.fix_binding, s.dictate_mode, s.language, s.cleanup,
+        s.dictate_binding, s.fix_binding, s.dictate_mode, s.language, s.cleanup, s.polish,
+        s.meeting_detect, s.meeting_apps.len(), s.keep_meeting_audio, s.sounds, s.sound_volume,
         s.whisper_model, s.llm_server, s.llm_model, s.onboarded,
+        detect::report(),
         tail.join("\n")
     );
     // Shared with whoever helps: hide the Windows user name in paths (C:\Users\<name>\… → ~\…).
@@ -1845,6 +1884,11 @@ fn watch_calls_once(core: &Arc<Core>) {
     let Some(app) = active.iter().find(|a| !c.dismissed.contains(&a.id)) else { return };
     log::log(format!("call detected: {}", app.name));
     if mode == "auto" {
+        // Wait quietly if the speech model is still warming up right after Windows boot
+        // rather than flashing "recording" and failing in a 1.5 s loop.
+        if core.asr.read().is_none() {
+            return;
+        }
         c.linked = Some(app.id);
         c.gone_since = None;
         c.starting = true;
@@ -1855,12 +1899,14 @@ fn watch_calls_once(core: &Arc<Core>) {
         match start_meeting(core) {
             Ok(()) => { core.call.lock().starting = false; }
             Err(e) => {
-                log::log(format!("couldn't start meeting: {e}"));
+                log::log(format!("couldn't auto-start meeting: {e}"));
                 let mut c = core.call.lock();
                 c.starting = false;
                 c.linked = None;
+                c.dismissed.push(app.id);
                 drop(c);
                 core.call_card("hidden", "");
+                core.pill("error", "", format!("Couldn't auto-record: {e}"));
             }
         }
     } else {
@@ -2923,7 +2969,7 @@ fn tauri_main() {
             meetings_search, meeting_templates, meeting_set_template, meeting_rebuild, meetings_ask, meetings_ask_log,
             meetings_ask_clear, meeting_copy, meeting_export, meetings_export_all, exports_info, open_exports_folder,
             call_start, call_dismiss, call_hide, call_open, call_apps, local_hotkey, dot_click, dot_nudge, dot_save,
-            get_pill_state, autostart_blocked, open_startup_settings,
+            get_pill_state, autostart_blocked, open_startup_settings, startup_state, set_store_startup,
             app_version, is_store_build, update_status, update_check, update_install, meeting_resume
         ])
         .setup(|app| {
@@ -2992,9 +3038,9 @@ fn tauri_main() {
                 std::thread::spawn(move || c.store.backfill_search());
             }
             sync_autostart(app.handle(), settings.autostart);
-            if std::env::args().any(|a| a == "--hidden") {
+            if std::env::args().any(|a| a == "--hidden") || win::launched_by_startup_task() {
                 if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide(); // started with Windows: stay in the tray
+                    let _ = w.hide(); // started with Windows: stay quietly in the tray
                 }
             }
             if settings.idle_dot {

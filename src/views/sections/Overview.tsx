@@ -14,7 +14,16 @@ const greeting = () => {
 };
 
 export default function Overview({ settings, status, go, open, openMeeting, openSettingsAdvanced }: { settings: Settings; status: Status; go: (s: SectionId) => void; open: (item: HistoryItem) => void; openMeeting?: (id: number) => void; openSettingsAdvanced?: () => void }) {
-  const startMeeting = async () => { await api.meetingStart().catch(() => {}); go("meetings"); };
+  const [meetingErr, setMeetingErr] = useState("");
+  const startMeeting = async () => {
+    setMeetingErr("");
+    try {
+      await api.meetingStart();
+      go("meetings");
+    } catch (e) {
+      setMeetingErr(e instanceof Error ? e.message : String(e));
+    }
+  };
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const load = useCallback(() => { api.history(500).then(setItems); }, []);
@@ -36,7 +45,7 @@ export default function Overview({ settings, status, go, open, openMeeting, open
 
   const verb = settings.dictate_mode === "toggle" ? "tap" : "hold";
   const fixKeys = bindingShort(settings.fix_binding).replace(/ \+ /g, "+");
-  const problem = status.asr_error ?? status.llm_error;
+  const problem = meetingErr || status.asr_error || status.llm_error;
   const summary = stats.today
     ? `${stats.today} dictation${stats.today === 1 ? "" : "s"} today · ${stats.words.toLocaleString()} words${stats.avg ? ` · ${stats.avg.toFixed(1)} s to paste` : ""}`
     : "Nothing dictated yet today.";
