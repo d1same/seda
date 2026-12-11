@@ -20,7 +20,16 @@ export default function Call() {
       setErr("");
       setCard(next);
     });
-    if (!inTauri) setTimeout(() => emitLocal("call", { state: "detected", app: "Microsoft Teams call" }), 300);
+    if (inTauri) {
+      api.getCallState().then((cur) => {
+        if (cur && cur.state && cur.state !== "hidden") {
+          setErr("");
+          setCard(cur);
+        }
+      }).catch(() => {});
+    } else {
+      setTimeout(() => emitLocal("call", { state: "detected", app: "Microsoft Teams call" }), 300);
+    }
     return un;
   }, []);
   useEffect(() => {

@@ -176,6 +176,7 @@ export const api = {
   callHide: () => invoke<void>("call_hide"),
   callOpen: () => invoke<void>("call_open"),
   callApps: () => invoke<CallApp[]>("call_apps"),
+  getCallState: () => invoke<{ state: "detected" | "starting" | "recording" | "ended" | "hidden"; app: string }>("get_call_state"),
 };
 
 const MOUSE: Record<number, string> = { 1: "Mouse 4 (Back)", 2: "Mouse 5 (Forward)", 3: "Middle click" };

@@ -111,6 +111,9 @@ struct CallState {
     /// The mic and speakers are still opening. The card already says notes are starting,
     /// and this poll must not hide it or ask again until that open finishes.
     starting: bool,
+    /// Last state emitted to the `call` card window so a late-mounting WebView always syncs cleanly.
+    card_state: String,
+    card_app: String,
 }
 
 /// Pop-up sizes (logical px): listening/transcribing capsule, capsule with words, idle circle.
@@ -1793,6 +1796,11 @@ impl Core {
     /// The small "call detected" card in the bottom-right corner. `state`: detected | recording |
     /// ended | hidden.
     fn call_card(&self, state: &str, app: &str) {
+        {
+            let mut c = self.call.lock();
+            c.card_state = state.to_string();
+            c.card_app = app.to_string();
+        }
         let _ = self.app.emit_to("call", "call", serde_json::json!({ "state": state, "app": app }));
         let hide = state == "hidden";
         let app_handle = self.app.clone();
@@ -1804,6 +1812,7 @@ impl Core {
             if hide {
                 return win::hide(hwnd);
             }
+            win::make_overlay(hwnd, false);
             win::round_corners(hwnd, true);
             if let Some(bounds) = win::target_monitor_bounds(hwnd) {
                 let scale = core.scale_for_bounds(bounds, &w);
@@ -1990,6 +1999,13 @@ fn call_open(core: CoreState) {
 #[tauri::command]
 fn call_apps() -> Vec<detect::AppInfo> {
     detect::apps()
+}
+
+#[tauri::command]
+fn get_call_state(core: CoreState) -> serde_json::Value {
+    let c = core.call.lock();
+    let state = if c.card_state.is_empty() { "hidden" } else { c.card_state.as_str() };
+    serde_json::json!({ "state": state, "app": c.card_app })
 }
 
 /// Meetings still marked as recording when Seda starts: Seda or Windows stopped during a meeting.
@@ -2981,7 +2997,7 @@ fn tauri_main() {
             meeting_set_my_notes, meeting_update_my_notes, meeting_save_notes, meeting_ask, meeting_clear_chat,
             meetings_search, meeting_templates, meeting_set_template, meeting_rebuild, meetings_ask, meetings_ask_log,
             meetings_ask_clear, meeting_copy, meeting_export, meetings_export_all, exports_info, open_exports_folder,
-            call_start, call_dismiss, call_hide, call_open, call_apps, local_hotkey, dot_click, dot_nudge, dot_save,
+            call_start, call_dismiss, call_hide, call_open, call_apps, get_call_state, local_hotkey, dot_click, dot_nudge, dot_save,
             get_pill_state, autostart_blocked, open_startup_settings, startup_state, set_store_startup,
             app_version, is_store_build, update_status, update_check, update_install, meeting_resume
         ])
