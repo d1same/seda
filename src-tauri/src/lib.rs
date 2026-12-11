@@ -673,6 +673,7 @@ impl Core {
                 (s.language.clone(), s.save_audio, me.vocab())
             };
             let started = Instant::now();
+            let mut last_checked_tail = 0usize;
             while me.recording.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(500));
                 if started.elapsed() >= Duration::from_secs(MAX_DICTATION_SECS) {
@@ -687,10 +688,13 @@ impl Core {
                 // Only the new audio is moved out (the recorder's buffer is emptied), so this stays
                 // cheap however long you talk and never holds up the audio callback.
                 let Some(new) = me.rec.lock().as_ref().map(|r| r.rec.drain()) else { break };
+                let added = new.len();
                 l.audio.extend(new);
-                if l.done >= l.audio.len() {
+                let tail_len = l.audio.len().saturating_sub(l.done);
+                if added == 0 || tail_len < last_checked_tail.saturating_add(audio::RATE as usize / 4) {
                     continue;
                 }
+                last_checked_tail = tail_len;
                 let from = l.done;
                 // The speech lock is released before the capsule updates. Finishing still waits:
                 // this loop holds `l` until the chunk is done.
@@ -712,6 +716,7 @@ impl Core {
                 } else {
                     l.done += cut;
                 }
+                last_checked_tail = 0;
                 if let Ok(res) = spoken {
                     log::log(format!("live chunk {:.1}s → {} ms (conf {:.2})", cut as f32 / audio::RATE as f32, took.as_millis(), res.conf));
                     if !res.text.trim().is_empty() {
@@ -757,6 +762,12 @@ impl Core {
         self.recording.store(false, Ordering::SeqCst);
         hotkey::set_recording(false);
         let app_name = win::friendly_app_name(&active.exe, &active.title);
+        // Flip the capsule to "Transcribing…" immediately when stopping a non-trivial recording so
+        // waiting on an in-flight live chunk or audio stream stop never feels like a UI freeze.
+        let showed_transcribing = active.started.elapsed() >= Duration::from_millis(350);
+        if showed_transcribing {
+            self.pill("transcribing", &app_name, "");
+        }
         let rest = match active.rec.stop() {
             Ok(s) => s,
             Err(e) => return self.pill("error", "", format!("Microphone: {e}")),
@@ -779,7 +790,9 @@ impl Core {
                 return self.pill("error", &app_name, why);
             }
         }
-        self.pill("transcribing", &app_name, "");
+        if !showed_transcribing {
+            self.pill("transcribing", &app_name, "");
+        }
         let me = self.clone();
         let live = active.live.clone();
         let context = active.context.lock().clone();

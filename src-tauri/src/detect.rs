@@ -4,7 +4,7 @@
 //! has probably started.
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM};
@@ -94,8 +94,9 @@ const BROWSER_CALL_CUES: &[&str] = &[
 /// tabs mid-call never kills automatic recording after 30 seconds.
 static BROWSER_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Short-lived cache of running process basenames & paths (5 s) so active calls don't re-open
-/// every running Windows process handle on every poll tick.
-static LIVE_PROCS: Mutex<Option<(Instant, HashSet<String>, Vec<String>)>> = Mutex::new(None);
+/// every running Windows process handle or clone hundreds of process strings on every poll tick.
+type LiveProcs = Arc<(HashSet<String>, Vec<String>)>;
+static LIVE_PROCS: Mutex<Option<(Instant, LiveProcs)>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -185,11 +186,11 @@ fn pid_exe_path(pid: u32) -> Option<String> {
 
 /// Snapshot of live running process basenames (e.g. `zoom.exe`) and lowercased full paths, used to
 /// ignore crashed apps whose ConsentStore `LastUsedTimeStop` stayed stuck at 0. Cached for 5 s.
-fn running_processes() -> Option<(HashSet<String>, Vec<String>)> {
+fn running_processes() -> Option<LiveProcs> {
     if let Ok(cache) = LIVE_PROCS.lock() {
-        if let Some((at, exes, paths)) = cache.as_ref() {
+        if let Some((at, snap)) = cache.as_ref() {
             if at.elapsed() < Duration::from_secs(5) {
-                return Some((exes.clone(), paths.clone()));
+                return Some(Arc::clone(snap));
             }
         }
     }
@@ -217,14 +218,16 @@ fn running_processes() -> Option<(HashSet<String>, Vec<String>)> {
     if exes.is_empty() {
         return None;
     }
+    let snap = Arc::new((exes, paths));
     if let Ok(mut cache) = LIVE_PROCS.lock() {
-        *cache = Some((Instant::now(), exes.clone(), paths.clone()));
+        *cache = Some((Instant::now(), Arc::clone(&snap)));
     }
-    Some((exes, paths))
+    Some(snap)
 }
 
-fn is_alive(app: &CallApp, key: &str, live: &Option<(HashSet<String>, Vec<String>)>) -> bool {
-    let Some((exes, paths)) = live else { return true };
+fn is_alive(app: &CallApp, key: &str, live: &Option<LiveProcs>) -> bool {
+    let Some(snap) = live else { return true };
+    let (exes, paths) = snap.as_ref();
     if let Some((_, exe)) = key.rsplit_once('#') {
         return exes.contains(exe);
     }
@@ -448,7 +451,7 @@ pub fn apps() -> Vec<AppInfo> {
     };
     APPS.iter()
         .map(|a| {
-            let running = live.as_ref().is_some_and(|(exes, _)| a.exes.iter().any(|e| exes.contains(*e)));
+            let running = live.as_ref().is_some_and(|snap| a.exes.iter().any(|e| snap.0.contains(*e)));
             AppInfo {
                 id: a.id,
                 name: a.name,

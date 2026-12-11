@@ -159,11 +159,11 @@ pub fn peak_window_rms(samples: &[f32]) -> f32 {
     samples.chunks(win).map(rms).fold(0.0f32, f32::max)
 }
 
-/// 2nd-order Butterworth high-pass filter at 80 Hz (16 kHz sample rate).
+/// 2nd-order Butterworth high-pass filter at 80 Hz (16 kHz sample rate), applied in place.
 /// Removes DC offset, HVAC/fan rumble, and desk thumps without touching vocal fundamentals (>85 Hz).
-pub fn highpass_speech(samples: &[f32]) -> Vec<f32> {
+pub fn highpass_speech_in_place(samples: &mut [f32]) {
     if samples.len() < 4 {
-        return samples.to_vec();
+        return;
     }
     // Pre-computed bilinear-transform biquad coefficients for fc = 80 Hz, fs = 16000 Hz, Q = 1/sqrt(2).
     let w0 = std::f64::consts::TAU * 80.0 / RATE as f64;
@@ -176,21 +176,27 @@ pub fn highpass_speech(samples: &[f32]) -> Vec<f32> {
     let a1 = (-2.0 * cos_w0) / a0;
     let a2 = (1.0 - alpha) / a0;
 
-    let mut out = Vec::with_capacity(samples.len());
     let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for &s in samples {
-        let x0 = s as f64;
+    for s in samples.iter_mut() {
+        let x0 = *s as f64;
         let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
         x2 = x1;
         x1 = x0;
         y2 = y1;
         y1 = y0;
-        out.push(y0 as f32);
+        *s = y0 as f32;
     }
+}
+
+/// 2nd-order Butterworth high-pass filter at 80 Hz (16 kHz sample rate).
+#[cfg(test)]
+pub fn highpass_speech(samples: &[f32]) -> Vec<f32> {
+    let mut out = samples.to_vec();
+    highpass_speech_in_place(&mut out);
     out
 }
 
-/// Prepare microphone or meeting speaker audio for VAD and Whisper:
+/// Prepare microphone or meeting speaker audio for VAD and Whisper in a single heap allocation:
 /// 1. 80 Hz high-pass filter removes DC offset and low-frequency room rumble.
 /// 2. Smooth windowed dynamic leveling gently lifts quiet/distant speakers (even in the same
 ///    meeting chunk as a loud speaker) toward Whisper's ~0.13 RMS sweet spot while leaving
@@ -199,16 +205,17 @@ pub fn normalize_for_asr(samples: &[f32]) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let hp = highpass_speech(samples);
+    let mut out = samples.to_vec();
+    highpass_speech_in_place(&mut out);
     let frame = (RATE as usize / 10).max(1); // 100 ms analysis frames
-    let n_frames = hp.len().div_ceil(frame);
-    let mut target_gains = Vec::with_capacity(n_frames);
+    let n_frames = out.len().div_ceil(frame);
+    let mut gains = Vec::with_capacity(n_frames);
     let mut any_speech = false;
-    for chunk in hp.chunks(frame) {
+    for chunk in out.chunks(frame) {
         let r = rms(chunk);
         if r < 0.0022 {
             // Pure silence / noise floor: never amplify hiss.
-            target_gains.push(1.0f32);
+            gains.push(1.0f32);
         } else {
             any_speech = true;
             // Bring quiet voices up cleanly (up to +20 dB) and gently tame overly hot tracks.
@@ -219,27 +226,24 @@ pub fn normalize_for_asr(samples: &[f32]) -> Vec<f32> {
             } else {
                 1.0
             };
-            target_gains.push(g);
+            gains.push(g);
         }
     }
     if !any_speech {
-        return hp;
+        return out;
     }
 
-    // Bidirectional smoothing so gain rises slightly ahead of a quiet word and decays smoothly
-    // without pumping or clipping sudden loud syllables.
-    let mut smoothed = target_gains.clone();
-    // Backward look-ahead pass prevents clipping on loud onsets right after a quiet frame.
-    for i in (0..smoothed.len().saturating_sub(1)).rev() {
-        if smoothed[i] > smoothed[i + 1] {
-            smoothed[i] = smoothed[i].min(smoothed[i + 1] * 1.4 + 0.25);
+    // Bidirectional in-place smoothing so gain rises slightly ahead of a quiet word and decays
+    // smoothly without pumping or clipping sudden loud syllables.
+    for i in (0..gains.len().saturating_sub(1)).rev() {
+        if gains[i] > gains[i + 1] {
+            gains[i] = gains[i].min(gains[i + 1] * 1.4 + 0.25);
         }
     }
-    // Forward attack/release smoothing.
-    for i in 1..smoothed.len() {
-        let prev = smoothed[i - 1];
-        let cur = smoothed[i];
-        smoothed[i] = if cur < prev {
+    for i in 1..gains.len() {
+        let prev = gains[i - 1];
+        let cur = gains[i];
+        gains[i] = if cur < prev {
             // Fast gain reduction (attack) when a loud speaker jumps in.
             prev * 0.25 + cur * 0.75
         } else {
@@ -248,21 +252,19 @@ pub fn normalize_for_asr(samples: &[f32]) -> Vec<f32> {
         };
     }
 
-    let mut out = Vec::with_capacity(hp.len());
-    for (fi, chunk) in hp.chunks(frame).enumerate() {
-        let g0 = if fi == 0 { smoothed[0] } else { smoothed[fi - 1] };
-        let g1 = smoothed[fi];
+    for (fi, chunk) in out.chunks_mut(frame).enumerate() {
+        let g0 = if fi == 0 { gains[0] } else { gains[fi - 1] };
+        let g1 = gains[fi];
         let len = chunk.len().max(1) as f32;
-        for (j, &s) in chunk.iter().enumerate() {
+        for (j, s) in chunk.iter_mut().enumerate() {
             let t = j as f32 / len;
             let gain = g0 + (g1 - g0) * t;
-            let y = s * gain;
-            let limited = if y.abs() > 0.95 {
+            let y = *s * gain;
+            *s = if y.abs() > 0.95 {
                 y.signum() * (0.95 + 0.04 * ((y.abs() - 0.95) / 0.04).tanh())
             } else {
                 y
             };
-            out.push(limited);
         }
     }
     out

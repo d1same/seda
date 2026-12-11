@@ -3,19 +3,21 @@
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext, WhisperVadContextParams,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext, WhisperVadContextParams,
     WhisperVadParams,
 };
 
 pub struct Asr {
+    #[allow(dead_code)] // Owns the whisper.cpp context backing `state`.
     ctx: WhisperContext,
     /// Running on the graphics card. On CPU we use greedy decoding; on GPU we also retry low-confidence
     /// accented or noisy clips with beam search.
     pub gpu: bool,
     /// Silero voice-activity detector, if its model sits next to the speech model.
     vad: Option<Mutex<WhisperVadContext>>,
-    /// Serializes whisper.cpp decode calls so a live meeting chunk and a dictation never race on Vulkan.
-    decode_lock: Mutex<()>,
+    /// Single reusable whisper.cpp decode state (also serializes GPU/CPU decodes so live meetings
+    /// and dictations never race and Vulkan never allocates/frees ~900 MB compute graphs per clip).
+    state: Mutex<WhisperState>,
 }
 
 /// Less real speech than this (after the detector) is treated as "nothing said".
@@ -73,6 +75,7 @@ impl Asr {
         // Flash attention stays off: on an AMD Radeon 680M it was slower and less accurate.
         p.flash_attn(false);
         let ctx = WhisperContext::new_with_params(path, p).map_err(|e| anyhow!("Could not load speech model: {e:?}"))?;
+        let state = ctx.create_state().map_err(|e| anyhow!("Could not initialize speech state: {e:?}"))?;
         let vad_path = crate::setup::vad_path(path);
         let vad = WhisperVadContext::new(&vad_path.to_string_lossy(), WhisperVadContextParams::default()).ok().map(Mutex::new);
         crate::log::log(format!(
@@ -80,7 +83,7 @@ impl Asr {
             if gpu { "GPU" } else { "CPU" },
             if vad.is_some() { "on" } else { "missing, noise filter weaker" }
         ));
-        Ok(Self { ctx, gpu, vad, decode_lock: Mutex::new(()) })
+        Ok(Self { ctx, gpu, vad, state: Mutex::new(state) })
     }
 
     /// Runs a real 1-second silent decode bypassing VAD so Vulkan compiles its shaders on startup
@@ -222,7 +225,7 @@ impl Asr {
     /// One decode: the text, its confidence (mean token probability, 0–1) and Whisper's
     /// probability that the clip holds no speech at all. `beam_size == 0` uses fast greedy decoding.
     fn decode(&self, audio: &[f32], language: &str, vocab: &[String], context_hint: &str, beam_size: i32) -> Result<Decoded> {
-        let _guard = self.decode_lock.lock();
+        let mut state = self.state.lock();
         let secs = audio.len() as f32 / crate::audio::RATE as f32;
         let strategy = if beam_size > 1 {
             SamplingStrategy::BeamSearch { beam_size, patience: -1.0 }
@@ -248,21 +251,26 @@ impl Asr {
         // Hard cap on output length: fast speech makes ~9 tokens a second. A decode stuck in a loop
         // ("... ... ...") would otherwise run to 224 tokens, seconds of GPU time on noise.
         params.set_max_tokens((secs * 12.0) as i32 + 32);
-        if lang.is_some() && secs < 25.0 {
-            params.set_audio_ctx(((secs * 50.0) as i32 + 250).min(1500));
+        if let Some(ctx_frames) = audio_ctx_for(secs, lang.is_none()) {
+            params.set_audio_ctx(ctx_frames);
         }
         let prompt = build_initial_prompt(language, vocab, context_hint);
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
 
-        // Pad very short clips so the encoder has something to work with.
-        let mut buf = audio.to_vec();
-        if buf.len() < crate::audio::RATE as usize {
-            buf.resize(crate::audio::RATE as usize, 0.0);
-        }
-        let mut state = self.ctx.create_state().map_err(|e| anyhow!("{e:?}"))?;
-        state.full(params, &buf).map_err(|e| anyhow!("Transcription failed: {e:?}"))?;
+        // Pad very short clips (< 1 s) so the encoder has something to work with; avoid copying longer clips.
+        let padded;
+        let input: &[f32] = if audio.len() < crate::audio::RATE as usize {
+            let mut v = Vec::with_capacity(crate::audio::RATE as usize);
+            v.extend_from_slice(audio);
+            v.resize(crate::audio::RATE as usize, 0.0);
+            padded = v;
+            &padded
+        } else {
+            audio
+        };
+        state.full(params, input).map_err(|e| anyhow!("Transcription failed: {e:?}"))?;
         let (mut sum, mut n) = (0.0f32, 0u32);
         let mut parts = Vec::new();
         // Track the lowest no_speech across segments that produced text: checking only segment 0
@@ -294,6 +302,18 @@ impl Asr {
         }
         Ok(Decoded { text, conf, no_speech })
     }
+}
+
+/// Compute Whisper's encoder context window (`audio_ctx` frames, 50 frames/s) for a clip of `secs`.
+/// Bounded windows avoid O(n^2) 30-second attention on short dictations in BOTH fixed and `auto`
+/// language modes (`min_ctx = 448` gives auto-detect ~9 s of encoder context + 4 s padding while
+/// still running ~3× faster than the full 1500-frame window).
+pub(crate) fn audio_ctx_for(secs: f32, auto_lang: bool) -> Option<i32> {
+    if secs >= 25.0 {
+        return None;
+    }
+    let min_ctx = if auto_lang { 448 } else { 256 };
+    Some(((secs * 50.0) as i32 + 200).clamp(min_ctx, 1500))
 }
 
 /// Build a bounded `initial_prompt` combining personal vocabulary/attendee names with a short tail
@@ -732,5 +752,13 @@ mod tests {
         assert!(is_prompt_echo("Kubernetes, Alex, PostgreSQL, Jira", prompt, 0.72, 0.35));
         assert!(is_prompt_echo("Kubernetes Alex PostgreSQL Jira Node js", prompt, 0.92, 0.05));
         assert!(!is_prompt_echo("Alex is deploying Kubernetes today", prompt, 0.80, 0.05));
+    }
+
+    #[test]
+    fn audio_ctx_bounds_both_auto_and_fixed_languages() {
+        assert_eq!(audio_ctx_for(2.0, true), Some(448));
+        assert_eq!(audio_ctx_for(2.0, false), Some(300));
+        assert_eq!(audio_ctx_for(8.0, true), Some(600));
+        assert_eq!(audio_ctx_for(26.0, true), None);
     }
 }
