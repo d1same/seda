@@ -1890,7 +1890,7 @@ fn watch_calls_once(core: &Arc<Core>) {
         let Some(id) = c.linked else { return };
         if is_active(id) {
             c.gone_since = None;
-        } else if c.gone_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(12) {
+        } else if c.gone_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(8) {
             drop(c);
             let phrase = detect::by_id(id).map(|a| a.banner_phrase).unwrap_or("Call");
             log::log(format!("call ended ({phrase}); stopping the meeting"));

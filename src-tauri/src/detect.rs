@@ -12,6 +12,7 @@ use windows::Win32::Media::Audio::{
     AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow, IAudioSessionControl, IAudioSessionControl2,
     IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender,
 };
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -114,14 +115,19 @@ const WEBVIEW_HOST_APPS: &[&str] = &[
 ];
 
 const RENDER_SUSTAIN: Duration = Duration::from_secs(4);
+/// How long an active `eRender` session stays treated as a live muted call across brief pauses
+/// between speakers before a dead-silent WebView2/Chromium audio sink is treated as call-ended.
+const RENDER_SILENCE_HOLD: Duration = Duration::from_secs(10);
+const RENDER_PEAK_THRESHOLD: f32 = 0.0005;
 
 /// True while a browser call has been confirmed on the current continuous browser-mic session.
 /// Staying true until the browser actually releases the mic means switching to Gmail/Docs/Jira
 /// tabs mid-call never kills automatic recording after 30 seconds.
 static BROWSER_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Tracks when each dedicated call app first showed an active WASAPI `eRender` playback session
-/// (so short notification dings < 4 s are ignored while muted Teams/Zoom calls trigger reliably).
-static RENDER_SINCE: Mutex<Option<HashMap<&'static str, Instant>>> = Mutex::new(None);
+/// Tracks `(first_audible, last_audible)` for each dedicated call app with an active WASAPI
+/// `eRender` session: ignores < 4 s notification dings AND ignores dead-silent sinks left open
+/// after hanging up Teams/Zoom.
+static RENDER_TRACK: Mutex<Option<HashMap<&'static str, (Instant, Instant)>>> = Mutex::new(None);
 /// Dedupes call-detection diagnostics in `seda.log`.
 static LAST_DIAG: Mutex<Option<String>> = Mutex::new(None);
 /// Short-lived cache of running process basenames & paths (5 s) so active calls don't re-open
@@ -328,6 +334,8 @@ struct AudioSession {
     exe: String,
     path: String,
     session_id: String,
+    /// Instantaneous peak amplitude [0.0..1.0] from `IAudioMeterInformation::GetPeakValue()`.
+    peak: f32,
 }
 
 /// RAII COM apartment guard: pairs every successful `CoInitializeEx` (`S_OK` / `S_FALSE`) with `CoUninitialize`.
@@ -351,20 +359,16 @@ fn pwstr_to_string_and_free(p: PWSTR) -> String {
 
 /// Enumerate every live (`AudioSessionStateActive`) non-system, non-Seda WASAPI session across
 /// ALL active audio devices of direction `flow` (`eCapture` microphones or `eRender` speakers/headsets).
-/// Works independently of Windows Privacy Registry `ConsentStore` (handles MSIX New Teams, USB/BT
-/// communications headsets, and muted calls).
-fn active_audio_sessions(flow: EDataFlow) -> Vec<AudioSession> {
+/// Returns `Some(sessions)` when WASAPI succeeded (authoritative for both call start AND call end),
+/// or `None` only if COM/WASAPI initialization itself failed.
+fn active_audio_sessions(flow: EDataFlow) -> Option<Vec<AudioSession>> {
     let self_pid = std::process::id();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     unsafe {
         let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
-        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
-            return out;
-        };
-        let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
-            return out;
-        };
+        let enumerator = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let collection = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).ok()?;
         let dev_count = collection.GetCount().unwrap_or(0);
         for d in 0..dev_count {
             let Ok(device) = collection.Item(d) else { continue };
@@ -394,13 +398,19 @@ fn active_audio_sessions(flow: EDataFlow) -> Vec<AudioSession> {
                 if exe == "seda.exe" || session_id.contains("disame.seda_") {
                     continue;
                 }
+                let peak = ctrl
+                    .cast::<IAudioMeterInformation>()
+                    .and_then(|m| m.GetPeakValue())
+                    .unwrap_or(1.0);
                 if seen.insert((pid, session_id.clone())) {
-                    out.push(AudioSession { pid, exe, path, session_id });
+                    out.push(AudioSession { pid, exe, path, session_id, peak });
+                } else if let Some(existing) = out.iter_mut().find(|x| x.pid == pid && x.session_id == session_id) {
+                    existing.peak = existing.peak.max(peak);
                 }
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Snapshot `(pid -> (parent_pid, exe_lower))` via ToolHelp32 once per poll when WebView2 or
@@ -577,20 +587,62 @@ fn resolve_sessions<'a>(
 /// Test mode only: pretend this app (an id from APPS) is on a call.
 pub static TEST_ACTIVE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
-/// Call apps active right now (Seda itself never counts), combining THREE OS-level signals:
-/// 1. Live Windows Core Audio WASAPI capture (`eCapture`) sessions across ALL active mics/headsets.
-/// 2. Windows Privacy Registry `ConsentStore\microphone` (Packaged + NonPackaged) + WebView2
-///    parent-process & visible-host attribution.
-/// 3. Sustained (>= 4 s) WASAPI playback (`eRender`) on dedicated desktop call apps (Teams, Zoom,
-///    Webex, RingCentral, 3CX, Phone Link…) so joining a meeting **muted** still triggers detection.
+/// Pure state updater for sustained audible `eRender` call tracking:
+/// - Drops any app whose `eRender` session closed (instant hang-up detection).
+/// - Starts tracking only when audible (`peak > RENDER_PEAK_THRESHOLD`), ignoring dead-silent sinks.
+/// - Reports an app active once audible for `>= RENDER_SUSTAIN` (4 s) and keeps it active across
+///   natural speech pauses up to `RENDER_SILENCE_HOLD` (10 s), then drops it cleanly when silent.
+fn update_render_track(
+    map: &mut HashMap<&'static str, (Instant, Instant)>,
+    present: &HashSet<&'static str>,
+    audible: &HashSet<&'static str>,
+    now: Instant,
+) -> HashSet<&'static str> {
+    // Session closed -> remove immediately so call-end stops cleanly.
+    map.retain(|id, _| present.contains(id));
+    let mut ready = HashSet::new();
+    for &id in present {
+        if audible.contains(id) {
+            let entry = map.entry(id).or_insert((now, now));
+            entry.1 = now;
+            if now.duration_since(entry.0) >= RENDER_SUSTAIN {
+                ready.insert(id);
+            }
+        } else if let Some(&(first, last)) = map.get(id) {
+            let sustained = last.duration_since(first) >= RENDER_SUSTAIN;
+            let within_hold = now.duration_since(last) <= RENDER_SILENCE_HOLD;
+            if sustained && within_hold {
+                ready.insert(id);
+            } else if !within_hold {
+                map.remove(id);
+            }
+        }
+    }
+    ready
+}
+
+/// Call apps active right now (Seda itself never counts), using live Windows Core Audio WASAPI as
+/// the authoritative source of truth for BOTH call start AND call end:
+/// 1. Live WASAPI capture (`eCapture`) across ALL active mics/headsets (instantly clears on hang-up).
+/// 2. Sustained audible (>= 4 s, peak > 0.0005) WASAPI playback (`eRender`) on dedicated desktop
+///    call apps (Teams, Zoom, Webex, RingCentral, 3CX, Phone Link…) so muted calls start AND dead
+///    silent WebView2 sinks left open after hanging up stop cleanly.
+/// 3. Windows Privacy Registry `ConsentStore\microphone` is used ONLY as a fallback when WASAPI
+///    enumeration fails, so stale `LastUsedTimeStop = 0` entries never block automatic stop.
 pub fn active() -> Vec<&'static CallApp> {
-    let users: Vec<String> = mic_users()
-        .into_iter()
-        .filter(|(k, on)| *on && !is_self(k))
-        .map(|(k, _)| k)
-        .collect();
-    let capture_sessions = active_audio_sessions(eCapture);
-    let render_sessions = active_audio_sessions(eRender);
+    let cap_opt = active_audio_sessions(eCapture);
+    let wasapi_ok = cap_opt.is_some();
+    let capture_sessions = cap_opt.unwrap_or_default();
+    let render_sessions = active_audio_sessions(eRender).unwrap_or_default();
+    let users: Vec<String> = if wasapi_ok {
+        Vec::new()
+    } else {
+        mic_users()
+            .into_iter()
+            .filter(|(k, on)| *on && !is_self(k))
+            .map(|(k, _)| k)
+            .collect()
+    };
     let test = TEST_ACTIVE.lock().clone();
 
     let self_pid = std::process::id();
@@ -609,9 +661,7 @@ pub fn active() -> Vec<&'static CallApp> {
     let (cap_resolved, webview_mic_wasapi) = resolve_sessions(&capture_sessions, &proc_map, self_pid);
     let (ren_resolved, _) = resolve_sessions(&render_sessions, &proc_map, self_pid);
 
-    // Only enumerate live processes when an actual call-app key is active in ConsentStore, so
-    // non-call mic apps (games, OBS, audio editors) incur zero process-enumeration overhead.
-    let any_reg_candidate = users.iter().any(|k| APPS.iter().any(|a| matches(a, k))) || !wv_parents.is_empty();
+    let any_reg_candidate = !wasapi_ok && (users.iter().any(|k| APPS.iter().any(|a| matches(a, k))) || !wv_parents.is_empty());
     let live = if any_reg_candidate {
         running_processes()
     } else {
@@ -621,27 +671,25 @@ pub fn active() -> Vec<&'static CallApp> {
         None
     };
 
-    // Track sustained playback (>= 4 s) on dedicated desktop call apps so muted calls trigger
-    // without false positives from < 2 s notification sounds.
-    let mut render_ids_now: HashSet<&'static str> = HashSet::new();
+    // Track sustained audible playback on dedicated desktop call apps so muted calls auto-start
+    // AND dead-silent Chromium/WebView2 audio sinks after hanging up auto-stop.
+    let mut render_present: HashSet<&'static str> = HashSet::new();
+    let mut render_audible: HashSet<&'static str> = HashSet::new();
     for a in APPS.iter().filter(|a| MUTED_RENDER_CALL_APPS.contains(&a.id)) {
-        if ren_resolved.iter().any(|(s, anc)| match_audio_session(a, &s.exe, &s.path, &s.session_id, anc)) {
-            render_ids_now.insert(a.id);
+        for (s, anc) in &ren_resolved {
+            if match_audio_session(a, &s.exe, &s.path, &s.session_id, anc) {
+                render_present.insert(a.id);
+                if s.peak > RENDER_PEAK_THRESHOLD {
+                    render_audible.insert(a.id);
+                }
+            }
         }
     }
     let sustained_render: HashSet<&'static str> = {
         let now = Instant::now();
-        let mut guard = RENDER_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = RENDER_TRACK.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
-        map.retain(|id, _| render_ids_now.contains(id));
-        let mut ready = HashSet::new();
-        for &id in &render_ids_now {
-            let started = *map.entry(id).or_insert(now);
-            if now.duration_since(started) >= RENDER_SUSTAIN {
-                ready.insert(id);
-            }
-        }
-        ready
+        update_render_track(map, &render_present, &render_audible, now)
     };
 
     let mut browser_mic = false;
@@ -654,8 +702,8 @@ pub fn active() -> Vec<&'static CallApp> {
             let via_wasapi_cap = cap_resolved
                 .iter()
                 .any(|(s, anc)| match_audio_session(a, &s.exe, &s.path, &s.session_id, anc));
-            let via_reg = users.iter().any(|k| matches(a, k) && is_alive(a, k, &live));
-            let via_webview = !wv_parents.is_empty() && a.exes.iter().any(|exe| wv_parents.contains(*exe));
+            let via_reg = !wasapi_ok && users.iter().any(|k| matches(a, k) && is_alive(a, k, &live));
+            let via_webview = !wasapi_ok && !wv_parents.is_empty() && a.exes.iter().any(|exe| wv_parents.contains(*exe));
             let via_muted_render = sustained_render.contains(a.id);
             if !via_wasapi_cap && !via_reg && !via_webview && !via_muted_render {
                 return false;
@@ -672,11 +720,9 @@ pub fn active() -> Vec<&'static CallApp> {
         })
         .collect();
 
-    // Last-resort fallback for MSIX/DCOM WebView2 calls: if a non-Seda `msedgewebview2.exe` is
-    // actively capturing the mic (via WASAPI or ConsentStore) and Windows reparented it under
-    // `svchost.exe` so no direct call app matched yet, attribute it to any open WebView2 call app
-    // (e.g. New Microsoft Teams `ms-teams.exe`).
-    if out.is_empty() && (webview_mic_reg || webview_mic_wasapi) {
+    // Last-resort fallback for MSIX/DCOM WebView2 calls: only triggered by an active WASAPI
+    // capture session (or ConsentStore if WASAPI is unavailable), never a stale registry entry.
+    if out.is_empty() && (webview_mic_wasapi || (!wasapi_ok && webview_mic_reg)) {
         let vis = visible_window_exes();
         for a in APPS.iter().filter(|a| WEBVIEW_HOST_APPS.contains(&a.id)) {
             if a.exes.iter().any(|e| vis.contains(*e)) {
@@ -728,21 +774,21 @@ pub fn report() -> String {
         s += &format!("  {:<28} {}\n", a.name, if a.installed { "installed" } else { "-" });
     }
     s += "Active WASAPI capture (mic) sessions right now:\n";
-    let caps = active_audio_sessions(eCapture);
+    let caps = active_audio_sessions(eCapture).unwrap_or_default();
     if caps.is_empty() {
         s += "  (none)\n";
     } else {
         for c in &caps {
-            s += &format!("  * pid={} exe={} id={}\n", c.pid, c.exe, c.session_id);
+            s += &format!("  * pid={} exe={} peak={:.4} id={}\n", c.pid, c.exe, c.peak, c.session_id);
         }
     }
     s += "Active WASAPI render (speaker/headset) sessions right now:\n";
-    let rens = active_audio_sessions(eRender);
+    let rens = active_audio_sessions(eRender).unwrap_or_default();
     if rens.is_empty() {
         s += "  (none)\n";
     } else {
         for r in &rens {
-            s += &format!("  * pid={} exe={} id={}\n", r.pid, r.exe, r.session_id);
+            s += &format!("  * pid={} exe={} peak={:.4} id={}\n", r.pid, r.exe, r.peak, r.session_id);
         }
     }
     s += "Apps Windows has seen using the mic (* = right now):\n";
@@ -826,5 +872,30 @@ mod tests {
         assert!(!MUTED_RENDER_CALL_APPS.contains(&"browser"));
         assert!(!MUTED_RENDER_CALL_APPS.contains(&"discord"));
         assert!(!MUTED_RENDER_CALL_APPS.contains(&"whatsapp"));
+    }
+
+    #[test]
+    fn render_track_detects_muted_call_and_drops_silent_or_closed_sink() {
+        let mut map = HashMap::new();
+        let mut present = HashSet::new();
+        let mut audible = HashSet::new();
+        let empty = HashSet::new();
+        present.insert("teams");
+        audible.insert("teams");
+
+        let t0 = Instant::now();
+        // t=0: just started speaking (< 4 s) -> not ready yet (ignores notification dings).
+        assert!(update_render_track(&mut map, &present, &audible, t0).is_empty());
+        // t=5s: sustained audible call -> active!
+        assert!(update_render_track(&mut map, &present, &audible, t0 + Duration::from_secs(5)).contains("teams"));
+        // t=11s (6s pause while muted): still held active.
+        assert!(update_render_track(&mut map, &present, &empty, t0 + Duration::from_secs(11)).contains("teams"));
+        // t=16s (11s dead-silent WebView2 sink left open after hang-up): dropped -> auto-stop triggers!
+        assert!(update_render_track(&mut map, &present, &empty, t0 + Duration::from_secs(16)).is_empty());
+
+        // Session closes completely -> drops immediately.
+        let _ = update_render_track(&mut map, &present, &audible, t0 + Duration::from_secs(20));
+        assert!(update_render_track(&mut map, &present, &audible, t0 + Duration::from_secs(25)).contains("teams"));
+        assert!(update_render_track(&mut map, &empty, &empty, t0 + Duration::from_secs(26)).is_empty());
     }
 }
