@@ -1,0 +1,46 @@
+[package]
+name = "seda-android"
+version = "0.4.20"
+description = "Seda for Android: private call & meeting notes"
+authors = ["d1same"]
+license = "MIT"
+edition = "2024"
+
+[lib]
+name = "seda_android_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+parking_lot = "0.12"
+whisper-rs = "0.16"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots"] }
+sha2 = "0.10"
+getrandom = "0.3"
+aes-gcm = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+zeroize = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+hound = "3.5"
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[patch.crates-io]
+whisper-rs-sys = { path = "patches/whisper-rs-sys" }

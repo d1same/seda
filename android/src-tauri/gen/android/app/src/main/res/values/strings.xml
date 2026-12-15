@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Seda</string>
+    <string name="main_activity_title">Seda</string>
+    <string name="accessibility_service_desc">Lets Seda capture phone call audio on Android 15 and automatically start/stop private call notes when calls begin and end. Seda never reads your screen.</string>
+</resources>
