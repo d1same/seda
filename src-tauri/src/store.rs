@@ -1101,6 +1101,10 @@ impl Store {
     pub fn sync_state_clear_all(&self) {
         let _ = self.conn.lock().execute("DELETE FROM sync_state", []);
     }
+
+    pub fn sync_tombstones_clear_all(&self) {
+        let _ = self.conn.lock().execute("DELETE FROM sync_tombstones", []);
+    }
 }
 
 /// Index one meeting (no transaction of its own: the caller holds one). The indexed text is folded;

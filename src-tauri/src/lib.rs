@@ -3411,12 +3411,16 @@ impl Core {
                 let now = store::now_utc_ms();
                 self.store.kv_set("sync_last_ms", &now.to_string());
                 self.store.kv_set("sync_vault_encrypted", if report.vault_encrypted { "1" } else { "0" });
+                let acct = auth.account_email.trim().to_ascii_lowercase();
+                if !acct.is_empty() {
+                    self.store.kv_set("sync_last_account", &acct);
+                }
                 {
                     let mut st = self.sync_status.lock();
                     st.state = "idle".into();
                     st.connected = true;
                     st.encrypted = report.vault_encrypted;
-                    st.unlocked = !report.vault_encrypted || vault_key.is_some();
+                    st.unlocked = !report.vault_encrypted || (vault_key.is_some() && !report.vault_key_retired);
                     st.last_sync_ms = now;
                     st.error.clear();
                 }
@@ -3553,23 +3557,47 @@ async fn sync_connect(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow) 
                         core.emit_sync_status();
                         return Err(msg);
                     }
+                    let norm_email = email.trim().to_ascii_lowercase();
+                    let prev_acct = core
+                        .store
+                        .kv_get("sync_last_account")
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let has_local_data = !core.store.sync_finished_meetings().is_empty()
+                        || !core.store.vocab().is_empty()
+                        || !core.store.fixes().is_empty();
+                    let switched_with_local_data =
+                        !prev_acct.is_empty() && !norm_email.is_empty() && prev_acct != norm_email && has_local_data;
                     core.sync_auth_gen.fetch_add(1, Ordering::SeqCst);
                     *core.sync_auth.lock() = Some(auth);
                     {
                         let _g = core.settings_lock.lock();
                         let mut s = core.settings.write();
-                        s.sync_enabled = true;
+                        s.sync_enabled = !switched_with_local_data;
                         let _ = s.save();
                     }
                     let _ = core.app.emit("settings-changed", ());
                     {
                         let mut st = core.sync_status.lock();
                         st.connected = true;
-                        st.enabled = true;
+                        st.enabled = !switched_with_local_data;
                         st.account_name = name;
                         st.account_email = email;
                         st.state = "idle".into();
-                        st.error.clear();
+                        st.error = if switched_with_local_data {
+                            "Signed in as a different Microsoft account — click Sync now to merge local notes into this account, or Disconnect.".into()
+                        } else {
+                            String::new()
+                        };
+                    }
+                    if switched_with_local_data {
+                        drop(_sync_guard);
+                        core.emit_sync_status();
+                        log::log("onedrive sync connected (paused for cross-account confirmation)");
+                        return Ok(core.sync_status_snapshot());
+                    }
+                    if !norm_email.is_empty() {
+                        core.store.kv_set("sync_last_account", &norm_email);
                     }
                 }
                 core.emit_sync_status();
@@ -3620,6 +3648,7 @@ fn sync_disconnect(core: CoreState, window: tauri::WebviewWindow) -> Result<sync
     sync::auth::clear_auth();
     *core.sync_auth.lock() = None;
     core.store.sync_state_clear_all();
+    core.store.sync_tombstones_clear_all();
     core.store.kv_delete("sync_last_ms");
     core.store.kv_delete("sync_vault_encrypted");
     core.store.kv_delete("sync_pending_vault");
