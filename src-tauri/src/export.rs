@@ -44,6 +44,68 @@ fn demote(md: &str) -> String {
         .join("\n")
 }
 
+/// Neutralize active HTML tags, remote Markdown image embeds, and dangerous URI schemes in
+/// LLM-generated or transcript Markdown before writing `.md` files into an Obsidian vault, so
+/// opening an exported note never auto-fetches remote URLs or runs active HTML/URI handlers.
+pub fn sanitize_export_markdown(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut rest = md;
+    while !rest.is_empty() {
+        // Neutralize Markdown image syntax `![alt](url)` -> `[image: alt](url)` so Obsidian never
+        // auto-fetches remote images or exfiltrates note content via URL query strings.
+        if rest.starts_with("![") {
+            out.push_str("[image: ");
+            rest = &rest[2..];
+            continue;
+        }
+        // Neutralize raw HTML tags and comments (`<img`, `<script`, `<iframe`, `<svg`, `<a `, `<!--`, `</...`)
+        // while leaving benign angle-bracket prose like `<today>` intact.
+        if rest.starts_with('<') {
+            let lower = rest[1..].to_ascii_lowercase();
+            const HTML_TAGS: &[&str] = &[
+                "script", "img", "iframe", "svg", "object", "embed", "link", "meta", "style",
+                "base", "form", "input", "button", "textarea", "select", "video", "audio", "source",
+                "a", "div", "span", "details", "marquee", "math", "body", "html", "head", "frame",
+                "frameset", "applet", "picture", "portal", "template",
+            ];
+            let is_html = lower.starts_with("!--")
+                || lower.starts_with('/')
+                || HTML_TAGS.iter().any(|tag| {
+                    lower.starts_with(tag)
+                        && lower.as_bytes().get(tag.len()).is_some_and(|b| {
+                            b.is_ascii_whitespace() || matches!(*b, b'>' | b'/' | b'=')
+                        })
+                });
+            if is_html {
+                out.push_str("&lt;");
+                rest = &rest[1..];
+                continue;
+            }
+        }
+        // Neutralize dangerous URI schemes inside Markdown link destinations `](scheme:...)`.
+        if rest.starts_with("](") {
+            out.push_str("](");
+            rest = &rest[2..];
+            let trimmed = rest.trim_start();
+            let lower = trimmed.to_ascii_lowercase();
+            const BLOCKED_SCHEMES: &[&str] = &[
+                "javascript:", "vbscript:", "data:", "file:", "obsidian:", "cmd:", "ms-msdt:", "shell:",
+            ];
+            if BLOCKED_SCHEMES.iter().any(|s| lower.starts_with(s)) {
+                out.push_str("blocked:");
+                if let Some(colon) = rest.find(':') {
+                    rest = &rest[colon + 1..];
+                }
+            }
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
 /// The meeting as Markdown. `me`: the user's name ("You" in the transcript is written as it);
 /// `template`: the template's name for the front matter.
 pub fn markdown(m: &Meeting, me: &str, template: &str, what: &What, front_matter: bool) -> String {
@@ -69,7 +131,7 @@ pub fn markdown(m: &Meeting, me: &str, template: &str, what: &What, front_matter
         }
         out.push_str("---\n");
     }
-    out.push_str(&format!("# {title}\n\n"));
+    out.push_str(&format!("# {}\n\n", sanitize_export_markdown(&title)));
     let mut meta: Vec<String> = Vec::new();
     if let Some(t) = ts {
         meta.push(t.format("%A, %-d %B %Y").to_string());
@@ -77,14 +139,14 @@ pub fn markdown(m: &Meeting, me: &str, template: &str, what: &What, front_matter
     }
     meta.push(format!("{} min", minutes(m)));
     if !people.is_empty() {
-        meta.push(format!("with {}", people.join(", ")));
+        meta.push(format!("with {}", sanitize_export_markdown(&people.join(", "))));
     }
     out.push_str(&format!("{}\n\n", meta.join(" · ")));
     if what.notes && !m.notes.trim().is_empty() {
-        out.push_str(&format!("{}\n\n", m.notes.trim()));
+        out.push_str(&format!("{}\n\n", sanitize_export_markdown(m.notes.trim())));
     }
     if what.mine && !m.my_notes.trim().is_empty() {
-        out.push_str(&format!("## My notes\n\n{}\n\n", demote(&m.my_notes)));
+        out.push_str(&format!("## My notes\n\n{}\n\n", sanitize_export_markdown(&demote(&m.my_notes))));
     }
     let segs: Vec<crate::meeting::Segment> = serde_json::from_str(&m.transcript).unwrap_or_default();
     if what.transcript && !segs.is_empty() {
@@ -93,7 +155,13 @@ pub fn markdown(m: &Meeting, me: &str, template: &str, what: &What, front_matter
             .iter()
             .map(|s| {
                 let who = if s.who == "You" && !me.is_empty() { me } else { s.who.as_str() };
-                format!("[{:02}:{:02}] **{who}:** {}", s.start as u32 / 60, s.start as u32 % 60, s.text.trim())
+                format!(
+                    "[{:02}:{:02}] **{}:** {}",
+                    s.start as u32 / 60,
+                    s.start as u32 % 60,
+                    sanitize_export_markdown(who),
+                    sanitize_export_markdown(s.text.trim())
+                )
             })
             .collect();
         out.push_str(&format!("## Transcript\n\n{}\n\n", lines.join("\n\n")));
@@ -429,5 +497,17 @@ Wednesday, 11 November 2026 · 09:44 · 31 min · with Sam
         let _ = std::fs::remove_dir_all(&dir);
         assert!(is_cloud(Path::new("C:\\Users\\x\\OneDrive - Contoso\\Documents")));
         assert!(!is_cloud(Path::new("C:\\Users\\x\\Documents")));
+    }
+
+    #[test]
+    fn export_markdown_sanitizes_images_raw_html_and_active_uris() {
+        let raw = "Normal **bold** and [docs](https://example.com) plus ![pixel](https://evil.test/track?q=secret) and <img src=x onerror=alert(1)> and [click](javascript:alert(1)) and [open](obsidian://open?vault=x)";
+        let clean = sanitize_export_markdown(raw);
+        assert!(clean.contains("Normal **bold**"));
+        assert!(clean.contains("[docs](https://example.com)"));
+        assert!(!clean.contains("![pixel]"), "remote markdown image not neutralized: {clean}");
+        assert!(!clean.contains("<img"), "raw HTML tag not escaped: {clean}");
+        assert!(!clean.contains("javascript:"), "javascript URI not blocked: {clean}");
+        assert!(!clean.contains("obsidian:"), "obsidian URI not blocked: {clean}");
     }
 }

@@ -8,7 +8,7 @@ on:
       no_commit:
         description: "Upload MSIX as a Partner Center draft without submitting for certification"
         type: boolean
-        default: false
+        default: true
       release_notes:
         description: "Optional 'What's new in this version' text (defaults to GitHub Release notes)"
         type: string
@@ -27,36 +27,39 @@ env:
   VULKAN_SDK: "C:\\VulkanSDK\\1.4.363.0"
 
 jobs:
-  publish-store:
+  # Job 1: Build the MSIX with ZERO access to Partner Center secrets.
+  build-msix:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (!github.event.release.prerelease && !contains(github.event.release.body, '[skip-store]'))
+      (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event_name == 'release' && !github.event.release.prerelease && !contains(github.event.release.body, '[skip-store]'))
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      msix_name: ${{ steps.build-msix.outputs.msix_name }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
 
       - name: Setup Rust (MSVC)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri -> target
 
       - name: Cache LunarG Vulkan SDK
         id: vulkan-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: C:\VulkanSDK\1.4.363.0
           key: windows-vulkan-sdk-1.4.363.0
@@ -68,26 +71,31 @@ jobs:
           $ErrorActionPreference = "Stop"
           $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-$env:VULKAN_VERSION.exe"
           $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
-          curl.exe --fail --retry 3 -sSL -o $installer $url
+          curl.exe --proto =https --tlsv1.2 --fail --retry 3 -sSL -o $installer $url
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "LunarG") {
+            Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $installer
+            throw "Vulkan SDK Authenticode verification failed (status=$($sig.Status), subject=$($sig.SignerCertificate.Subject))"
+          }
           $proc = Start-Process -FilePath $installer `
             -ArgumentList @("--root", $env:VULKAN_SDK, "--accept-licenses", "--default-answer", "--confirm-command", "install") `
             -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Vulkan SDK install failed with exit code $($proc.ExitCode)" }
-          Remove-Item -Force -ErrorAction SilentlyContinue $installer
+          Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $installer
 
       - name: Verify Vulkan SDK & LLVM (libclang)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $vulkanBin = Join-Path $env:VULKAN_SDK "Bin"
-          if (-not (Test-Path (Join-Path $vulkanBin "glslc.exe"))) {
+          if (-not (Test-Path -LiteralPath (Join-Path $vulkanBin "glslc.exe"))) {
             throw "glslc.exe not found in $vulkanBin"
           }
           Add-Content -Path $env:GITHUB_PATH -Value $vulkanBin
 
           $llvmBin = "C:\Program Files\LLVM\bin"
-          if (-not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
-            choco install llvm -y --no-progress
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "libclang.dll"))) {
+            throw "Preinstalled LLVM libclang.dll not found at $llvmBin (refusing unpinned package install)"
           }
           Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$llvmBin"
 
@@ -104,11 +112,11 @@ jobs:
         shell: pwsh
         run: npm ci
 
-      - name: Cache llama.cpp runtime (b11819)
-        uses: actions/cache@v4
+      - name: Cache llama.cpp runtime archive (re-verified by SHA-256 in build-msix.ps1)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}\seda-llama-b11819
-          key: llama-b11819-win-vulkan-x64-c3b2484d
+          path: ${{ runner.temp }}\seda-llama-b11819\llama-b11819-bin-win-vulkan-x64.zip
+          key: llama-b11819-zip-win-vulkan-x64-c3b2484d
 
       - name: Build Microsoft Store MSIX
         id: build-msix
@@ -124,11 +132,28 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "msix_name=$($msix.Name)"
 
       - name: Upload MSIX workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.build-msix.outputs.msix_name }}
           path: ${{ steps.build-msix.outputs.msix_path }}
           retention-days: 30
+
+  # Job 2: Isolated publish job behind the `microsoft-store` GitHub Environment approval gate.
+  publish-store:
+    needs: build-msix
+    environment: microsoft-store
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download MSIX artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build-msix.outputs.msix_name }}
+          path: dist-msix
 
       - name: Check Partner Center secrets
         id: check-creds
@@ -147,12 +172,12 @@ jobs:
           )
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("ready=" + ($ready.ToString().ToLowerInvariant()))
           if (-not $ready) {
-            Write-Host "::warning::Partner Center secrets (PARTNER_CENTER_TENANT_ID, PARTNER_CENTER_SELLER_ID, PARTNER_CENTER_CLIENT_ID, PARTNER_CENTER_CLIENT_SECRET) are not configured yet. MSIX was built and uploaded as a workflow artifact, but Microsoft Store submission was skipped."
+            Write-Host "::warning::Partner Center secrets are not configured in the microsoft-store environment. MSIX artifact was built, but Store submission was skipped."
           }
 
       - name: Setup Microsoft Store Developer CLI
         if: steps.check-creds.outputs.ready == 'true'
-        uses: microsoft/microsoft-store-apppublisher@v1.4
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
         with:
           version: "v0.4.4"
 
@@ -164,14 +189,16 @@ jobs:
           PARTNER_CENTER_SELLER_ID: ${{ secrets.PARTNER_CENTER_SELLER_ID }}
           PARTNER_CENTER_CLIENT_ID: ${{ secrets.PARTNER_CENTER_CLIENT_ID }}
           PARTNER_CENTER_CLIENT_SECRET: ${{ secrets.PARTNER_CENTER_CLIENT_SECRET }}
-          MSIX_PATH: ${{ steps.build-msix.outputs.msix_path }}
+          MSIX_NAME: ${{ needs.build-msix.outputs.msix_name }}
           RELEASE_BODY: ${{ inputs.release_notes || github.event.release.body }}
           NO_COMMIT: ${{ inputs.no_commit }}
         run: |
           $ErrorActionPreference = "Stop"
+          $msixPath = Join-Path (Join-Path $PWD "dist-msix") $env:MSIX_NAME
+          if (-not (Test-Path -LiteralPath $msixPath)) { throw "Downloaded MSIX not found: $msixPath" }
           $pubArgs = @{
             ProductId  = $env:STORE_PRODUCT_ID
-            MsixPath   = $env:MSIX_PATH
+            MsixPath   = $msixPath
             SkipBuild  = $true
           }
           if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_BODY)) {

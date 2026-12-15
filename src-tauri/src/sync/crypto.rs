@@ -56,6 +56,9 @@ struct Envelope {
 pub enum EnvelopeError {
     PassphraseRequired,
     DecryptFailed,
+    /// A plaintext (`enc: false`) envelope was found while the vault is end-to-end encrypted.
+    /// Nothing legitimate writes these, so the file is treated as untrusted and ignored.
+    Unauthenticated,
     InvalidFormat(String),
 }
 
@@ -64,6 +67,7 @@ impl std::fmt::Display for EnvelopeError {
         match self {
             Self::PassphraseRequired => write!(f, "This synced vault is encrypted and requires your passphrase."),
             Self::DecryptFailed => write!(f, "Could not decrypt synced data — passphrase may not match."),
+            Self::Unauthenticated => write!(f, "A synced file was not encrypted although your vault is encrypted; it was ignored."),
             Self::InvalidFormat(s) => write!(f, "Invalid synced file format: {s}"),
         }
     }
@@ -279,6 +283,11 @@ pub fn open_envelope<T: DeserializeOwned>(
         );
         serde_json::from_slice(&pt).map_err(|e| EnvelopeError::InvalidFormat(e.to_string()))
     } else {
+        // With an active vault key only authenticated ciphertext is trusted: a plaintext envelope
+        // could have been written by anyone with access to the OneDrive folder.
+        if key.is_some() {
+            return Err(EnvelopeError::Unauthenticated);
+        }
         let val = env.payload.ok_or_else(|| EnvelopeError::InvalidFormat("missing payload".into()))?;
         serde_json::from_value(val).map_err(|e| EnvelopeError::InvalidFormat(e.to_string()))
     }
@@ -336,6 +345,12 @@ mod tests {
         let plain = seal_envelope("meetings/abc.json", &sample, None, None).unwrap();
         let opened_plain: Sample = open_envelope("meetings/abc.json", &plain, None).unwrap();
         assert_eq!(opened_plain, sample);
+
+        // A plaintext envelope planted in an encrypted vault must be refused, not trusted.
+        assert!(matches!(
+            open_envelope::<Sample>("meetings/abc.json", &plain, Some(&key)),
+            Err(EnvelopeError::Unauthenticated)
+        ));
     }
 
     #[test]

@@ -257,7 +257,8 @@ pub fn reconcile(s: &mut crate::settings::Settings) -> bool {
     exists(&s.whisper_model) && writing_ok
 }
 
-/// True if `path` has a local drive-letter prefix (rejects UNC, device paths, and forward-slash variants).
+/// True if `path` resides on a genuine local disk drive (rejects UNC paths, device paths,
+/// forward-slash UNC variants, and Windows mapped network/SMB drives before any file open).
 pub fn is_local_drive_path(path: &str) -> bool {
     use std::path::{Component, Prefix};
     let normalized = path.trim().replace('/', "\\");
@@ -272,37 +273,84 @@ pub fn is_local_drive_path(path: &str) -> bool {
     } else {
         normalized.as_str()
     };
-    matches!(Path::new(check).components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    let Some(Component::Prefix(p)) = Path::new(check).components().next() else {
+        return false;
+    };
+    let Prefix::Disk(letter) = p.kind() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        }
+        // Reject DRIVE_UNKNOWN (0), DRIVE_NO_ROOT_DIR (1), DRIVE_REMOTE (4), DRIVE_CDROM (5).
+        // Permit only DRIVE_REMOVABLE (2), DRIVE_FIXED (3), DRIVE_RAMDISK (6).
+        let root: Vec<u16> = format!("{}:\\\0", letter as char).encode_utf16().collect();
+        let dtype = unsafe { GetDriveTypeW(root.as_ptr()) };
+        matches!(dtype, 2 | 3 | 6)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = letter;
+        true
+    }
+}
+
+/// Validate a model or engine path and return its canonicalized string when allowed.
+/// Rejects network/SMB paths, symlinks escaping `models_dir()`, and (in Microsoft Store MSIX
+/// builds) any `llm_server` outside the read-only bundled `llama\` folder next to `seda.exe`.
+pub fn resolve_model_path(path: &str, engine: bool) -> Option<String> {
+    if !is_local_drive_path(path) {
+        return None;
+    }
+    // Reject symlinks/reparse points BEFORE canonicalize() so a symlink pointing to an SMB share
+    // cannot trigger an outbound NTLM open or DLL search-order redirection.
+    if std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let p = std::fs::canonicalize(path).ok()?;
+    let name_ok = !engine || p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("llama-server.exe"));
+    if !p.is_file() || !name_ok {
+        return None;
+    }
+    let to_clean = |c: &Path| {
+        let s = c.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    if engine {
+        if let Some(bundled_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("llama"))) {
+            if std::fs::canonicalize(bundled_dir).is_ok_and(|root| p.starts_with(&root)) {
+                return Some(to_clean(&p));
+            }
+        }
+        // Microsoft Store MSIX builds must ONLY execute the bundled llama-server.exe, never a
+        // sideloaded binary in user-writable %LOCALAPPDATA%\SedaModels.
+        if crate::update::is_store_managed() {
+            return None;
+        }
+    }
+    if std::fs::canonicalize(models_dir()).is_ok_and(|root| p.starts_with(&root)) {
+        return Some(to_clean(&p));
+    }
+    None
 }
 
 /// True if path is an existing file inside the models folder (or for the engine, a bundled
 /// `llama-server.exe` sitting in `llama\` next to `seda.exe`).
 pub fn is_model_path(path: &str, engine: bool) -> bool {
-    if !is_local_drive_path(path) {
-        return false; // network or non-local path
-    }
-    let Ok(p) = std::fs::canonicalize(path) else { return false };
-    let name_ok = !engine || p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("llama-server.exe"));
-    if !p.is_file() || !name_ok {
-        return false;
-    }
-    if std::fs::canonicalize(models_dir()).is_ok_and(|root| p.starts_with(&root)) {
-        return true;
-    }
-    if engine {
-        if let Some(bundled_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("llama"))) {
-            if std::fs::canonicalize(bundled_dir).is_ok_and(|root| p.starts_with(&root)) {
-                return true;
-            }
-        }
-    }
-    false
+    resolve_model_path(path, engine).is_some()
 }
 
-/// Where the voice detector lives (next to the speech model, or in the models folder).
+/// Where the voice detector lives (confined to the canonical models folder).
 pub fn vad_path(speech_model: &str) -> PathBuf {
     let beside = Path::new(speech_model).with_file_name(VAD.file);
-    if beside.exists() { beside } else { existing(&VAD).unwrap_or(beside) }
+    if beside.exists() && is_model_path(&beside.to_string_lossy(), false) {
+        beside
+    } else {
+        existing(&VAD).unwrap_or_else(|| models_dir().join(VAD.file))
+    }
 }
 
 // ---------- download ----------
@@ -314,7 +362,7 @@ pub fn download_missing(pack: &str, language: &str, progress: &dyn Fn(&str, u64,
         if existing(it).is_some() {
             continue;
         }
-        if cfg!(feature = "store") && it.id == "server" {
+        if crate::update::is_store_managed() && it.id == "server" {
             bail!("AI engine binary is missing from this Microsoft Store installation — repair or reinstall Seda");
         }
         if it.url.is_empty() {

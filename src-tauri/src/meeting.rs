@@ -758,7 +758,15 @@ pub fn write_notes(
     let user = core.settings.read().user_name.clone();
     let vocab = merge_vocab(&core.vocab(), others);
     let language = main_language(segs);
-    let end = segs.iter().map(|s| s.end.max(s.start)).fold(0.0f32, f32::max);
+    let end = segs
+        .iter()
+        .map(|s| {
+            let a = if s.start.is_finite() && s.start >= 0.0 { s.start } else { 0.0 };
+            let b = if s.end.is_finite() && s.end >= 0.0 { s.end } else { 0.0 };
+            a.max(b)
+        })
+        .fold(0.0f32, f32::max)
+        .min(86_400.0);
     let minutes = (end / 60.0).round() as u32;
     let full = with_context(&transcript_for_llm(segs), subject, others);
     // One note from the whole call, including a resume. Saved part notes are only for a long call
@@ -770,9 +778,15 @@ pub fn write_notes(
         return Ok((llm.meeting_single(&full, language, my_notes, &user, &vocab, minutes, template)?, Vec::new(), 0.0));
     }
     // Acquire `core.llm` per individual HTTP step so dictations, Fix, Ask, and settings toggles are
-    // not starved for 10-30 minutes across a long multi-part meeting.
-    let mut a = from;
-    while a <= end {
+    // not starved for 10-30 minutes across a long multi-part meeting. Use a bounded integer window
+    // index so extreme/corrupt f32 timestamps cannot stall `a += WINDOW_SECS` or trigger an LLM storm.
+    const MAX_NOTE_PARTS: usize = 144; // 24 hours of 10-minute windows
+    let start_from = if from.is_finite() && from >= 0.0 { from.min(end) } else { 0.0 };
+    for idx in 0..MAX_NOTE_PARTS {
+        let a = start_from + (idx as f32) * WINDOW_SECS;
+        if a > end {
+            break;
+        }
         let chunk = window(segs, a, a + WINDOW_SECS);
         if !chunk.is_empty() {
             log::log(format!("meeting notes: part {}", parts.len() + 1));
@@ -781,7 +795,6 @@ pub fn write_notes(
             let llm = guard.as_mut().ok_or_else(|| anyhow::anyhow!("the writing AI isn't running"))?;
             parts.push(llm.meeting_part(&body, language, &user, &vocab)?);
         }
-        a += WINDOW_SECS;
     }
     log::log(format!("meeting notes: merging {} parts", parts.len()));
     let notes = {

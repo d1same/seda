@@ -76,7 +76,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost; media-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost; media-src 'self'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       "devCsp": null
     }
   },
@@ -103,6 +103,7 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFBMjVENUJEN0ExNkZGRTYKUldUbS94WjZ2ZFVsR2l4SnBOSHBCa2RmYXQ0d2F2T0MzTkk4a2k1T1NKYWxVa1VtRlFLNW9JVXgK",
+      "requireSignedVersion": true,
       "endpoints": ["https://github.com/d1same/seda/releases/latest/download/latest.json"],
       "windows": { "installMode": "passive" }
     }

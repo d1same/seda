@@ -194,17 +194,35 @@ fn write_http_page(stream: &mut std::net::TcpStream, status: &str, title: &str, 
     let _ = stream.flush();
 }
 
-/// Interactive RFC 8252 browser OAuth2 + PKCE sign-in on Windows using dual-stack `localhost`.
+/// Bind both `127.0.0.1:<port>` and `[::1]:<port>` on the same ephemeral port so another local
+/// user on a shared Windows host cannot hijack `http://localhost:<port>/callback` via IPv6.
+/// Only allows IPv4-only if `[::1]:0` confirms IPv6 loopback itself is unavailable on the host.
+fn bind_loopback_dual_stack() -> anyhow::Result<(TcpListener, Option<TcpListener>, u16)> {
+    let ipv6_supported = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0))).is_ok();
+    for _ in 0..32 {
+        let v4 = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| anyhow::anyhow!("Could not open local sign-in port: {e}"))?;
+        let port = v4.local_addr()?.port();
+        if !ipv6_supported {
+            v4.set_nonblocking(true)?;
+            return Ok((v4, None, port));
+        }
+        match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))) {
+            Ok(v6) => {
+                v4.set_nonblocking(true)?;
+                v6.set_nonblocking(true)?;
+                return Ok((v4, Some(v6), port));
+            }
+            Err(_) => continue,
+        }
+    }
+    anyhow::bail!("Could not reserve an exclusive local sign-in port on both IPv4 and IPv6.")
+}
+
+/// Interactive RFC 8252 browser OAuth2 + PKCE sign-in on Windows using exclusive dual-stack `localhost`.
 pub fn run_loopback_oauth(client_id: &str, cancel: &AtomicBool) -> anyhow::Result<(TokenResponse, String, String)> {
     let (state, verifier, challenge) = pkce_pair()?;
-    let v4 = TcpListener::bind("127.0.0.1:0").map_err(|e| anyhow::anyhow!("Could not open local sign-in port: {e}"))?;
-    let port = v4.local_addr()?.port();
-    v4.set_nonblocking(true)?;
-    // Also listen on IPv6 loopback on the same port in case the browser resolves `localhost` to [::1].
-    let v6 = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))).ok();
-    if let Some(ref l) = v6 {
-        let _ = l.set_nonblocking(true);
-    }
+    let (v4, v6, port) = bind_loopback_dual_stack()?;
 
     let redirect_uri = format!("http://localhost:{port}/callback");
     let auth_url = build_authorize_url(client_id, &redirect_uri, &state, &challenge);
@@ -212,7 +230,7 @@ pub fn run_loopback_oauth(client_id: &str, cancel: &AtomicBool) -> anyhow::Resul
 
     let deadline = Instant::now() + Duration::from_secs(180);
     let code = loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::SeqCst) {
             anyhow::bail!("Sign-in cancelled.");
         }
         if Instant::now() >= deadline {
@@ -258,7 +276,32 @@ pub fn run_loopback_oauth(client_id: &str, cancel: &AtomicBool) -> anyhow::Resul
         break got_code;
     };
 
+    if cancel.load(Ordering::SeqCst) {
+        anyhow::bail!("Sign-in cancelled.");
+    }
     let tokens = exchange_code(client_id, &redirect_uri, &code, &verifier)?;
+    if cancel.load(Ordering::SeqCst) {
+        anyhow::bail!("Sign-in cancelled.");
+    }
     let (name, email) = fetch_profile(&tokens.access_token).unwrap_or_else(|_| ("OneDrive user".into(), String::new()));
+    if cancel.load(Ordering::SeqCst) {
+        anyhow::bail!("Sign-in cancelled.");
+    }
     Ok((tokens, name, email))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_stack_loopback_bind_owns_both_v4_and_v6_when_available() {
+        let (v4, v6, port) = bind_loopback_dual_stack().unwrap();
+        assert_eq!(v4.local_addr().unwrap().port(), port);
+        if let Some(l6) = v6 {
+            assert_eq!(l6.local_addr().unwrap().port(), port);
+            // Attempting a second bind on [::1]:port must fail because we hold exclusive ownership.
+            assert!(TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))).is_err());
+        }
+    }
 }

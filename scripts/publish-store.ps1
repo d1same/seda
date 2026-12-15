@@ -45,7 +45,8 @@ param(
   [switch]$SkipBuild,
   [switch]$NoCommit,
   [switch]$StatusOnly,
-  [switch]$ResetAfter
+  [switch]$ResetAfter,
+  [switch]$KeepAuth
 )
 
 $ErrorActionPreference = "Stop"
@@ -152,6 +153,7 @@ $cfgRes = Invoke-MsStore $Msstore @(
   "--clientId", $Creds.ClientId,
   "--clientSecret", $Creds.ClientSecret
 )
+$Creds.ClientSecret = ""
 if ($cfgRes.ExitCode -ne 0) {
   throw "msstore reconfigure failed with exit code $($cfgRes.ExitCode)"
 }
@@ -287,8 +289,9 @@ try {
     }
   }
 } finally {
-  if ($ResetAfter) {
-    # msstore reconfigure --reset prompts interactively in non-TTY CI; clear its local config folder directly
+  # Always remove persisted MSStore.CLI credentials on exit unless -KeepAuth was explicitly passed.
+  # Never call interactive `msstore reconfigure --reset`, which blocks in non-TTY CI.
+  if (-not $KeepAuth -or $ResetAfter) {
     $msstoreDir = Join-Path $env:LOCALAPPDATA "Microsoft\MSStore.CLI"
     if (Test-Path -LiteralPath $msstoreDir) {
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $msstoreDir

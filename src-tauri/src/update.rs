@@ -20,9 +20,11 @@ pub fn available() -> Option<UpdateInfo> {
     AVAILABLE.lock().clone()
 }
 
-fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
-    #[allow(unused_mut)]
+fn updater(app: &AppHandle, on_before_exit: Option<Box<dyn Fn() + Send + Sync>>) -> Result<tauri_plugin_updater::Updater, String> {
     let mut b = app.updater_builder();
+    if let Some(cb) = on_before_exit {
+        b = b.on_before_exit(cb);
+    }
     // Test builds can point at a test release instead of the real one.
     #[cfg(feature = "test-hooks")]
     if let Ok(url) = std::env::var("SEDA_UPDATE_URL") {
@@ -57,7 +59,7 @@ pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
     if is_store_managed() {
         return Ok(None);
     }
-    let found = updater(app)?.check().await.map_err(|e| e.to_string())?;
+    let found = updater(app, None)?.check().await.map_err(|e| e.to_string())?;
     let info = found.map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone().unwrap_or_default() });
     if let Some(i) = &info {
         crate::log::log(format!("update available: {}", i.version));
@@ -100,12 +102,33 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         }
     }
     let _reset = Reset;
-    let Some(update) = updater(app)?.check().await.map_err(|e| e.to_string())? else {
+    let before_exit = app.clone();
+    let Some(update) = updater(
+        app,
+        Some(Box::new(move || {
+            crate::graceful_shutdown_for_exit(&before_exit);
+        })),
+    )?
+    .check()
+    .await
+    .map_err(|e| e.to_string())?
+    else {
         return Err("Seda is already up to date".into());
     };
+    #[cfg(not(feature = "test-hooks"))]
+    if update.download_url.scheme() != "https" {
+        return Err("Update download URL must use HTTPS.".into());
+    }
+    if let Some(expected) = AVAILABLE.lock().as_ref() {
+        if expected.version != update.version {
+            return Err(format!(
+                "Update version changed from {} to {} — click Check again before installing.",
+                expected.version, update.version
+            ));
+        }
+    }
     crate::log::log(format!("installing update {}", update.version));
     let progress = app.clone();
-    let before_exit = app.clone();
     let mut done = 0u64;
     update
         .download_and_install(
@@ -113,9 +136,7 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
                 done += chunk as u64;
                 let _ = progress.emit("update-progress", serde_json::json!({ "done": done, "total": total }));
             },
-            move || {
-                crate::graceful_shutdown_for_exit(&before_exit);
-            },
+            || {},
         )
         .await
         .map_err(|e| e.to_string())?;

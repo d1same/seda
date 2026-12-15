@@ -57,31 +57,63 @@ if (-not (Test-Path -LiteralPath $MakePri)) {
   throw "makepri.exe not found next to $MakeAppx. Install the Windows 10/11 SDK."
 }
 
-# Ensure llama-server runtime directory exists (auto-download + SHA-256 verify for CI / clean PCs)
-if (-not (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
-  if ($NoDownloadLlama) {
-    throw "llama-server.exe not found in $LlamaDir. Run Seda setup once or pass -LlamaDir."
-  }
-  Write-Host "llama-server.exe not found in $LlamaDir; downloading pinned llama.cpp runtime (b11819)..."
+# Always verify pinned SHA-256 of the llama.cpp runtime archive (even on CI cache hits or local
+# builds) and extract into a fresh GUID temp directory before staging into the MSIX.
+$LlamaZipName = "llama-b11819-bin-win-vulkan-x64.zip"
+$LlamaZipPath = Join-Path $LlamaDir $LlamaZipName
+$VerifiedLlamaDir = $null
+if (-not $NoDownloadLlama) {
   New-Item -ItemType Directory -Force -Path $LlamaDir | Out-Null
-  $tmpZip = Join-Path $env:TEMP "llama-b11819-bin-win-vulkan-x64.zip"
-  $prevProgress = $ProgressPreference
-  $ProgressPreference = "SilentlyContinue"
-  try {
-    Invoke-WebRequest -Uri $LlamaZipUrl -OutFile $tmpZip -UseBasicParsing
-    $actualHash = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actualHash -ne $LlamaZipSha256) {
-      throw "SHA-256 mismatch for llama.cpp zip: expected $LlamaZipSha256, got $actualHash"
+  $needDownload = $true
+  if (Test-Path -LiteralPath $LlamaZipPath) {
+    $cachedHash = (Get-FileHash -LiteralPath $LlamaZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($cachedHash -eq $LlamaZipSha256) {
+      Write-Host "Verified cached llama.cpp archive SHA-256 ($LlamaZipPath)."
+      $needDownload = $false
+    } else {
+      Write-Warning "Cached llama.cpp archive failed SHA-256 verification (got $cachedHash); re-downloading."
+      Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $LlamaZipPath
     }
-    Expand-Archive -LiteralPath $tmpZip -DestinationPath $LlamaDir -Force
-  } finally {
-    $ProgressPreference = $prevProgress
-    if (Test-Path -LiteralPath $tmpZip) { Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $tmpZip }
   }
-  if (-not (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
-    throw "Downloaded llama.cpp archive did not contain llama-server.exe in $LlamaDir"
+  if ($needDownload) {
+    Write-Host "Downloading pinned llama.cpp runtime (b11819)..."
+    $tmpZip = Join-Path $env:TEMP ("seda-llama-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
+    try {
+      Invoke-WebRequest -Uri $LlamaZipUrl -OutFile $tmpZip -UseBasicParsing
+      $actualHash = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($actualHash -ne $LlamaZipSha256) {
+        throw "SHA-256 mismatch for llama.cpp zip: expected $LlamaZipSha256, got $actualHash"
+      }
+      Move-Item -LiteralPath $tmpZip -Destination $LlamaZipPath -Force
+    } finally {
+      $ProgressPreference = $prevProgress
+      if (Test-Path -LiteralPath $tmpZip) { Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $tmpZip }
+    }
   }
-  Write-Host "Verified and extracted llama.cpp runtime into $LlamaDir"
+  $VerifiedLlamaDir = Join-Path $env:TEMP ("seda-llama-extract-" + [Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $VerifiedLlamaDir | Out-Null
+  Expand-Archive -LiteralPath $LlamaZipPath -DestinationPath $VerifiedLlamaDir -Force
+  if (-not (Test-Path -LiteralPath (Join-Path $VerifiedLlamaDir "llama-server.exe"))) {
+    throw "Verified llama.cpp archive did not contain llama-server.exe"
+  }
+  $LlamaSourceDir = $VerifiedLlamaDir
+} else {
+  if (Test-Path -LiteralPath $LlamaZipPath) {
+    $actualHash = (Get-FileHash -LiteralPath $LlamaZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $LlamaZipSha256) {
+      throw "SHA-256 mismatch for local llama.cpp zip ($LlamaZipPath): expected $LlamaZipSha256, got $actualHash"
+    }
+    $VerifiedLlamaDir = Join-Path $env:TEMP ("seda-llama-extract-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $VerifiedLlamaDir | Out-Null
+    Expand-Archive -LiteralPath $LlamaZipPath -DestinationPath $VerifiedLlamaDir -Force
+    $LlamaSourceDir = $VerifiedLlamaDir
+  } elseif (-not (Test-Path -LiteralPath (Join-Path $LlamaDir "llama-server.exe"))) {
+    throw "llama-server.exe not found in $LlamaDir. Omit -NoDownloadLlama or place verified $LlamaZipName in $LlamaDir."
+  } else {
+    $LlamaSourceDir = $LlamaDir
+  }
 }
 
 # Resolve Cargo target directory (matches src-tauri/.cargo/config.toml "../../b")
@@ -153,14 +185,14 @@ if (-not $SkipBuild) {
   Push-Location $RepoRoot
   try {
     # Fetch crates first so Repair-VulkanShaderSteps can patch whisper-rs-sys even on a fresh CI runner
-    & cargo fetch --manifest-path (Join-Path $CargoDir "Cargo.toml")
+    & cargo fetch --locked --manifest-path (Join-Path $CargoDir "Cargo.toml")
     if ($LASTEXITCODE -ne 0) {
       throw "cargo fetch failed with exit code $LASTEXITCODE"
     }
     if (Get-Command Repair-VulkanShaderSteps -ErrorAction SilentlyContinue) {
       Repair-VulkanShaderSteps $TargetDir
     }
-    & npx.cmd tauri build --no-bundle --features store
+    & npx.cmd tauri build --no-bundle --features store -- --locked
     if ($LASTEXITCODE -ne 0) {
       throw "tauri build failed with exit code $LASTEXITCODE"
     }
@@ -179,9 +211,8 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
   }
 }
 
-# Stage MSIX layout
-$StageDir = Join-Path $env:TEMP "seda-msix-stage-$AppVersion"
-if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+# Stage MSIX layout in an unpredictable GUID temp directory
+$StageDir = Join-Path $env:TEMP ("seda-msix-stage-" + [Guid]::NewGuid().ToString("N"))
 $AssetsDir = Join-Path $StageDir "Assets"
 $StageLlama = Join-Path $StageDir "llama"
 New-Item -ItemType Directory -Force -Path $AssetsDir, $StageLlama | Out-Null
@@ -204,14 +235,17 @@ $LlamaPatterns = @(
   "LICENSE-LLVM-OpenMP"
 )
 foreach ($pat in $LlamaPatterns) {
-  Get-ChildItem -Path $LlamaDir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-ChildItem -Path $LlamaSourceDir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageLlama $_.Name) -Force
   }
 }
 foreach ($reqFile in @("llama-server.exe", "llama.dll", "ggml.dll", "ggml-base.dll")) {
   if (-not (Test-Path -LiteralPath (Join-Path $StageLlama $reqFile))) {
-    throw "Failed to stage required llama runtime file: $reqFile (check $LlamaDir)"
+    throw "Failed to stage required llama runtime file: $reqFile (check $LlamaSourceDir)"
   }
+}
+if ($VerifiedLlamaDir -and (Test-Path -LiteralPath $VerifiedLlamaDir)) {
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $VerifiedLlamaDir
 }
 
 # 3. Visual tile assets (base + scale-200 high-DPI + unplated taskbar/Start target sizes)

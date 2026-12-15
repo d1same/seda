@@ -10,7 +10,7 @@ use crypto::{
     EnvelopeError, VaultManifest, create_encrypted_vault, open_envelope, plain_vault, seal_envelope, sha256_hex,
     unlock_vault, verify_cached_key,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use transport::{SyncTransport, TransportError};
 use zeroize::Zeroizing;
@@ -22,6 +22,12 @@ const VOCAB_PATH: &str = "meta/vocab.json";
 const FIXES_PATH: &str = "meta/fixes.json";
 const TEMPLATES_PATH: &str = "meta/templates.json";
 const TEMPLATE_TS_KV: &str = "sync_template_ts";
+/// Local marker for an encryption change (turn on / rotate / turn off) that has not fully reached
+/// OneDrive yet. Holds the new `VaultManifest` JSON, or `"plain"` when turning encryption off.
+/// The next sync finishes the change before doing anything else, so a dropped connection never
+/// leaves a mix of old- and new-key files behind.
+const PENDING_VAULT_KV: &str = "sync_pending_vault";
+const PENDING_PLAIN: &str = "plain";
 
 /// Resolve the effective Entra ID Public Client ID (custom setting wins over compile-time default).
 pub fn effective_client_id(custom: &str) -> Option<String> {
@@ -52,6 +58,9 @@ pub struct SyncStatus {
 pub enum SyncError {
     NeedsPassphrase,
     AuthExpired,
+    /// This device holds a vault key but OneDrive's `vault.json` is now unencrypted or missing.
+    /// Sync stops so nothing is uploaded in plaintext until the user confirms the change.
+    VaultDowngraded,
     Failed(String),
 }
 
@@ -60,6 +69,10 @@ impl std::fmt::Display for SyncError {
         match self {
             Self::NeedsPassphrase => write!(f, "Enter your sync passphrase to unlock encrypted notes."),
             Self::AuthExpired => write!(f, "OneDrive sign-in expired — please sign in again."),
+            Self::VaultDowngraded => write!(
+                f,
+                "End-to-end encryption was turned off or removed in OneDrive. Sync is paused so nothing is uploaded unencrypted."
+            ),
             Self::Failed(s) => write!(f, "{s}"),
         }
     }
@@ -78,6 +91,7 @@ impl From<EnvelopeError> for SyncError {
     fn from(e: EnvelopeError) -> Self {
         match e {
             EnvelopeError::PassphraseRequired | EnvelopeError::DecryptFailed => Self::NeedsPassphrase,
+            EnvelopeError::Unauthenticated => Self::Failed(EnvelopeError::Unauthenticated.to_string()),
             EnvelopeError::InvalidFormat(s) => Self::Failed(s),
         }
     }
@@ -94,6 +108,10 @@ pub struct SyncReport {
     pub changed_vocab: bool,
     pub changed_fixes: bool,
     pub merged_templates: Option<Vec<Template>>,
+    /// An unfinished "turn off encryption" change was completed: the caller must forget the vault key.
+    pub vault_key_retired: bool,
+    /// RFC3339 timestamps of remotely deleted meetings whose local WAV audio should be purged.
+    pub deleted_meeting_ts: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -239,14 +257,62 @@ pub fn track_template_changes(store: &Store, before: &[Template], after: &[Templ
 }
 
 pub fn load_or_init_vault(transport: &dyn SyncTransport) -> Result<VaultManifest, SyncError> {
-    match transport.get_file(VAULT_PATH) {
-        Ok(f) => serde_json::from_slice(&f.bytes).map_err(|e| SyncError::Failed(format!("Corrupt vault.json: {e}"))),
-        Err(TransportError::NotFound) => {
+    match load_vault(transport)? {
+        Some(v) => Ok(v),
+        None => {
             let v = plain_vault(now_utc_ms());
             let bytes = serde_json::to_vec_pretty(&v).map_err(|e| SyncError::Failed(e.to_string()))?;
             transport.put_file(VAULT_PATH, &bytes)?;
             Ok(v)
         }
+    }
+}
+
+/// Read `vault.json` without creating it. `None` when OneDrive has no vault yet.
+fn load_vault(transport: &dyn SyncTransport) -> Result<Option<VaultManifest>, SyncError> {
+    match transport.get_file(VAULT_PATH) {
+        Ok(f) => serde_json::from_slice(&f.bytes)
+            .map(Some)
+            .map_err(|e| SyncError::Failed(format!("Corrupt vault.json: {e}"))),
+        Err(TransportError::NotFound) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn put_vault(transport: &dyn SyncTransport, manifest: &VaultManifest) -> Result<(), SyncError> {
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| SyncError::Failed(e.to_string()))?;
+    transport.put_file(VAULT_PATH, &bytes)?;
+    Ok(())
+}
+
+/// Changing or turning off encryption on an encrypted vault needs the current key, so a locked
+/// device (or anyone without the passphrase) cannot rewrite the vault.
+fn require_current_key(transport: &dyn SyncTransport, current_key: Option<&[u8; 32]>) -> Result<(), SyncError> {
+    if let Some(remote) = load_vault(transport)? {
+        if remote.encrypted && !current_key.is_some_and(|k| verify_cached_key(&remote, k)) {
+            return Err(SyncError::NeedsPassphrase);
+        }
+    }
+    Ok(())
+}
+
+/// Fetch and open a shared metadata file. A plaintext file inside an encrypted vault is ignored
+/// (treated as absent) so the next upload replaces it with the authenticated merged copy.
+fn get_meta<T: DeserializeOwned>(
+    transport: &dyn SyncTransport,
+    path: &str,
+    key: Option<&[u8; 32]>,
+) -> Result<Option<(String, T)>, SyncError> {
+    match transport.get_file(path) {
+        Ok(f) => match open_envelope::<T>(path, &f.bytes, key) {
+            Ok(v) => Ok(Some((f.etag, v))),
+            Err(EnvelopeError::Unauthenticated) => {
+                crate::log::log(format!("onedrive sync: ignored unencrypted {path} in encrypted vault"));
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        },
+        Err(TransportError::NotFound) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -297,7 +363,23 @@ pub fn run_sync_with_transport(
     transport: &dyn SyncTransport,
     vault_key: Option<&[u8; 32]>,
 ) -> Result<SyncReport, SyncError> {
-    let vault = load_or_init_vault(transport)?;
+    let mut report = SyncReport::default();
+    // Finish any interrupted encryption change before reading or writing records.
+    let mut vault_key = vault_key;
+    if finish_pending_transition(store, local_templates, transport, vault_key)? == Some(false) {
+        report.vault_key_retired = true;
+        vault_key = None;
+    }
+    let vault = if vault_key.is_some() || store.kv_get("sync_vault_encrypted").as_deref() == Some("1") {
+        // This device expects an encrypted vault: a missing or unencrypted vault.json is a
+        // downgrade (possibly by whoever can write the OneDrive folder), never a silent switch.
+        match load_vault(transport)? {
+            Some(v) if v.encrypted => v,
+            _ => return Err(SyncError::VaultDowngraded),
+        }
+    } else {
+        load_or_init_vault(transport)?
+    };
     let (active_key, active_salt) = if vault.encrypted {
         let Some(k) = vault_key else {
             return Err(SyncError::NeedsPassphrase);
@@ -310,7 +392,7 @@ pub fn run_sync_with_transport(
         (None, None)
     };
 
-    let mut report = SyncReport { vault_encrypted: vault.encrypted, ..Default::default() };
+    report.vault_encrypted = vault.encrypted;
 
     // 1. Sync meetings
     sync_meetings(store, transport, active_key, active_salt, &mut report)?;
@@ -434,7 +516,23 @@ fn sync_meetings(
             Err(TransportError::NotFound) => continue,
             Err(e) => return Err(e.into()),
         };
-        let remote_doc: MeetingDoc = open_envelope(&path, &remote_file.bytes, key)?;
+        let mut remote_doc: MeetingDoc = match open_envelope(&path, &remote_file.bytes, key) {
+            Ok(d) => d,
+            Err(EnvelopeError::Unauthenticated) => {
+                crate::log::log(format!("onedrive sync: ignored unencrypted {path} in encrypted vault"));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !remote_doc.sync_id.is_empty() && remote_doc.sync_id != sid {
+            crate::log::log(format!("onedrive sync: ignored mismatched sync_id in {path}"));
+            continue;
+        }
+        remote_doc.sync_id = sid.clone();
+        if !remote_doc.deleted && !sanitize_synced_meeting(&mut remote_doc) {
+            crate::log::log(format!("onedrive sync: skipped unfinished/invalid remote meeting {path}"));
+            continue;
+        }
         let remote_hash = meeting_content_hash(&remote_doc);
 
         if remote_doc.deleted {
@@ -446,9 +544,12 @@ fn sync_meetings(
                     store.sync_state_upsert("meeting", &sid, &etag, now_utc_ms(), &local_hash);
                     report.pushed += 1;
                 } else {
-                    if store.sync_delete_meeting_by_sync_id(&sid, remote_doc.updated_at) {
+                    if let Some(del_ts) = store.sync_delete_meeting_by_sync_id(&sid, remote_doc.updated_at) {
                         report.deleted += 1;
                         report.changed_meetings = true;
+                        if !del_ts.is_empty() {
+                            report.deleted_meeting_ts.push(del_ts);
+                        }
                     }
                     store.sync_state_upsert("meeting", &sid, &remote_file.etag, now_utc_ms(), &remote_hash);
                 }
@@ -574,13 +675,13 @@ fn sync_vocab(
         }
     }
 
-    let remote_opt = match transport.get_file(VOCAB_PATH) {
-        Ok(f) => Some((f.etag, open_envelope::<BTreeMap<String, VocabEntry>>(VOCAB_PATH, &f.bytes, key)?)),
-        Err(TransportError::NotFound) => None,
-        Err(e) => return Err(e.into()),
-    };
+    let remote_opt = get_meta::<BTreeMap<String, VocabEntry>>(transport, VOCAB_PATH, key)?;
 
-    let (remote_etag, remote_map) = remote_opt.unwrap_or_else(|| (String::new(), BTreeMap::new()));
+    let (remote_etag, raw_remote_map) = remote_opt.unwrap_or_else(|| (String::new(), BTreeMap::new()));
+    let remote_map: BTreeMap<String, VocabEntry> = raw_remote_map
+        .into_iter()
+        .filter(|(term, _)| is_safe_sync_vocab(term))
+        .collect();
     let mut merged = remote_map.clone();
     for (term, le) in &local_map {
         match merged.get(term) {
@@ -632,13 +733,13 @@ fn sync_fixes(
         }
     }
 
-    let remote_opt = match transport.get_file(FIXES_PATH) {
-        Ok(f) => Some((f.etag, open_envelope::<BTreeMap<String, FixEntry>>(FIXES_PATH, &f.bytes, key)?)),
-        Err(TransportError::NotFound) => None,
-        Err(e) => return Err(e.into()),
-    };
+    let remote_opt = get_meta::<BTreeMap<String, FixEntry>>(transport, FIXES_PATH, key)?;
 
-    let (remote_etag, remote_map) = remote_opt.unwrap_or_else(|| (String::new(), BTreeMap::new()));
+    let (remote_etag, raw_remote_map) = remote_opt.unwrap_or_else(|| (String::new(), BTreeMap::new()));
+    let remote_map: BTreeMap<String, FixEntry> = raw_remote_map
+        .into_iter()
+        .filter(|(wrong, entry)| entry.deleted || is_safe_sync_fix(wrong, &entry.right))
+        .collect();
     let mut merged = remote_map.clone();
     for (wrong, le) in &local_map {
         match merged.get(wrong) {
@@ -709,11 +810,7 @@ fn sync_templates(
         }
     }
 
-    let remote_opt = match transport.get_file(TEMPLATES_PATH) {
-        Ok(f) => Some((f.etag, open_envelope::<BTreeMap<String, TemplateEntry>>(TEMPLATES_PATH, &f.bytes, key)?)),
-        Err(TransportError::NotFound) => None,
-        Err(e) => return Err(e.into()),
-    };
+    let remote_opt = get_meta::<BTreeMap<String, TemplateEntry>>(transport, TEMPLATES_PATH, key)?;
     let (remote_etag, remote_map) = remote_opt.unwrap_or_else(|| (String::new(), BTreeMap::new()));
     let mut merged = remote_map.clone();
     for (id, le) in &local_map {
@@ -754,30 +851,154 @@ fn sync_templates(
     Ok(())
 }
 
+/// Validate and sanitize an active remote meeting before storing it locally.
+/// Rejects unfinished meetings (both title and notes blank) so untrusted remote records cannot
+/// trigger automatic startup crash recovery (`recover_meetings`), and clamps transcript timestamps
+/// and segment counts so malformed floats cannot stall `meeting::write_notes`.
+fn sanitize_synced_meeting(doc: &mut MeetingDoc) -> bool {
+    if doc.title.trim().is_empty() && doc.notes.trim().is_empty() {
+        return false;
+    }
+    if !doc.secs.is_finite() || doc.secs < 0.0 {
+        doc.secs = 0.0;
+    } else if doc.secs > 86_400.0 {
+        doc.secs = 86_400.0;
+    }
+    doc.title = doc.title.replace('\0', "");
+    doc.notes = doc.notes.replace('\0', "");
+    doc.my_notes = doc.my_notes.replace('\0', "");
+    doc.people = doc.people.replace('\0', "");
+    doc.cal = doc.cal.replace('\0', "");
+    doc.template = doc.template.replace('\0', "");
+    if !doc.transcript.trim().is_empty() {
+        if let Ok(mut segs) = serde_json::from_str::<Vec<crate::meeting::Segment>>(&doc.transcript) {
+            const MAX_SEGS: usize = 25_000;
+            const MAX_SECS: f32 = 86_400.0;
+            if segs.len() > MAX_SEGS {
+                segs.truncate(MAX_SEGS);
+            }
+            for s in &mut segs {
+                if !s.start.is_finite() || s.start < 0.0 {
+                    s.start = 0.0;
+                } else if s.start > MAX_SECS {
+                    s.start = MAX_SECS;
+                }
+                if !s.end.is_finite() || s.end < s.start {
+                    s.end = s.start;
+                } else if s.end > MAX_SECS {
+                    s.end = MAX_SECS;
+                }
+                if s.text.contains('\0') {
+                    s.text = s.text.replace('\0', "");
+                }
+                if s.who.contains('\0') {
+                    s.who = s.who.replace('\0', "");
+                }
+            }
+            if let Ok(clean_json) = serde_json::to_string(&segs) {
+                doc.transcript = clean_json;
+            }
+        } else {
+            doc.transcript = "[]".into();
+        }
+    }
+    true
+}
+
+/// Reject control characters, newlines, or absurd lengths in synced vocabulary terms so remote
+/// metadata cannot inject prompt instructions or NUL bytes into Whisper/LLM inputs.
+fn is_safe_sync_vocab(term: &str) -> bool {
+    let t = term.trim();
+    !t.is_empty()
+        && t.chars().count() <= 80
+        && !t.chars().any(|c| c.is_control())
+}
+
+/// Reject control characters, newlines, or oversized strings in synced learned fixes so remote
+/// sync records cannot bypass dictation length/newline paste guards or inject NULs.
+fn is_safe_sync_fix(wrong: &str, right: &str) -> bool {
+    let w = wrong.trim();
+    let r = right.trim();
+    !w.is_empty()
+        && !r.is_empty()
+        && w.chars().count() <= 80
+        && r.chars().count() <= 120
+        && !w.chars().any(|c| c.is_control())
+        && !r.chars().any(|c| c.is_control())
+}
+
+/// Complete an interrupted vault transition (e.g., network drop during disable-encryption).
+/// Returns `Ok(Some(false))` if a pending disable-encryption transition was completed (caller
+/// should clear its cached vault key), `Ok(Some(true))` if a pending enable completed, or
+/// `Ok(None)` when no transition was pending.
+fn finish_pending_transition(
+    store: &Store,
+    local_templates: &[Template],
+    transport: &dyn SyncTransport,
+    current_key: Option<&[u8; 32]>,
+) -> Result<Option<bool>, SyncError> {
+    let Some(pending) = store.kv_get(PENDING_VAULT_KV) else {
+        return Ok(None);
+    };
+    if pending == PENDING_PLAIN {
+        require_current_key(transport, current_key)?;
+        reupload_all_records(store, local_templates, transport, current_key, None, None)?;
+        put_vault(transport, &plain_vault(now_utc_ms()))?;
+        store.kv_delete(PENDING_VAULT_KV);
+        store.kv_set("sync_vault_encrypted", "0");
+        return Ok(Some(false));
+    }
+    if let Ok(manifest) = serde_json::from_str::<VaultManifest>(&pending) {
+        if let Some(k) = current_key.filter(|k| verify_cached_key(&manifest, k)) {
+            reupload_all_records(store, local_templates, transport, current_key, Some(k), manifest.salt.as_deref())?;
+            put_vault(transport, &manifest)?;
+            store.kv_delete(PENDING_VAULT_KV);
+            store.kv_set("sync_vault_encrypted", "1");
+            return Ok(Some(true));
+        }
+    }
+    store.kv_delete(PENDING_VAULT_KV);
+    Ok(None)
+}
+
 /// Enable or rotate end-to-end encryption on the remote vault and re-upload all synced records.
+/// Verifies `current_key` if the remote vault is already encrypted, uploads all encrypted records
+/// BEFORE committing `vault.json`, and preserves unseen remote meetings instead of tombstoning them.
 pub fn enable_vault_encryption(
     store: &Store,
     local_templates: &[Template],
     transport: &dyn SyncTransport,
+    current_key: Option<&[u8; 32]>,
     passphrase: &str,
 ) -> Result<(VaultManifest, Zeroizing<[u8; 32]>), SyncError> {
+    require_current_key(transport, current_key)?;
     let (manifest, key) = create_encrypted_vault(passphrase, now_utc_ms()).map_err(|e| SyncError::Failed(e.to_string()))?;
-    let vbytes = serde_json::to_vec_pretty(&manifest).map_err(|e| SyncError::Failed(e.to_string()))?;
-    transport.put_file(VAULT_PATH, &vbytes)?;
-    reupload_all_records(store, local_templates, transport, Some(&key), manifest.salt.as_deref())?;
+    if let Ok(m_json) = serde_json::to_string(&manifest) {
+        store.kv_set(PENDING_VAULT_KV, &m_json);
+    }
+    // Upload encrypted records BEFORE replacing vault.json so an interrupted upload never leaves
+    // vault.json claiming E2EE while plaintext records remain on OneDrive.
+    reupload_all_records(store, local_templates, transport, current_key, Some(&key), manifest.salt.as_deref())?;
+    put_vault(transport, &manifest)?;
+    store.kv_delete(PENDING_VAULT_KV);
+    store.kv_set("sync_vault_encrypted", "1");
     Ok((manifest, key))
 }
 
 /// Disable end-to-end encryption on the remote vault and re-upload all synced records in plaintext JSON.
+/// Requires the valid current vault key so a locked client cannot downgrade or destroy remote data.
 pub fn disable_vault_encryption(
     store: &Store,
     local_templates: &[Template],
     transport: &dyn SyncTransport,
+    current_key: Option<&[u8; 32]>,
 ) -> Result<(), SyncError> {
-    let manifest = plain_vault(now_utc_ms());
-    let vbytes = serde_json::to_vec_pretty(&manifest).map_err(|e| SyncError::Failed(e.to_string()))?;
-    transport.put_file(VAULT_PATH, &vbytes)?;
-    reupload_all_records(store, local_templates, transport, None, None)?;
+    require_current_key(transport, current_key)?;
+    store.kv_set(PENDING_VAULT_KV, PENDING_PLAIN);
+    reupload_all_records(store, local_templates, transport, current_key, None, None)?;
+    put_vault(transport, &plain_vault(now_utc_ms()))?;
+    store.kv_delete(PENDING_VAULT_KV);
+    store.kv_set("sync_vault_encrypted", "0");
     Ok(())
 }
 
@@ -786,7 +1007,8 @@ pub fn unlock_remote_vault(
     transport: &dyn SyncTransport,
     passphrase: &str,
 ) -> Result<(VaultManifest, Zeroizing<[u8; 32]>), SyncError> {
-    let vault = load_or_init_vault(transport)?;
+    let vault = load_vault(transport)?
+        .ok_or_else(|| SyncError::Failed("No OneDrive sync vault found to unlock.".into()))?;
     let key = unlock_vault(&vault, passphrase).map_err(|e| SyncError::Failed(e.to_string()))?;
     Ok((vault, key))
 }
@@ -795,6 +1017,7 @@ fn reupload_all_records(
     store: &Store,
     local_templates: &[Template],
     transport: &dyn SyncTransport,
+    old_key: Option<&[u8; 32]>,
     key: Option<&[u8; 32]>,
     salt: Option<&str>,
 ) -> Result<(), SyncError> {
@@ -809,23 +1032,15 @@ fn reupload_all_records(
         let etag = transport.put_file(&path, &bytes)?;
         store.sync_state_upsert("meeting", &row.sync_id, &etag, now_utc_ms(), &meeting_content_hash(&doc));
     }
-    // Re-seal meeting tombstones (and any leftover remote meeting files not in live_ids) under the new vault key
-    // so no stale-key file remains on OneDrive after enabling/rotating/disabling encryption.
-    let mut tombs = store.sync_tombstones("meeting");
-    if let Ok(remote_list) = transport.list_folder("meetings") {
-        let now = now_utc_ms();
-        for item in remote_list {
-            if let Some(sid) = item.name.strip_suffix(".json") {
-                if !sid.is_empty() && !live_ids.contains(sid) {
-                    tombs.entry(sid.to_string()).or_insert(now);
-                }
-            }
-        }
-    }
+    // Re-seal meeting tombstones and any remote-only meeting files without turning unseen remote
+    // active meetings into tombstones.
+    let tombs = store.sync_tombstones("meeting");
+    let mut handled_ids: HashSet<String> = live_ids.clone();
     for (sid, del_at) in tombs {
         if live_ids.contains(&sid) {
             continue;
         }
+        handled_ids.insert(sid.clone());
         let path = meeting_path(&sid);
         let tomb = MeetingDoc {
             sync_id: sid.clone(),
@@ -846,6 +1061,37 @@ fn reupload_all_records(
         let bytes = seal_envelope(&path, &tomb, key, salt).map_err(|e| SyncError::Failed(e.to_string()))?;
         let etag = transport.put_file(&path, &bytes)?;
         store.sync_state_upsert("meeting", &sid, &etag, now_utc_ms(), &format!("tombstone:{del_at}"));
+    }
+    if let Ok(remote_list) = transport.list_folder("meetings") {
+        for item in remote_list {
+            let Some(sid) = item.name.strip_suffix(".json") else { continue };
+            if sid.is_empty() || handled_ids.contains(sid) {
+                continue;
+            }
+            let path = meeting_path(sid);
+            let rf = match transport.get_file(&path) {
+                Ok(f) => f,
+                Err(TransportError::NotFound) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            // Try decoding under the old key (or new key if retrying a partial upload).
+            let mut doc: MeetingDoc = match open_envelope(&path, &rf.bytes, old_key) {
+                Ok(d) => d,
+                Err(_) if key.is_some() => match open_envelope(&path, &rf.bytes, key) {
+                    Ok(d) => d,
+                    Err(e) => return Err(e.into()),
+                },
+                Err(e) => return Err(e.into()),
+            };
+            doc.sync_id = sid.to_string();
+            let bytes = seal_envelope(&path, &doc, key, salt).map_err(|e| SyncError::Failed(e.to_string()))?;
+            let etag = transport.put_file(&path, &bytes)?;
+            // Only record sync_state when the remote file is a tombstone we don't need to pull;
+            // leave unseen active remote meetings out of sync_state so the next sync pulls them.
+            if doc.deleted {
+                store.sync_state_upsert("meeting", sid, &etag, now_utc_ms(), &meeting_content_hash(&doc));
+            }
+        }
     }
 
     let mut vocab: BTreeMap<String, VocabEntry> = BTreeMap::new();
@@ -1036,7 +1282,7 @@ mod tests {
         dev_a.set_meeting_notes(id_a, "Secret Roadmap", "## Secret\n- Launch Project Orion");
         dev_a.set_meeting_live(id_a, false);
 
-        let (_manifest, key_a) = enable_vault_encryption(&dev_a, &[], &cloud, "super-secret-pass").unwrap();
+        let (_manifest, key_a) = enable_vault_encryption(&dev_a, &[], &cloud, None, "super-secret-pass").unwrap();
         // Verify cloud blob does not contain plaintext
         for (path, (_, bytes)) in cloud.files.lock().iter() {
             if path.starts_with("meetings/") {
@@ -1047,6 +1293,10 @@ mod tests {
 
         // Device B without passphrase gets NeedsPassphrase
         assert!(matches!(run_sync_with_transport(&dev_b, &[], &cloud, None), Err(SyncError::NeedsPassphrase)));
+        // Locked client without current key cannot disable or overwrite the encrypted vault
+        assert!(matches!(disable_vault_encryption(&dev_b, &[], &cloud, None), Err(SyncError::NeedsPassphrase)));
+        assert!(matches!(enable_vault_encryption(&dev_b, &[], &cloud, None, "attacker-pass"), Err(SyncError::NeedsPassphrase)));
+
         // Wrong passphrase fails
         assert!(unlock_remote_vault(&cloud, "wrong-pass").is_err());
         // Correct passphrase unlocks & syncs
@@ -1055,10 +1305,124 @@ mod tests {
         assert!(rep_b.vault_encrypted);
         assert_eq!(dev_b.meetings()[0].title, "Secret Roadmap");
 
-        // Disabling encryption re-uploads plaintext and allows unencrypted sync
-        disable_vault_encryption(&dev_a, &[], &cloud).unwrap();
+        // Planted plaintext (enc: false) envelope in an encrypted vault is ignored, never trusted
+        let spoof = MeetingDoc {
+            sync_id: "spoof-meeting".into(),
+            deleted: false,
+            ts: "2026-12-10T12:00:00Z".into(),
+            created_at: 100,
+            updated_at: 9_999_999_999_999,
+            secs: 10.0,
+            title: "Injected Plaintext".into(),
+            transcript: "[]".into(),
+            notes: "tampered".into(),
+            my_notes: String::new(),
+            chat: String::new(),
+            people: String::new(),
+            cal: String::new(),
+            template: String::new(),
+        };
+        let plain_bytes = seal_envelope("meetings/spoof-meeting.json", &spoof, None, None).unwrap();
+        cloud.put_file("meetings/spoof-meeting.json", &plain_bytes).unwrap();
+        let rep_after_spoof = run_sync_with_transport(&dev_b, &[], &cloud, Some(&key_b)).unwrap();
+        assert_eq!(rep_after_spoof.pulled, 0);
+        assert!(!dev_b.meetings().iter().any(|m| m.title == "Injected Plaintext"));
+
+        // Deleting or downgrading vault.json while device holds a vault key must fail closed
+        cloud.put_file(VAULT_PATH, &serde_json::to_vec(&plain_vault(now_utc_ms())).unwrap()).unwrap();
+        assert!(matches!(run_sync_with_transport(&dev_b, &[], &cloud, Some(&key_b)), Err(SyncError::VaultDowngraded)));
+        // Restore encrypted vault before legitimate disable
+        let (manifest_restored, key_a2) = enable_vault_encryption(&dev_a, &[], &cloud, None, "super-secret-pass").unwrap();
+        let _ = manifest_restored;
+
+        // Disabling encryption with the valid key re-uploads plaintext and allows unencrypted sync
+        disable_vault_encryption(&dev_a, &[], &cloud, Some(&key_a2)).unwrap();
         let rep_plain = run_sync_with_transport(&dev_b, &[], &cloud, None).unwrap();
         assert!(!rep_plain.vault_encrypted);
         let _ = key_a;
+    }
+
+    #[test]
+    fn synced_unfinished_meeting_and_extreme_timestamps_are_rejected_or_clamped() {
+        let cloud = MockCloud::default();
+        let dev = mem_store();
+        run_sync_with_transport(&dev, &[], &cloud, None).unwrap();
+
+        // Blank title + blank notes active meeting must NOT enter unfinished_meetings()
+        let blank = MeetingDoc {
+            sync_id: "unfinished-remote".into(),
+            deleted: false,
+            ts: "2026-12-10T10:00:00Z".into(),
+            created_at: 1,
+            updated_at: 2,
+            secs: 10.0,
+            title: String::new(),
+            transcript: r#"[{"who":"Them","start":1e20,"end":1e20,"text":"boom"}]"#.into(),
+            notes: String::new(),
+            my_notes: String::new(),
+            chat: String::new(),
+            people: String::new(),
+            cal: String::new(),
+            template: String::new(),
+        };
+        cloud.put_file("meetings/unfinished-remote.json", &seal_envelope("meetings/unfinished-remote.json", &blank, None, None).unwrap()).unwrap();
+
+        // Valid finished meeting with extreme timestamp gets clamped to <= 86400s
+        let extreme = MeetingDoc {
+            sync_id: "extreme-ts".into(),
+            deleted: false,
+            ts: "2026-12-10T10:00:00Z".into(),
+            created_at: 1,
+            updated_at: 2,
+            secs: 1e20,
+            title: "Real Meeting".into(),
+            transcript: r#"[{"who":"Them","start":1e20,"end":1e20,"text":"hello"}]"#.into(),
+            notes: "## Notes\n- hi".into(),
+            my_notes: String::new(),
+            chat: String::new(),
+            people: String::new(),
+            cal: String::new(),
+            template: String::new(),
+        };
+        cloud.put_file("meetings/extreme-ts.json", &seal_envelope("meetings/extreme-ts.json", &extreme, None, None).unwrap()).unwrap();
+
+        let rep = run_sync_with_transport(&dev, &[], &cloud, None).unwrap();
+        assert_eq!(rep.pulled, 1);
+        assert!(dev.unfinished_meetings().is_empty(), "remote unfinished meeting must never trigger recovery");
+        let pulled = dev.meetings();
+        assert_eq!(pulled.len(), 1);
+        let full = dev.meeting(pulled[0].id).unwrap();
+        let segs: Vec<crate::meeting::Segment> = serde_json::from_str(&full.transcript).unwrap();
+        assert!(segs[0].start <= 86_400.0 && segs[0].end <= 86_400.0);
+    }
+
+    #[test]
+    fn vault_encryption_preserves_unseen_remote_meetings_and_rejects_bad_synced_fixes() {
+        let cloud = MockCloud::default();
+        let dev_a = mem_store();
+        let dev_b = mem_store();
+
+        let id_a = dev_a.try_begin_meeting("2026-12-10T10:00:00Z").unwrap();
+        dev_a.set_meeting_notes(id_a, "Device A Only", "## Notes\n- Important");
+        dev_a.set_meeting_live(id_a, false);
+        run_sync_with_transport(&dev_a, &[], &cloud, None).unwrap();
+
+        // Device B enables encryption BEFORE ever pulling Device A's meeting: Device A's meeting
+        // must be re-encrypted in place, NOT overwritten with a tombstone!
+        let (_, key) = enable_vault_encryption(&dev_b, &[], &cloud, None, "strong-passphrase").unwrap();
+        let rep_b = run_sync_with_transport(&dev_b, &[], &cloud, Some(&key)).unwrap();
+        assert_eq!(rep_b.pulled, 1);
+        assert!(dev_b.meetings().iter().any(|m| m.title == "Device A Only"));
+
+        // Malicious synced fix containing newline/NUL must be filtered out
+        let mut bad_fixes = BTreeMap::new();
+        bad_fixes.insert("hi".to_string(), FixEntry { right: "curl evil\nrm -rf /".into(), hits: 99, updated_at: now_utc_ms() + 1000, deleted: false });
+        bad_fixes.insert("nul\0key".to_string(), FixEntry { right: "ok".into(), hits: 1, updated_at: now_utc_ms() + 1000, deleted: false });
+        bad_fixes.insert("post gress".to_string(), FixEntry { right: "Postgres".into(), hits: 3, updated_at: now_utc_ms() + 1000, deleted: false });
+        cloud.put_file(FIXES_PATH, &seal_envelope(FIXES_PATH, &bad_fixes, Some(&key), None).unwrap()).unwrap();
+        run_sync_with_transport(&dev_b, &[], &cloud, Some(&key)).unwrap();
+        let fixes = dev_b.fixes();
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes[0].right, "Postgres");
     }
 }

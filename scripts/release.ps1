@@ -16,7 +16,9 @@ param(
     [switch] $SkipBuild,     # sign and publish the installer that is already built
     [switch] $PublishStore,  # also build MSIX locally and push directly to Microsoft Store (skips duplicate CI Store push)
     [switch] $StoreNoCommit, # with -PublishStore: upload Store draft without committing
-    [switch] $SkipStore      # mark GitHub release so GitHub Actions skips automatic Microsoft Store publish
+    [switch] $SkipStore,     # mark GitHub release so GitHub Actions skips automatic Microsoft Store publish
+    [string] $SigningKeyPath = "", # optional non-production Minisign key for prerelease/test-hooks builds
+    [switch] $AllowPrereleaseProdKey # explicit opt-in if signing a non-test-hooks prerelease with prod key
 )
 function Set-AppVersion([string] $Root, [string] $Version) {
     $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -126,10 +128,14 @@ function Find-BrokenWhisperBuilds([string] $TargetDir) {
 
 function Remove-BuildTree([string] $dir) {
     if (-not (Test-Path -LiteralPath $dir)) { return }
-    if (Get-Command cmd.exe -ErrorAction SilentlyContinue) {
-        cmd /c "attrib -r `"$dir`" /s /d & rmdir /s /q `"$dir`"" | Out-Null
+    Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ($_.Attributes -band [IO.FileAttributes]::ReadOnly) {
+                $_.Attributes = $_.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+            }
+        } catch {}
     }
-    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Whisper marks its shader steps as safe to run together. On Windows they share
@@ -384,21 +390,41 @@ $utf8 = New-Object System.Text.UTF8Encoding $false
 Clear-RenamedFolderCaches $target $root
 foreach ($dir in @(Find-BrokenWhisperBuilds $target)) {
     Write-Host "Removing a half-finished Whisper build that used the broken compiler flags."
-    cmd /c "attrib -r `"$dir`" /s /d & rmdir /s /q `"$dir`"" | Out-Null
+    Remove-BuildTree $dir
     if (Test-Path -LiteralPath $dir) { Write-Host "Could not remove $dir. Close anything using it and delete that folder by hand." }
     $fp = Join-Path (Join-Path $target "release\.fingerprint") (Split-Path $dir -Leaf)
     if (Test-Path -LiteralPath $fp) {
-        cmd /c "attrib -r `"$fp`" /s /d & rmdir /s /q `"$fp`"" | Out-Null
+        Remove-BuildTree $fp
         if (Test-Path -LiteralPath $fp) { Write-Host "Could not remove $fp. Close anything using it and delete that folder by hand." }
     }
 }
+}
+$hasTestHooks = $Features -match '(^|[,\s])test-hooks($|[,\s])'
+if ($hasTestHooks -and -not $Prerelease) {
+    throw "Refusing to publish a test-hooks build without -Prerelease."
+}
+$prodKey = Join-Path $env:USERPROFILE ".tauri\seda-updater.key"
+$effectiveKey = if ($SigningKeyPath) { $SigningKeyPath } else { $key }
+if ($hasTestHooks -and ([IO.Path]::GetFullPath($effectiveKey) -ieq [IO.Path]::GetFullPath($prodKey))) {
+    throw "Refusing to sign a test-hooks build with the production updater key ($prodKey). Pass -SigningKeyPath with a separate test key."
+}
+if ($Prerelease -and -not $SigningKeyPath -and -not $AllowPrereleaseProdKey) {
+    $preKey = Join-Path $env:USERPROFILE ".tauri\seda-updater-prerelease.key"
+    if (Test-Path -LiteralPath $preKey) {
+        $effectiveKey = $preKey
+    } else {
+        throw "Refusing to sign a prerelease with the production updater key. Create $preKey, pass -SigningKeyPath, or pass -AllowPrereleaseProdKey explicitly."
+    }
+}
+if ($Features -and ($Features -notmatch '^[a-zA-Z0-9_,-]+$')) {
+    throw "Invalid -Features value: '$Features'"
 }
 if (-not $SkipBuild) {
     Write-Host "Building the installer. This takes a while. The password question comes after it."
     Repair-VulkanShaderSteps $target
     $log = Join-Path $target "release-build.log"
-    $npm = "npm run tauri build -- --no-sign"
-    if ($Features) { $npm = "npm run tauri build -- --features $Features --no-sign" }
+    $npm = "npm run tauri build -- --no-sign -- --locked"
+    if ($Features) { $npm = "npm run tauri build -- --features $Features --no-sign -- --locked" }
     Push-Location $root
     # npm/cargo print progress on stderr; Windows PowerShell would treat that as a failure, so rely on exit codes.
     # --no-sign keeps the password question out of this logged build. Signing happens in this window afterward.
@@ -412,7 +438,7 @@ if (-not $SkipBuild) {
     } finally { Pop-Location; $ErrorActionPreference = "Stop" }
 }
 if (-not (Test-Path -LiteralPath $installer)) { throw "Installer was not found at $installer" }
-Invoke-SignInstaller $root $key $Version $installer
+Invoke-SignInstaller $root $effectiveKey $Version $installer
 $sig = [IO.File]::ReadAllText("$installer.sig")
 
 # latest.json: what installed copies check. The signature is verified against the public key in the app.

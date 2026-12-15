@@ -254,7 +254,7 @@ impl Asr {
         if let Some(ctx_frames) = audio_ctx_for(secs, lang.is_none()) {
             params.set_audio_ctx(ctx_frames);
         }
-        let prompt = build_initial_prompt(language, vocab, context_hint);
+        let prompt = build_initial_prompt(language, vocab, context_hint).replace('\0', "");
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
@@ -323,7 +323,8 @@ pub(crate) fn build_initial_prompt(language: &str, vocab: &[String], context_hin
     let sep = if language == "fa" || language == "ar" || language == "ur" { "، " } else { ", " };
     let mut vocab_part = String::new();
     for term in vocab.iter().take(32) {
-        let t = term.trim();
+        let cleaned_term = term.replace('\0', "");
+        let t = cleaned_term.trim();
         if t.is_empty() {
             continue;
         }
@@ -336,7 +337,7 @@ pub(crate) fn build_initial_prompt(language: &str, vocab: &[String], context_hin
         vocab_part.push_str(t);
     }
 
-    let hint_clean: String = context_hint.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hint_clean: String = context_hint.replace('\0', "").split_whitespace().collect::<Vec<_>>().join(" ");
     let hint_tail = if hint_clean.chars().count() > 160 {
         // Keep complete words at the tail of the recent context.
         let skipped: String = hint_clean.chars().skip(hint_clean.chars().count() - 160).collect();
@@ -738,9 +739,10 @@ mod tests {
 
     #[test]
     fn initial_prompt_combines_vocab_and_recent_context_within_budget() {
-        let vocab = vec!["Kubernetes".into(), "Alex".into(), "PostgreSQL".into()];
-        let p = build_initial_prompt("en", &vocab, "We are migrating the staging database before Thursday.");
-        assert_eq!(p, "Kubernetes, Alex, PostgreSQL. We are migrating the staging database before Thursday.");
+        let vocab = vec!["Kubernetes".into(), "Alex\0Evil".into(), "PostgreSQL".into()];
+        let p = build_initial_prompt("en", &vocab, "We are migrating\0 the staging database before Thursday.");
+        assert!(!p.contains('\0'), "NUL byte must be stripped before Whisper FFI CString");
+        assert_eq!(p, "Kubernetes, AlexEvil, PostgreSQL. We are migrating the staging database before Thursday.");
         let long_ctx = "word ".repeat(80);
         let bounded = build_initial_prompt("en", &vocab, &long_ctx);
         assert!(bounded.chars().count() <= 420, "prompt too long: {}", bounded.chars().count());

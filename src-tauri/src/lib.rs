@@ -99,6 +99,7 @@ impl Default for LiveText {
 
 struct FixSession {
     hwnd: isize,
+    title: String,
     original: String,
     req: u64,
 }
@@ -163,14 +164,15 @@ pub struct Core {
     /// Monotonic generation per meeting ID so overlapping note writes/rebuilds never clobber a newer write.
     note_gen: Mutex<std::collections::HashMap<i64, u64>>,
     call: Mutex<CallState>,
-    /// Bumps on every meeting delete; the search index is compacted once the deletes stop.
-    compact_gen: AtomicU64,
     downloading_setup: AtomicBool,
     sync_auth: Mutex<Option<sync::auth::StoredAuth>>,
     sync_status: Mutex<sync::SyncStatus>,
     sync_lock: Mutex<()>,
     sync_gen: AtomicU64,
     sync_cancel: Arc<AtomicBool>,
+    sync_connecting: AtomicBool,
+    sync_connect_gen: AtomicU64,
+    sync_auth_gen: AtomicU64,
 }
 
 type CoreState<'a> = State<'a, Arc<Core>>;
@@ -1035,15 +1037,17 @@ impl Core {
             let cleaned = match self.llm.try_lock_for(Duration::from_millis(300)) {
                 Some(mut guard) => guard.as_mut().and_then(|llm| {
                     match llm.cleanup(&draft, style, &vocab, s.latin_tech_terms, &context, &keep, &hints) {
-                        Ok(clean) if !clean.is_empty() && clean.chars().count() <= max_clean_chars && !cleanup_over_truncated(&draft, &clean) => {
-                            Some(self.store.apply_fixes_preview(&clean))
-                        }
-                        Ok(clean) if !clean.is_empty() && cleanup_over_truncated(&draft, &clean) => {
-                            log::log("cleanup rejected: output dropped too much of the speaker's sentence");
-                            None
+                        Ok(clean) if !clean.is_empty() && !cleanup_over_truncated(&draft, &clean) => {
+                            let with_fixes = self.store.apply_fixes_preview(&clean);
+                            if with_fixes.chars().count() <= max_clean_chars {
+                                Some(with_fixes)
+                            } else {
+                                log::log("cleanup rejected: output unexpectedly longer than dictation");
+                                None
+                            }
                         }
                         Ok(clean) if !clean.is_empty() => {
-                            log::log("cleanup rejected: output unexpectedly longer than dictation");
+                            log::log("cleanup rejected: output dropped too much of the speaker's sentence");
                             None
                         }
                         Ok(_) => None,
@@ -1061,12 +1065,9 @@ impl Core {
             (cleaned, t.elapsed().as_millis() as i64)
         };
         let do_paste = |body: &str, display: &str, pill_state: &'static str| -> bool {
-            if target.is_some_and(|h| h != win::foreground()) {
-                let _ = win::copy_private(display);
-                self.pill("error", &app_name, "You switched windows, so Seda didn't paste. Press Ctrl+V where you want it.");
-                false
-            } else if let Err(e) = win::paste_for(body, remote) {
-                self.pill("error", &app_name, format!("Paste failed: {e}"));
+            let expected = target.map(|h| (h, title.as_str()));
+            if let Err(e) = win::paste_for_target(body, remote, expected) {
+                self.pill("error", &app_name, e.to_string());
                 false
             } else {
                 self.pill(pill_state, &app_name, display.to_string());
@@ -1083,6 +1084,7 @@ impl Core {
             self.pill("polishing", &app_name, format!("Translating to {}…", cmd.short_name));
             let t = Instant::now();
             let vocab = self.vocab();
+            let max_tr_chars = cmd.body.chars().count().saturating_mul(3).saturating_add(80);
             let translated = match self.llm.try_lock_for(Duration::from_secs(2)) {
                 Some(mut guard) => match guard.as_mut() {
                     Some(llm) => llm.translate_dictation(&cmd.body, cmd.lang_name, style, &vocab, s.latin_tech_terms, &context).map_err(|e| format!("{e:#}")),
@@ -1092,11 +1094,15 @@ impl Core {
             };
             let llm_ms = t.elapsed().as_millis() as i64;
             match translated {
-                Ok(tr) if !tr.trim().is_empty() => {
+                Ok(tr) if !tr.trim().is_empty() && tr.chars().count() <= max_tr_chars => {
                     let final_pasted = format_paste(&tr);
                     do_paste(&final_pasted, &tr, "done");
                     log::log(format!("voice translate → {} ({} ms)", cmd.lang_code, llm_ms));
                     (tr, llm_ms)
+                }
+                Ok(tr) if !tr.trim().is_empty() => {
+                    log::log("voice translate rejected: output unexpectedly longer than dictation");
+                    return self.pill("error", &app_name, "Translation looked unexpected — try again");
                 }
                 Ok(_) => return self.pill("error", &app_name, "Couldn't translate that — try again"),
                 Err(e) => return self.pill("error", &app_name, e),
@@ -1137,11 +1143,12 @@ impl Core {
                 return; // already open and focused
             }
         }
+        let (_, title) = win::foreground_app();
         let Some(text) = win::copy_selection() else {
             return self.pill("error", "", "Select some text first, then press the Fix shortcut");
         };
         let session_epoch = self.fix_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.fix.lock() = Some(FixSession { hwnd, original: text.clone(), req: 0 });
+        *self.fix.lock() = Some(FixSession { hwnd, title, original: text.clone(), req: 0 });
         if let Some(w) = self.app.get_webview_window("fix") {
             let _ = w.center();
             let _ = w.show();
@@ -1204,14 +1211,9 @@ impl Core {
                 win::focus(f.hwnd);
                 if let Some(text) = paste {
                     std::thread::sleep(Duration::from_millis(150));
-                    if win::foreground() == f.hwnd {
-                        let remote = win::is_remote_desktop_hwnd(f.hwnd);
-                        if let Err(e) = win::paste_for(&text, remote) {
-                            me.pill("error", "", e.to_string());
-                        }
-                    } else {
-                        let _ = win::copy_private(&text);
-                        me.pill("error", "", "Target window changed — rewritten text copied to clipboard (press Ctrl+V).");
+                    let remote = win::is_remote_desktop_hwnd(f.hwnd);
+                    if let Err(e) = win::paste_for_target(&text, remote, Some((f.hwnd, f.title.as_str()))) {
+                        me.pill("error", "", e.to_string());
                     }
                 }
             });
@@ -1311,14 +1313,21 @@ fn update_setting(core: CoreState, window: tauri::WebviewWindow, key: String, va
     if !obj.contains_key(&key) {
         return Err(format!("unknown setting {key}"));
     }
-    // Engine and model paths decide what program Seda runs: only files inside Seda's own models
-    // folder are accepted (never a network path or a program elsewhere).
-    if matches!(key.as_str(), "whisper_model" | "llm_model" | "llm_server") {
+    // Engine and model paths decide what program Seda runs: only canonical non-symlink files inside
+    // Seda's own models folder (or bundled llama\ in Store builds) are accepted and persisted.
+    let value = if matches!(key.as_str(), "whisper_model" | "llm_model" | "llm_server") {
         let p = value.as_str().unwrap_or_default();
-        if !p.is_empty() && !setup::is_model_path(p, key == "llm_server") {
-            return Err(format!("Choose a file inside {}", setup::models_dir().display()));
+        if p.is_empty() {
+            value
+        } else {
+            let Some(canon) = setup::resolve_model_path(p, key == "llm_server") else {
+                return Err(format!("Choose a file inside {}", setup::models_dir().display()));
+            };
+            serde_json::Value::String(canon)
         }
-    }
+    } else {
+        value
+    };
     // Custom templates go into the prompts: keep them within the limits that protect the context.
     let value = if key == "templates" {
         let list: Vec<templates::Template> = serde_json::from_value(value).map_err(|e| format!("bad value for templates: {e}"))?;
@@ -1600,15 +1609,24 @@ async fn test_file(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow, pat
     only(&window, "main")?;
     let path = path.trim().trim_matches('"').to_string();
     if !setup::is_local_drive_path(&path) {
-        return Err("Pick a local file on this PC (network paths aren't allowed)".into());
+        return Err("Pick a local .wav file on this PC (network paths aren't allowed)".into());
     }
-    let canon = std::fs::canonicalize(&path).map_err(|e| format!("Couldn't open the file: {e}"))?;
-    if !matches!(canon.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_) | std::path::Prefix::Disk(_))) {
-        return Err("Pick a local file on this PC (network paths aren't allowed)".into());
+    if !std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        return Err("Pick a local .wav file on this PC".into());
+    }
+    // Check symlink metadata BEFORE canonicalize() so a symlink pointing to a UNC/SMB share cannot
+    // trigger an outbound SMB open or NTLM handshake.
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| "Couldn't read the WAV file".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Pick a regular local .wav file on this PC".into());
+    }
+    let canon = std::fs::canonicalize(&path).map_err(|_| "Couldn't read the WAV file".to_string())?;
+    if !setup::is_local_drive_path(&canon.to_string_lossy()) {
+        return Err("Pick a local .wav file on this PC (network paths aren't allowed)".into());
     }
     let core = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let samples = audio::load_wav(&canon.to_string_lossy()).map_err(|e| format!("Couldn't read the file: {e}"))?;
+        let samples = audio::load_wav(&canon.to_string_lossy()).map_err(|_| "Couldn't read the WAV file".to_string())?;
         let secs = samples.len() as f64 / audio::RATE as f64;
         let (raw, text, asr_ms, llm_ms) = core.transcribe_and_clean(&samples, &style)?;
         Ok(TestResult { raw, text, asr_ms, llm_ms, secs })
@@ -1859,8 +1877,36 @@ fn mic_test_stop(core: CoreState, window: tauri::WebviewWindow) -> Result<(), St
     Ok(())
 }
 
-/// Case-insensitive redaction of the Windows profile path in both normal (`C:\Users\<name>`) and
-/// Windows ConsentStore registry (`c:#users#<name>`) formats so diagnostics never leak usernames.
+/// Scrub sensitive query-string capability tokens (`tempauth=`, `sig=`, `access_token=`, etc.)
+/// if any ever appeared in log lines before copying diagnostics to the clipboard.
+fn redact_url_tokens(report: &str) -> String {
+    let mut out = String::with_capacity(report.len());
+    let mut rest = report;
+    const PARAMS: &[&str] = &["tempauth=", "sig=", "access_token=", "refresh_token=", "code=", "client_secret="];
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_hit = PARAMS
+            .iter()
+            .filter_map(|p| lower.find(p).map(|idx| (idx, p.len())))
+            .min_by_key(|(idx, _)| *idx);
+        let Some((idx, plen)) = next_hit else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx + plen]);
+        out.push_str("<redacted>");
+        let after = &rest[idx + plen..];
+        let val_end = after
+            .find(|c: char| matches!(c, '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ')' | ']'))
+            .unwrap_or(after.len());
+        rest = &after[val_end..];
+    }
+    out
+}
+
+/// Case-insensitive redaction of the Windows profile path in normal (`C:\Users\<name>`),
+/// ConsentStore registry (`c:#users#<name>`), forward-slash (`C:/Users/<name>`), and NT device
+/// (`\Device\HarddiskVolumeN\Users\<name>`) formats so diagnostics never leak Windows usernames.
 fn redact_home_paths(report: &str, home: &str) -> String {
     fn replace_ci(input: &str, needle: &str, repl: &str) -> String {
         if needle.is_empty() {
@@ -1884,13 +1930,23 @@ fn redact_home_paths(report: &str, home: &str) -> String {
     }
     let trimmed = home.trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
-        return report.to_string();
+        return redact_url_tokens(report);
     }
     let hash_form = trimmed.replace('\\', "#");
     let slash_form = trimmed.replace('\\', "/");
-    let out = replace_ci(report, trimmed, "~");
-    let out = replace_ci(&out, &hash_form, "~");
-    replace_ci(&out, &slash_form, "~")
+    let mut out = replace_ci(report, trimmed, "~");
+    out = replace_ci(&out, &hash_form, "~");
+    out = replace_ci(&out, &slash_form, "~");
+    // Also redact drive-less profile suffixes used in NT device paths (`\Device\HarddiskVolume3\Users\<name>`).
+    if let Some(drive_less) = trimmed.get(2..).filter(|s| s.starts_with('\\') || s.starts_with('/')) {
+        let dl_bs = drive_less.replace('/', "\\");
+        let dl_sl = drive_less.replace('\\', "/");
+        let dl_hash = dl_bs.replace('\\', "#");
+        out = replace_ci(&out, &dl_bs, "\\~");
+        out = replace_ci(&out, &dl_sl, "/~");
+        out = replace_ci(&out, &dl_hash, "#~");
+    }
+    redact_url_tokens(&out)
 }
 
 /// Everything needed to debug a problem on someone else's PC, as text to paste.
@@ -1921,13 +1977,13 @@ fn diagnostics(core: CoreState, window: tauri::WebviewWindow) -> Result<String, 
         s.dictate_binding, s.fix_binding, s.dictate_mode, s.language, s.cleanup, s.polish,
         s.meeting_detect, s.meeting_apps.len(), s.keep_meeting_audio, s.sounds, s.sound_volume,
         s.whisper_model, s.llm_server, s.llm_model, s.onboarded,
-        detect::report(),
+        if s.meeting_detect == "off" { "(call detection disabled)".to_string() } else { detect::report() },
         tail.join("\n")
     );
-    // Shared with whoever helps: hide the Windows user name in paths (C:\Users\<name>\… and c:#users#<name>#… → ~).
+    // Shared with whoever helps: hide the Windows user name in paths and any URL tokens.
     Ok(match dirs::home_dir() {
         Some(home) => redact_home_paths(&report, &home.display().to_string()),
-        None => report,
+        None => redact_url_tokens(&report),
     })
 }
 
@@ -2501,23 +2557,61 @@ fn meeting_ask(core: CoreState, window: tauri::WebviewWindow, id: i64, question:
     meeting_ask_inner(core.inner(), id, question)
 }
 
+/// Only allow Meeting Ask to emit `<notes_{NONCE}>` and overwrite saved meeting notes when the
+/// user's own question explicitly asks to modify the saved notes (never on read-only Q&A, so
+/// prompt injection inside meeting transcripts cannot overwrite saved notes).
+fn question_requests_note_edit(question: &str) -> bool {
+    let q = question.trim().to_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    // Never treat read-only drafting requests (emails, ticket updates, plain bullets) as note edits.
+    if q.contains("ticket update")
+        || q.contains("work log")
+        || q.contains("follow-up email")
+        || q.contains("draft an email")
+        || q.contains("write an email")
+    {
+        return false;
+    }
+    let has_verb = [
+        "edit", "update", "rewrite", "shorten", "shorter", "longer", "expand", "change", "fix",
+        "rename", "reorganize", "reorganise", "clean up", "translate", "add ", "remove ", "delete ",
+        "replace ", "make notes", "make the notes", "make it shorter", "condense",
+    ]
+    .iter()
+    .any(|v| q.contains(v));
+    let has_target = [
+        "notes", "note", "title", "heading", "section", "bullet", "action item", "next step",
+        "decision", "summary", "it shorter", "them shorter", "to english", "to persian", "to farsi",
+        "to spanish", "to french", "to german", "to greek", "to chinese", "to arabic",
+    ]
+    .iter()
+    .any(|t| q.contains(t));
+    has_verb && has_target
+}
+
 fn meeting_ask_inner(core: &Arc<Core>, id: i64, question: String) -> Result<Vec<ChatTurn>, String> {
     let m = core.store.meeting(id).ok_or("Meeting not found")?;
     let segs: Vec<meeting::Segment> = serde_json::from_str(&m.transcript).unwrap_or_default();
     let mut chat: Vec<ChatTurn> = serde_json::from_str(&m.chat).unwrap_or_default();
     let history: Vec<(String, String)> = chat.iter().map(|t| (t.role.clone(), t.text.clone())).collect();
     let context = meeting::ask_context(&m.title, &m.notes, &segs, &question);
-    let nonce = llm::random_nonce();
+    let allow_edit = question_requests_note_edit(&question);
+    let nonce = allow_edit.then(llm::random_nonce);
     let t = Instant::now();
     let reply = {
         let mut guard = core.llm.try_lock_for(Duration::from_secs(2)).ok_or(AI_BUSY)?;
         let llm = guard.as_mut().ok_or("The writing AI isn't running yet")?;
         let user = core.settings.read().user_name.clone();
-        llm.ask_meeting(&context, &history, &question, &user, &nonce).map_err(|e| e.to_string())?
+        llm.ask_meeting(&context, &history, &question, &user, nonce.as_deref()).map_err(|e| e.to_string())?
     };
     log::log(format!("meeting ask answered in {:.1}s", t.elapsed().as_secs_f32()));
-    // A change to the notes comes back as complete notes inside the per-request nonce tag.
-    let (answer, new_notes) = split_notes_reply(&reply, &nonce);
+    // Only parse and commit a note rewrite when the user explicitly asked to edit the saved notes.
+    let (answer, new_notes) = match nonce.as_deref() {
+        Some(n) => split_notes_reply(&reply, n),
+        None => (reply.trim().to_string(), None),
+    };
     let edited = new_notes.is_some();
     if let Some(new) = new_notes {
         let cleaned = llm::clean_notes_markdown(&new);
@@ -2778,37 +2872,37 @@ fn meeting_get(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Result
     Ok(core.store.meeting(id))
 }
 
+fn delete_meeting_audio_for_ts(ts: &str) {
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(ts) {
+        let name = t.format("%Y%m%d-%H%M%S").to_string();
+        let dir = settings::data_dir().join("meetings");
+        // "-you.wav", "-them.wav", "-them0.wav", …
+        if let Ok(files) = std::fs::read_dir(&dir) {
+            for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&name)) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+}
+
 #[tauri::command]
 fn meeting_delete(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Result<(), String> {
     only(&window, "main")?;
+    if core.meeting.lock().as_ref().is_some_and(|r| r.id == id) || core.store.is_live(id) {
+        return Err("Stop the recording first before deleting this meeting.".into());
+    }
     bump_note_gen(&core, id);
     if let Some(m) = core.store.meeting(id) {
         // Delete audio files only when no sibling meeting (from `meeting_split`) still shares `m.ts`.
         if core.store.sibling_count_for_ts(&m.ts, id) == 0 {
-            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&m.ts) {
-                let name = t.format("%Y%m%d-%H%M%S").to_string();
-                let dir = settings::data_dir().join("meetings");
-                // "-you.wav", "-them.wav", "-them0.wav", …
-                if let Ok(files) = std::fs::read_dir(&dir) {
-                    for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&name)) {
-                        let _ = std::fs::remove_file(f.path());
-                    }
-                }
-            }
+            delete_meeting_audio_for_ts(&m.ts);
         }
     }
     core.store.delete_meeting(id);
+    // Immediately purge FTS5 tombstones and truncate WAL so deleted text does not linger on disk.
+    core.store.compact_search();
     let _ = core.app.emit("meetings-changed", ());
     core.inner().schedule_sync();
-    // The deleted words stay in the search index until it is compacted. A bulk delete compacts once.
-    let n = core.compact_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let c = core.inner().clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        if c.compact_gen.load(Ordering::SeqCst) == n {
-            c.store.compact_search();
-        }
-    });
     Ok(())
 }
 
@@ -3196,7 +3290,13 @@ impl Core {
 
     fn build_onedrive_transport(self: &Arc<Self>) -> Result<sync::transport::OneDriveTransport, String> {
         let core = self.clone();
+        // Pin this transport to the active account session generation so an overlapping connect or
+        // disconnect can never swap another Microsoft account's bearer token mid-sync.
+        let expected_auth_gen = self.sync_auth_gen.load(Ordering::SeqCst);
         let provider: sync::transport::TokenProvider = Arc::new(move |force_refresh| {
+            if core.sync_auth_gen.load(Ordering::SeqCst) != expected_auth_gen {
+                return Err(sync::transport::TransportError::Unauthorized);
+            }
             let mut auth = core
                 .sync_auth
                 .lock()
@@ -3212,6 +3312,10 @@ impl Core {
             let cid = sync::effective_client_id(&core.settings.read().sync_client_id)
                 .unwrap_or_else(|| auth.client_id.clone());
             let tok = sync::transport::refresh_access_token(&cid, &auth.refresh_token)?;
+            // Re-verify session generation before persisting refreshed tokens.
+            if core.sync_auth_gen.load(Ordering::SeqCst) != expected_auth_gen {
+                return Err(sync::transport::TransportError::Unauthorized);
+            }
             auth.access_token = tok.access_token.clone();
             if let Some(rt) = tok.refresh_token.filter(|s| !s.is_empty()) {
                 auth.refresh_token = rt;
@@ -3297,6 +3401,13 @@ impl Core {
                 if report.changed_vocab || report.changed_fixes {
                     let _ = self.app.emit("vocab-changed", ());
                 }
+                if report.vault_key_retired {
+                    if let Some(mut cur_auth) = self.sync_auth.lock().clone() {
+                        cur_auth.set_vault_key(None, None);
+                        let _ = sync::auth::save_auth(&cur_auth);
+                        *self.sync_auth.lock() = Some(cur_auth);
+                    }
+                }
                 let now = store::now_utc_ms();
                 self.store.kv_set("sync_last_ms", &now.to_string());
                 self.store.kv_set("sync_vault_encrypted", if report.vault_encrypted { "1" } else { "0" });
@@ -3308,6 +3419,13 @@ impl Core {
                     st.unlocked = !report.vault_encrypted || vault_key.is_some();
                     st.last_sync_ms = now;
                     st.error.clear();
+                }
+                if report.deleted > 0 {
+                    for ts in &report.deleted_meeting_ts {
+                        delete_meeting_audio_for_ts(ts);
+                    }
+                    // Purge deleted meeting text from FTS5 and WAL right after remote deletes too.
+                    self.store.compact_search();
                 }
                 if report.pulled > 0 || report.pushed > 0 || report.deleted > 0 || report.conflicts > 0 {
                     log::log(format!(
@@ -3329,6 +3447,19 @@ impl Core {
                 }
                 self.emit_sync_status();
                 Err("Passphrase required to unlock synced notes.".into())
+            }
+            Err(sync::SyncError::VaultDowngraded) => {
+                let msg = sync::SyncError::VaultDowngraded.to_string();
+                log::log(format!("onedrive sync halted: {msg}"));
+                {
+                    let mut st = self.sync_status.lock();
+                    st.state = "error".into();
+                    st.encrypted = true;
+                    st.unlocked = false;
+                    st.error = msg.clone();
+                }
+                self.emit_sync_status();
+                Err(msg)
             }
             Err(sync::SyncError::AuthExpired) => {
                 {
@@ -3365,6 +3496,11 @@ async fn sync_connect(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow) 
     let client_id = sync::effective_client_id(&core.settings.read().sync_client_id).ok_or_else(|| {
         "Add your Microsoft Entra ID Application (Client) ID in OneDrive Sync setup first.".to_string()
     })?;
+    // Enforce single-flight OAuth connect so concurrent clicks cannot un-cancel an in-flight flow.
+    if core.sync_connecting.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return Err("Microsoft sign-in is already in progress.".into());
+    }
+    let my_gen = core.sync_connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
     core.sync_cancel.store(false, Ordering::SeqCst);
     {
         let mut st = core.sync_status.lock();
@@ -3375,44 +3511,66 @@ async fn sync_connect(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow) 
 
     let core = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        struct ConnectingGuard(Arc<Core>);
+        impl Drop for ConnectingGuard {
+            fn drop(&mut self) {
+                self.0.sync_connecting.store(false, Ordering::SeqCst);
+            }
+        }
+        let _connecting = ConnectingGuard(core.clone());
         let cancel = core.sync_cancel.clone();
         match sync::auth::run_loopback_oauth(&client_id, &cancel) {
             Ok((tok, name, email)) => {
-                let auth = sync::auth::StoredAuth {
-                    client_id,
-                    access_token: tok.access_token,
-                    refresh_token: tok.refresh_token.unwrap_or_default(),
-                    expires_at_ms: store::now_utc_ms() + tok.expires_in.max(60) * 1000,
-                    account_name: name.clone(),
-                    account_email: email.clone(),
-                    vault_key_b64: String::new(),
-                    vault_salt: String::new(),
-                };
-                if let Err(e) = sync::auth::save_auth(&auth) {
-                    let msg = format!("Could not store OneDrive credentials securely: {e}");
-                    let mut st = core.sync_status.lock();
-                    st.state = "error".into();
-                    st.error = msg.clone();
-                    drop(st);
-                    core.emit_sync_status();
-                    return Err(msg);
-                }
-                *core.sync_auth.lock() = Some(auth);
+                // Serialize credential commit against sync_disconnect and any running sync cycle.
                 {
-                    let _g = core.settings_lock.lock();
-                    let mut s = core.settings.write();
-                    s.sync_enabled = true;
-                    let _ = s.save();
-                }
-                let _ = core.app.emit("settings-changed", ());
-                {
-                    let mut st = core.sync_status.lock();
-                    st.connected = true;
-                    st.enabled = true;
-                    st.account_name = name;
-                    st.account_email = email;
-                    st.state = "idle".into();
-                    st.error.clear();
+                    let _sync_guard = core.sync_lock.lock();
+                    if core.sync_cancel.load(Ordering::SeqCst)
+                        || core.sync_connect_gen.load(Ordering::SeqCst) != my_gen
+                    {
+                        let mut st = core.sync_status.lock();
+                        st.state = if st.connected { "idle".into() } else { "disconnected".into() };
+                        st.error.clear();
+                        drop(st);
+                        core.emit_sync_status();
+                        return Err("Sign-in cancelled.".into());
+                    }
+                    let auth = sync::auth::StoredAuth {
+                        client_id,
+                        access_token: tok.access_token,
+                        refresh_token: tok.refresh_token.unwrap_or_default(),
+                        expires_at_ms: store::now_utc_ms() + tok.expires_in.max(60) * 1000,
+                        account_name: name.clone(),
+                        account_email: email.clone(),
+                        vault_key_b64: String::new(),
+                        vault_salt: String::new(),
+                    };
+                    if let Err(e) = sync::auth::save_auth(&auth) {
+                        let msg = format!("Could not store OneDrive credentials securely: {e}");
+                        let mut st = core.sync_status.lock();
+                        st.state = "error".into();
+                        st.error = msg.clone();
+                        drop(st);
+                        core.emit_sync_status();
+                        return Err(msg);
+                    }
+                    core.sync_auth_gen.fetch_add(1, Ordering::SeqCst);
+                    *core.sync_auth.lock() = Some(auth);
+                    {
+                        let _g = core.settings_lock.lock();
+                        let mut s = core.settings.write();
+                        s.sync_enabled = true;
+                        let _ = s.save();
+                    }
+                    let _ = core.app.emit("settings-changed", ());
+                    {
+                        let mut st = core.sync_status.lock();
+                        st.connected = true;
+                        st.enabled = true;
+                        st.account_name = name;
+                        st.account_email = email;
+                        st.state = "idle".into();
+                        st.error.clear();
+                    }
                 }
                 core.emit_sync_status();
                 log::log("onedrive sync connected");
@@ -3439,20 +3597,32 @@ async fn sync_connect(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow) 
 #[tauri::command]
 fn sync_cancel_connect(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
     only(&window, "main")?;
+    core.sync_connect_gen.fetch_add(1, Ordering::SeqCst);
     core.sync_cancel.store(true, Ordering::SeqCst);
+    {
+        let mut st = core.sync_status.lock();
+        if st.state == "connecting" {
+            st.state = if st.connected { "idle".into() } else { "disconnected".into() };
+            st.error.clear();
+        }
+    }
+    core.emit_sync_status();
     Ok(())
 }
 
 #[tauri::command]
 fn sync_disconnect(core: CoreState, window: tauri::WebviewWindow) -> Result<sync::SyncStatus, String> {
     only(&window, "main")?;
+    core.sync_connect_gen.fetch_add(1, Ordering::SeqCst);
     core.sync_cancel.store(true, Ordering::SeqCst);
     let _guard = core.sync_lock.lock();
+    core.sync_auth_gen.fetch_add(1, Ordering::SeqCst);
     sync::auth::clear_auth();
     *core.sync_auth.lock() = None;
     core.store.sync_state_clear_all();
     core.store.kv_delete("sync_last_ms");
     core.store.kv_delete("sync_vault_encrypted");
+    core.store.kv_delete("sync_pending_vault");
     {
         let _g = core.settings_lock.lock();
         let mut s = core.settings.write();
@@ -3485,6 +3655,14 @@ async fn sync_set_passphrase(core: State<'_, Arc<Core>>, window: tauri::WebviewW
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = core.sync_lock.try_lock().ok_or("Sync is already running.")?;
         let mut auth = core.sync_auth.lock().clone().ok_or("Connect OneDrive first.")?;
+        let current_key = auth.vault_key();
+        {
+            let st = core.sync_status.lock();
+            let locally_encrypted = st.encrypted || core.store.kv_get("sync_vault_encrypted").as_deref() == Some("1");
+            if (st.state == "needs_passphrase" || locally_encrypted) && current_key.is_none() {
+                return Err("Unlock the encrypted vault with your current passphrase first.".into());
+            }
+        }
         {
             let mut st = core.sync_status.lock();
             st.state = "syncing".into();
@@ -3493,7 +3671,7 @@ async fn sync_set_passphrase(core: State<'_, Arc<Core>>, window: tauri::WebviewW
         core.emit_sync_status();
         let transport = core.build_onedrive_transport()?;
         let local_templates = core.settings.read().templates.clone();
-        match sync::enable_vault_encryption(&core.store, &local_templates, &transport, &passphrase) {
+        match sync::enable_vault_encryption(&core.store, &local_templates, &transport, current_key.as_deref(), &passphrase) {
             Ok((manifest, key)) => {
                 auth.set_vault_key(Some(&key), manifest.salt.as_deref());
                 sync::auth::save_auth(&auth).map_err(|e| e.to_string())?;
@@ -3561,8 +3739,13 @@ async fn sync_disable_encryption(core: State<'_, Arc<Core>>, window: tauri::Webv
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = core.sync_lock.try_lock().ok_or("Sync is already running.")?;
         let mut auth = core.sync_auth.lock().clone().ok_or("Connect OneDrive first.")?;
-        if core.sync_status.lock().state == "needs_passphrase" {
-            return Err("Unlock the vault with your passphrase before turning off encryption.".into());
+        let current_key = auth.vault_key();
+        {
+            let st = core.sync_status.lock();
+            let locally_encrypted = st.encrypted || core.store.kv_get("sync_vault_encrypted").as_deref() == Some("1");
+            if (st.state == "needs_passphrase" || locally_encrypted) && current_key.is_none() {
+                return Err("Unlock the vault with your passphrase before turning off encryption.".into());
+            }
         }
         {
             let mut st = core.sync_status.lock();
@@ -3572,7 +3755,7 @@ async fn sync_disable_encryption(core: State<'_, Arc<Core>>, window: tauri::Webv
         core.emit_sync_status();
         let transport = core.build_onedrive_transport()?;
         let local_templates = core.settings.read().templates.clone();
-        match sync::disable_vault_encryption(&core.store, &local_templates, &transport) {
+        match sync::disable_vault_encryption(&core.store, &local_templates, &transport, current_key.as_deref()) {
             Ok(()) => {
                 auth.set_vault_key(None, None);
                 sync::auth::save_auth(&auth).map_err(|e| e.to_string())?;
@@ -3773,12 +3956,19 @@ fn tauri_main() {
             let sync_connected = loaded_auth.is_some();
             let sync_enc = store.kv_get("sync_vault_encrypted").as_deref() == Some("1");
             let sync_last = store.kv_get("sync_last_ms").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let sync_unlocked = !sync_enc || loaded_auth.as_ref().is_some_and(|a| a.vault_key().is_some());
             let initial_sync_status = sync::SyncStatus {
-                state: if sync_connected { "idle".into() } else { "disconnected".into() },
+                state: if !sync_connected {
+                    "disconnected".into()
+                } else if sync_enc && !sync_unlocked {
+                    "needs_passphrase".into()
+                } else {
+                    "idle".into()
+                },
                 connected: sync_connected,
                 enabled: settings.sync_enabled,
                 encrypted: sync_enc,
-                unlocked: !sync_enc || loaded_auth.as_ref().is_some_and(|a| a.vault_key().is_some()),
+                unlocked: sync_unlocked,
                 account_name: loaded_auth.as_ref().map(|a| a.account_name.clone()).unwrap_or_default(),
                 account_email: loaded_auth.as_ref().map(|a| a.account_email.clone()).unwrap_or_default(),
                 last_sync_ms: sync_last,
@@ -3811,13 +4001,15 @@ fn tauri_main() {
                 meeting: Mutex::new(None),
                 note_gen: Mutex::new(std::collections::HashMap::new()),
                 call: Mutex::new(CallState::default()),
-                compact_gen: AtomicU64::new(0),
                 downloading_setup: AtomicBool::new(false),
                 sync_auth: Mutex::new(loaded_auth),
                 sync_status: Mutex::new(initial_sync_status),
                 sync_lock: Mutex::new(()),
                 sync_gen: AtomicU64::new(0),
                 sync_cancel: Arc::new(AtomicBool::new(false)),
+                sync_connecting: AtomicBool::new(false),
+                sync_connect_gen: AtomicU64::new(0),
+                sync_auth_gen: AtomicU64::new(0),
                 fix: Mutex::new(None),
                 fix_gen: AtomicU64::new(0),
                 mic_test: Mutex::new(None),
@@ -4127,11 +4319,28 @@ mod tests {
 
     #[test]
     fn redact_home_paths_masks_all_case_and_consentstore_variants() {
-        let raw = r"model=C:\Users\Alice\Seda\m.bin | low=c:\users\alice\a.wav | reg=c:#users#alice#appdata#seda.exe | fwd=C:/Users/Alice/test";
+        let raw = r"model=C:\Users\Alice\Seda\m.bin | low=c:\users\alice\a.wav | reg=c:#users#alice#appdata#seda.exe | fwd=C:/Users/Alice/test | nt=\Device\HarddiskVolume3\Users\Alice\AppData\Local\foo.exe | url=https://public.bn.files.1drv.com/x?tempauth=SECRET123&sig=SIG456";
         let out = redact_home_paths(raw, r"C:\Users\Alice");
         assert!(!out.to_lowercase().contains("alice"), "username leaked: {out}");
+        assert!(!out.contains("SECRET123"), "tempauth leaked: {out}");
+        assert!(!out.contains("SIG456"), "sig leaked: {out}");
         assert!(out.contains(r"~\Seda\m.bin"), "got {out}");
         assert!(out.contains(r"~\a.wav"), "got {out}");
         assert!(out.contains("~#appdata#seda.exe"), "got {out}");
+        assert!(out.contains(r"\Device\HarddiskVolume3\~\AppData"), "got {out}");
+        assert!(out.contains("tempauth=<redacted>&sig=<redacted>"), "got {out}");
+    }
+
+    #[test]
+    fn ask_note_edit_gate_blocks_readonly_queries_and_allows_explicit_edits() {
+        assert!(!question_requests_note_edit("What did we decide about pricing?"));
+        assert!(!question_requests_note_edit("Write a follow-up email to Sam"));
+        assert!(!question_requests_note_edit("Give me a ticket update with plain bullets"));
+        assert!(!question_requests_note_edit("Who owns the staging server fix?"));
+
+        assert!(question_requests_note_edit("Make the notes shorter"));
+        assert!(question_requests_note_edit("Update the notes to add Alex's deadline"));
+        assert!(question_requests_note_edit("Rewrite the summary in Spanish"));
+        assert!(question_requests_note_edit("Rename the title to Q4 Launch"));
     }
 }

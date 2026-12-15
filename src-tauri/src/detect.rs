@@ -5,7 +5,6 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM, S_OK};
 use windows::Win32::Media::Audio::{
@@ -24,7 +23,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_QWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 
 pub struct CallApp {
@@ -96,8 +95,7 @@ const BROWSER_LIVE_CALL_CUES: &[&str] = &[
     "vonage", "aircall", "nextiva", "3cx web", "bluejeans", "riverside.fm",
     "gather.town", "around.co", "tuple.app", "bigbluebutton", "daily.co",
     "livestorm", "zoho meeting", "google voice", "openphone", "genesys cloud", "talkdesk",
-    "video call", "voice call", "teams meeting", "online meeting", "in a call", "on a call",
-    "call with ", "call |",
+    "teams meeting",
 ];
 
 /// Non-call Microsoft Teams web tab prefixes (chat/calendar/files/etc.) that must NEVER trigger
@@ -142,10 +140,11 @@ const RENDER_SUSTAIN: Duration = Duration::from_secs(4);
 const RENDER_SILENCE_HOLD: Duration = Duration::from_secs(10);
 const RENDER_PEAK_THRESHOLD: f32 = 0.0005;
 
-/// True while a browser call has been confirmed on the current continuous browser-mic session.
-/// Staying true until the browser actually releases the mic means switching to Gmail/Docs/Jira
-/// tabs mid-call never kills automatic recording after 30 seconds.
-static BROWSER_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Browser executables that have a confirmed active call on their current continuous mic session.
+/// Scoped per executable (never process-wide) and cleared as soon as the executable releases the
+/// mic or focuses a non-call voice tab, so closing a call tab or switching back to ChatGPT never
+/// leaves call detection stuck on.
+static BROWSER_CALL_EXES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// Tracks when each app's continuous `eCapture` session was first seen so short mic blips never
 /// start a meeting.
 static CAPTURE_TRACK: Mutex<Option<HashMap<&'static str, Instant>>> = Mutex::new(None);
@@ -367,34 +366,63 @@ fn is_browser_call_title(title_lower: &str, enabled_apps: &[String]) -> bool {
     false
 }
 
-/// Pure evaluator over visible windows `(exe_lower, title_lower, is_foreground)` for the specific
-/// browser exe(s) currently holding an active microphone session.
+/// Non-call veto including disabled optional chat apps so a user talking in an excluded browser
+/// chat app (e.g., Discord/WhatsApp when toggled off) is not hijacked by another tab.
+fn is_browser_veto_title(title_lower: &str, enabled_apps: &[String]) -> bool {
+    if is_browser_non_call_title(title_lower) {
+        return true;
+    }
+    let core = strip_browser_suffix(title_lower);
+    let has = |id: &str| enabled_apps.iter().any(|e| e == id);
+    (!has("discord") && core.contains("discord"))
+        || (!has("whatsapp") && core.contains("whatsapp"))
+        || (!has("telegram") && core.contains("telegram"))
+        || (!has("viber") && (core.contains("messenger") || core.contains("viber")))
+}
+
+/// Pure evaluator over visible non-minimized windows `(exe_lower, title_lower, is_foreground)` for
+/// the specific browser exe(s) currently holding an active microphone session.
 fn evaluate_browser_windows(
     capturing_exes: &HashSet<&str>,
     windows: &[(String, String, bool)],
     enabled_apps: &[String],
 ) -> bool {
-    // If the user is actively focused on a non-call voice tab in the SAME capturing browser
-    // (e.g. ChatGPT Voice, Gemini, Google Docs, YouTube, Teams Chat), do NOT let a background
-    // meeting window in that browser falsely start a meeting.
+    let mut fg_call = false;
+    let mut any_call = false;
+    let mut any_veto = false;
     for (exe, title, is_fg) in windows {
-        if *is_fg && capturing_exes.contains(exe.as_str()) && is_browser_non_call_title(title) {
-            return false;
+        if !capturing_exes.contains(exe.as_str()) {
+            continue;
+        }
+        if is_browser_veto_title(title, enabled_apps) {
+            if *is_fg {
+                return false;
+            }
+            any_veto = true;
+        } else if is_browser_call_title(title, enabled_apps) {
+            any_call = true;
+            if *is_fg {
+                fg_call = true;
+            }
         }
     }
-    windows
-        .iter()
-        .any(|(exe, title, _)| capturing_exes.contains(exe.as_str()) && is_browser_call_title(title, enabled_apps))
+    // If a non-call voice tab (ChatGPT, Gemini, Docs, disabled chat app, etc.) is visible in the
+    // SAME capturing browser exe — even after the user focuses Notepad or another app — only allow
+    // a browser call if the call window itself is focused, preventing background tab-title spoofing.
+    if any_veto {
+        return fg_call;
+    }
+    any_call
 }
 
-/// Snapshot all visible top-level windows as `(exe_lower, title_lower, is_foreground)`.
+/// Snapshot all visible, non-minimized top-level windows as `(exe_lower, title_lower, is_foreground)`.
 fn visible_windows_snapshot() -> Vec<(String, String, bool)> {
     struct Ctx {
         fg: HWND,
         out: Vec<(String, String, bool)>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
             return BOOL(1);
         }
         let mut buf = [0u16; 256];
@@ -641,9 +669,23 @@ fn match_audio_session(
     false
 }
 
-/// Explicit call-window title check for WebView2-hosted desktop apps (used only when Windows
-/// reparented `msedgewebview2.exe` under `svchost.exe` so idle main windows never false-trigger).
+/// Reject incoming-call ringtones, missed-call banners, and idle chat/home windows when checking
+/// `eRender`-only muted calls so unanswered rings or non-call audio never activate the microphone.
+fn is_ringing_window_title(title_lower: &str) -> bool {
+    title_lower.contains("incoming call")
+        || title_lower.contains("is calling")
+        || title_lower.contains("calling...")
+        || title_lower.contains("ringing")
+        || title_lower.contains("missed call")
+        || title_lower.contains("voicemail")
+}
+
+/// Explicit call-window title check for desktop apps (used for WebView2 fallback and `eRender`
+/// muted-call corroboration so idle main windows or unanswered ringtones never false-trigger).
 fn desktop_window_looks_like_call(app_id: &str, title_lower: &str) -> bool {
+    if is_ringing_window_title(title_lower) {
+        return false;
+    }
     match app_id {
         "teams" => {
             !TEAMS_WEB_IDLE_PREFIXES.iter().any(|p| title_lower.starts_with(p))
@@ -652,9 +694,37 @@ fn desktop_window_looks_like_call(app_id: &str, title_lower: &str) -> bool {
                     || title_lower.contains("meeting")
                     || title_lower.contains(" | microsoft teams"))
         }
+        "zoom" => {
+            title_lower.contains("zoom meeting")
+                || title_lower.contains("zoom webinar")
+                || title_lower.contains("meeting")
+        }
+        "webex" => title_lower.contains("meeting") || title_lower.contains("call"),
         "slack" => title_lower.contains("huddle"),
+        "skype" => title_lower.contains("call") || title_lower.contains("meeting"),
+        "phonelink" => title_lower.contains("active call") || title_lower.contains("in call"),
         _ => title_lower.contains("call") || title_lower.contains("meeting") || title_lower.contains("phone"),
     }
+}
+
+/// Corroborate an `eRender`-only muted call against visible windows of that desktop app:
+/// - Any visible incoming-call/ringing window immediately vetoes `eRender` detection.
+/// - For apps with distinct idle vs. live-call window titles (`teams`, `zoom`, `webex`, `skype`,
+///   `phonelink`), require at least one visible window to look like an active joined call.
+fn render_call_corroborated(app: &CallApp, windows: &[(String, String, bool)]) -> bool {
+    let app_wins: Vec<&str> = windows
+        .iter()
+        .filter(|(exe, _, _)| app.exes.contains(&exe.as_str()))
+        .map(|(_, title, _)| title.as_str())
+        .collect();
+    if app_wins.iter().any(|t| is_ringing_window_title(t)) {
+        return false;
+    }
+    if matches!(app.id, "teams" | "zoom" | "webex" | "skype" | "phonelink") {
+        return app_wins.iter().any(|t| desktop_window_looks_like_call(app.id, t));
+    }
+    // Other dedicated SIP/telephony apps: require at least one visible non-ringing window if any exist.
+    true
 }
 
 /// Filter out any WASAPI sessions belonging to Seda's own WebView2 child processes and
@@ -693,7 +763,9 @@ pub static TEST_ACTIVE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex:
 
 /// Clear cached call-detection state (e.g. when the user changes Call apps or disables detection).
 pub fn reset_tracking() {
-    BROWSER_CALL_ACTIVE.store(false, Ordering::SeqCst);
+    if let Ok(mut g) = BROWSER_CALL_EXES.lock() {
+        *g = None;
+    }
     if let Ok(mut g) = CAPTURE_TRACK.lock() {
         *g = None;
     }
@@ -732,7 +804,7 @@ fn update_render_track(
     audible: &HashSet<&'static str>,
     now: Instant,
 ) -> HashSet<&'static str> {
-    const PRE_SUSTAIN_SILENCE_MAX: Duration = Duration::from_millis(2500);
+    const PRE_SUSTAIN_SILENCE_MAX: Duration = Duration::from_millis(1200);
     // Session closed -> remove immediately so call-end stops cleanly.
     map.retain(|id, _| present.contains(id));
     let mut ready = HashSet::new();
@@ -831,14 +903,27 @@ pub fn active(enabled_apps: &[String]) -> Vec<&'static CallApp> {
     let now = Instant::now();
 
     // Track sustained audible playback on ENABLED dedicated desktop call apps so muted calls
-    // auto-start AND dead-silent sinks after hanging up auto-stop.
+    // auto-start AND dead-silent sinks after hanging up auto-stop, corroborated against visible
+    // windows so unanswered incoming call ringtones or idle app playback never activate the mic.
+    let mut windows_cache: Option<Vec<(String, String, bool)>> = None;
     let mut render_present: HashSet<&'static str> = HashSet::new();
     let mut render_audible: HashSet<&'static str> = HashSet::new();
     for a in APPS.iter().filter(|a| is_enabled(a.id) && MUTED_RENDER_CALL_APPS.contains(&a.id)) {
+        let mut matched_present = false;
+        let mut matched_audible = false;
         for (s, anc) in &ren_resolved {
             if match_audio_session(a, &s.exe, &s.path, &s.session_id, anc) {
-                render_present.insert(a.id);
+                matched_present = true;
                 if s.peak > RENDER_PEAK_THRESHOLD {
+                    matched_audible = true;
+                }
+            }
+        }
+        if matched_present {
+            let wins = windows_cache.get_or_insert_with(visible_windows_snapshot);
+            if render_call_corroborated(a, wins) {
+                render_present.insert(a.id);
+                if matched_audible {
                     render_audible.insert(a.id);
                 }
             }
@@ -853,9 +938,9 @@ pub fn active(enabled_apps: &[String]) -> Vec<&'static CallApp> {
     // First pass: collect raw capture candidates among ENABLED apps (so sustained capture tracking
     // ignores < 3 s mic probes / Bluetooth HFP switches / voice commands).
     let mut capture_candidates: HashSet<&'static str> = HashSet::new();
-    let mut browser_mic = false;
     let mut browser_capturing_exes: HashSet<&str> = HashSet::new();
-    let mut windows_cache: Option<Vec<(String, String, bool)>> = None;
+    let mut browser_eval_matched = false;
+    let mut browser_veto_focused = false;
 
     for a in APPS.iter().filter(|a| is_enabled(a.id)) {
         let matched_caps: Vec<&AudioSession> = cap_resolved
@@ -870,7 +955,6 @@ pub fn active(enabled_apps: &[String]) -> Vec<&'static CallApp> {
             continue;
         }
         if a.id == "browser" {
-            browser_mic = true;
             for s in &matched_caps {
                 if !s.exe.is_empty() {
                     browser_capturing_exes.insert(s.exe.as_str());
@@ -886,12 +970,26 @@ pub fn active(enabled_apps: &[String]) -> Vec<&'static CallApp> {
                 }
             }
             let wins = windows_cache.get_or_insert_with(visible_windows_snapshot);
+            browser_veto_focused = wins.iter().any(|(exe, title, is_fg)| {
+                *is_fg
+                    && browser_capturing_exes.contains(exe.as_str())
+                    && is_browser_veto_title(title, enabled_apps)
+            });
             if evaluate_browser_windows(&browser_capturing_exes, wins, enabled_apps) {
+                browser_eval_matched = true;
                 capture_candidates.insert(a.id);
-            } else if BROWSER_CALL_ACTIVE.load(Ordering::SeqCst) {
-                // Already confirmed in-call earlier on this continuous mic session (e.g., user
-                // switched to Docs/Jira mid-meeting): keep active until the browser releases mic.
-                capture_candidates.insert(a.id);
+            } else if !browser_veto_focused {
+                // Keep a previously confirmed browser call active ONLY for the exact browser exe
+                // that already confirmed a call and only while the user has not focused a vetoed
+                // non-call voice tab in that browser.
+                let latched = BROWSER_CALL_EXES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|set| browser_capturing_exes.iter().any(|e| set.contains(*e)));
+                if latched {
+                    capture_candidates.insert(a.id);
+                }
             }
         } else {
             capture_candidates.insert(a.id);
@@ -920,10 +1018,20 @@ pub fn active(enabled_apps: &[String]) -> Vec<&'static CallApp> {
         update_capture_track(map, &capture_candidates, now)
     };
 
-    if sustained_capture.contains("browser") {
-        BROWSER_CALL_ACTIVE.store(true, Ordering::SeqCst);
-    } else if !browser_mic {
-        BROWSER_CALL_ACTIVE.store(false, Ordering::SeqCst);
+    {
+        let mut guard = BROWSER_CALL_EXES.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(HashSet::new);
+        // Drop any browser exe that released the mic or focused a vetoed non-call voice tab.
+        set.retain(|exe| browser_capturing_exes.contains(exe.as_str()));
+        if browser_veto_focused {
+            for exe in &browser_capturing_exes {
+                set.remove(*exe);
+            }
+        } else if sustained_capture.contains("browser") && browser_eval_matched {
+            for exe in &browser_capturing_exes {
+                set.insert((*exe).to_string());
+            }
+        }
     }
 
     let out: Vec<&'static CallApp> = APPS
@@ -1197,11 +1305,32 @@ mod tests {
         ];
         assert!(!evaluate_browser_windows(&chrome, &fg_chatgpt_bg_meet, &enabled_default));
 
+        // Background non-call veto survives focus leaving the browser (e.g. clicking Notepad):
+        // an untrusted background tab titled "Zoom Meeting" must NOT hijack a ChatGPT voice tab.
+        let notepad_focus_chatgpt_and_spoof = vec![
+            ("chrome.exe".into(), "chatgpt - google chrome".into(), false),
+            ("chrome.exe".into(), "zoom meeting - google chrome".into(), false),
+        ];
+        assert!(!evaluate_browser_windows(&chrome, &notepad_focus_chatgpt_and_spoof, &enabled_default));
+
+        // Generic webpage phrases ("video call", "on a call") must NOT match as live call cues.
+        assert!(!is_browser_call_title("how to start a video call - blog - google chrome", &enabled_default));
+        assert!(!is_browser_call_title("always on a call - news - google chrome", &enabled_default));
+
         // Discord/WhatsApp in browser respect Settings toggles.
         assert!(!is_browser_call_title("discord | voice connected - google chrome", &enabled_default));
         let mut with_discord = enabled_default.clone();
         with_discord.push("discord".into());
         assert!(is_browser_call_title("discord | voice connected - google chrome", &with_discord));
+
+        // Unanswered ringtones and idle Teams/Zoom windows must NOT corroborate eRender-only calls.
+        let teams = by_id("teams").unwrap();
+        let ringing = vec![("ms-teams.exe".into(), "incoming call from alice | microsoft teams".into(), false)];
+        assert!(!render_call_corroborated(teams, &ringing));
+        let idle = vec![("ms-teams.exe".into(), "chat | microsoft teams".into(), false)];
+        assert!(!render_call_corroborated(teams, &idle));
+        let live = vec![("ms-teams.exe".into(), "weekly sync | microsoft teams".into(), false)];
+        assert!(render_call_corroborated(teams, &live));
     }
 
     #[test]

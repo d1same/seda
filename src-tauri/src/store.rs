@@ -271,6 +271,8 @@ impl Store {
             let _ = std::fs::remove_file(path);
         }
         let _ = c.execute("DELETE FROM history WHERE id=?", [id]);
+        // Truncate the WAL immediately so deleted dictation text does not linger on disk.
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     /// Save the user's corrected text and learn safe word-level mishearings from it.
@@ -934,30 +936,40 @@ impl Store {
         Ok((id, new_sid))
     }
 
-    /// Apply a remote meeting tombstone: deletes the local row (unless live) and records tombstone.
-    pub fn sync_delete_meeting_by_sync_id(&self, sync_id: &str, deleted_at: i64) -> bool {
+    /// Apply a remote meeting tombstone: deletes the local row (unless live), records tombstone,
+    /// and returns `Some(ts)` when a local row was deleted and no split sibling still uses its WAV.
+    pub fn sync_delete_meeting_by_sync_id(&self, sync_id: &str, deleted_at: i64) -> Option<String> {
         let c = self.conn.lock();
-        let existing: Option<(i64, i64)> = c
-            .query_row("SELECT id, COALESCE(live,0) FROM meetings WHERE sync_id=?", [sync_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let existing: Option<(i64, i64, String)> = c
+            .query_row("SELECT id, COALESCE(live,0), ts FROM meetings WHERE sync_id=?", [sync_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()
             .unwrap_or(None);
-        let mut deleted = false;
-        if let Some((id, live)) = existing {
+        let mut deleted_ts = None;
+        if let Some((id, live, ts)) = existing {
             if live > 0 {
-                return false;
+                return None;
             }
+            let siblings: i64 = c
+                .query_row("SELECT COUNT(*) FROM meetings WHERE ts=?1 AND id!=?2", params![ts, id], |r| r.get(0))
+                .unwrap_or(0);
             let _ = c.execute("DELETE FROM meetings WHERE id=?", [id]);
             if let Err(e) = c.execute("DELETE FROM meeting_fts WHERE rowid=?", [id]) {
                 self.fts_failed("delete", e);
             }
-            deleted = true;
+            if siblings == 0 {
+                deleted_ts = Some(ts);
+            } else {
+                deleted_ts = Some(String::new());
+            }
         }
         let _ = c.execute(
             "INSERT INTO sync_tombstones(kind,key,deleted_at) VALUES('meeting',?1,?2)
              ON CONFLICT(kind,key) DO UPDATE SET deleted_at=MAX(deleted_at, excluded.deleted_at)",
             params![sync_id, deleted_at],
         );
-        deleted
+        deleted_ts
     }
 
     pub fn sync_vocab_all(&self) -> Vec<SyncVocabRow> {
@@ -1162,7 +1174,16 @@ fn apply_fixes_single_pass(text: &str, fixes: &[Fix]) -> (String, Vec<(String, u
     }
     let mut prepared: Vec<(&Fix, Vec<char>, bool)> = fixes
         .iter()
-        .filter(|f| !f.wrong.trim().is_empty())
+        .filter(|f| {
+            let w = f.wrong.trim();
+            let r = f.right.trim();
+            !w.is_empty()
+                && !r.is_empty()
+                && w.chars().count() <= 80
+                && r.chars().count() <= 120
+                && !w.chars().any(|c| c.is_control())
+                && !r.chars().any(|c| c.is_control())
+        })
         .map(|f| {
             let folded_chars: Vec<char> = f.wrong.chars().map(fold_fix_char).collect();
             let cjk_phrase = folded_chars.len() >= 2 && folded_chars.iter().any(|&c| is_cjk_char(c));

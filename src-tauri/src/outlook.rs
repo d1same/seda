@@ -46,6 +46,15 @@ try {
       if ($descFallback -and $item.End -lt $from) { break }
       if ($item.End -lt $from) { continue }
       if ($item.Start -le $now -and $item.End -ge $now -and -not $item.AllDayEvent) {
+        # Reject canceled meetings (MeetingStatus 5/7) and unaccepted/tentative/declined external invites
+        # (ResponseStatus 2=Tentative, 4=Declined, 5=NotResponded). Accept only self-organized (1),
+        # explicitly accepted (3), or personal non-meeting appointments (MeetingStatus 0).
+        $ms = 0
+        $rs = 0
+        try { $ms = [int]$item.MeetingStatus } catch {}
+        try { $rs = [int]$item.ResponseStatus } catch {}
+        if ($ms -eq 5 -or $ms -eq 7) { continue }
+        if ($ms -ne 0 -and $rs -ne 1 -and $rs -ne 3) { continue }
         $names = @()
         if ($item.Organizer) { $names += [string]$item.Organizer }
         foreach ($r in @($item.Recipients)) { if ($r.Name) { $names += [string]$r.Name } }

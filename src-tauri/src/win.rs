@@ -294,7 +294,48 @@ fn restore_clipboard(cb: &mut arboard::Clipboard, saved: SavedClipboard) {
     }
 }
 
+fn is_browser_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "arc.exe"
+            | "vivaldi.exe"
+            | "zen.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+            | "floorp.exe"
+    )
+}
+
 pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
+    paste_for_target(text, remote, None)
+}
+
+/// Paste `text` via private clipboard + Ctrl+V, re-verifying foreground window identity (and active
+/// browser tab title for multi-tab browsers) immediately before `SendInput` after the clipboard
+/// sync sleep so focus/tab switches during the sleep window never paste into the wrong target.
+pub fn paste_for_target(text: &str, remote: bool, expected: Option<(isize, &str)>) -> anyhow::Result<()> {
+    let check_target = || -> anyhow::Result<()> {
+        if let Some((exp_hwnd, exp_title)) = expected {
+            let cur = foreground();
+            if cur != exp_hwnd {
+                anyhow::bail!("You switched windows, so Seda didn't paste. The text is on your clipboard — press Ctrl+V.");
+            }
+            let (cur_exe, cur_title) = window_info(HWND(cur as _));
+            if is_browser_exe(&cur_exe) && !exp_title.is_empty() && cur_title != exp_title {
+                anyhow::bail!("The active browser tab changed, so Seda didn't paste. The text is on your clipboard — press Ctrl+V.");
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = check_target() {
+        let _ = copy_private(text);
+        return Err(e);
+    }
     if foreground_is_elevated() {
         CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst);
         *PENDING_CLIPBOARD.lock() = None;
@@ -323,6 +364,16 @@ pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
     // RDP syncs the host clipboard over a virtual channel (`rdpclip.exe`), which takes ~150-300 ms
     // rather than ~50 ms locally. Give it enough time so Ctrl+V reads our new text once.
     std::thread::sleep(Duration::from_millis(if remote { 220 } else { 70 }));
+    // Re-verify target window/tab and elevation RIGHT BEFORE SendInput to close the sleep TOCTOU.
+    if foreground_is_elevated() {
+        anyhow::bail!("This window runs as administrator, so Windows blocks typing into it. The text is on your clipboard — press Ctrl+V.");
+    }
+    if let Err(e) = check_target() {
+        // Keep the dictated text on the clipboard (cancel auto-restore) so the user can Ctrl+V manually.
+        CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst);
+        *PENDING_CLIPBOARD.lock() = None;
+        return Err(e);
+    }
     ctrl_combo(0x56, remote); // V
     let ours = text.to_string();
     let restore_ms = if remote { 2500 } else { 1500 };
@@ -413,11 +464,42 @@ fn window_class(hwnd: isize) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// A console or terminal window (cmd, PowerShell, Windows Terminal), where Enter runs a command
-/// and Shift+Left cannot select text.
+/// A console or terminal emulator window (cmd, PowerShell, Windows Terminal, Alacritty, WezTerm,
+/// PuTTY, WSL/SSH clients, etc.), where embedded newlines execute commands immediately.
 pub fn is_console(hwnd: isize) -> bool {
     let class = window_class(hwnd);
-    matches!(class.as_str(), "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "PseudoConsoleWindow" | "mintty")
+    if matches!(
+        class.as_str(),
+        "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "PseudoConsoleWindow" | "mintty" | "PuTTY" | "VirtualConsoleClass"
+    ) {
+        return true;
+    }
+    let (exe, _) = window_info(HWND(hwnd as _));
+    matches!(
+        exe.as_str(),
+        "windowsterminal.exe"
+            | "wt.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "alacritty.exe"
+            | "wezterm-gui.exe"
+            | "wezterm.exe"
+            | "hyper.exe"
+            | "tabby.exe"
+            | "kitty.exe"
+            | "rio.exe"
+            | "warp.exe"
+            | "putty.exe"
+            | "termius.exe"
+            | "conemu64.exe"
+            | "conemu.exe"
+            | "cmder.exe"
+            | "mobaxterm.exe"
+            | "xshell.exe"
+            | "securecrt.exe"
+            | "mintty.exe"
+    )
 }
 
 /// Pure classifier for remote desktop / VM sessions, where UIA cannot read the caret, clipboard
@@ -1008,15 +1090,21 @@ pub fn launched_by_startup_task() -> bool {
     matches!(args.Kind(), Ok(ActivationKind::StartupTask))
 }
 
-/// All processes listening on loopback/wildcard:`port` (IPv4). Seda only talks to its writing AI
-/// when the sole listener on `port` is the exact child process it started.
+/// All processes listening on loopback/wildcard:`port` across BOTH IPv4 (`127.0.0.1`, `0.0.0.0`)
+/// and IPv6 (`::1`, `::`). Seda only talks to its writing AI when the sole listener on `port` is
+/// the exact child process it started.
 pub fn tcp_listener_pids(port: u16) -> Vec<u32> {
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
     };
-    use windows::Win32::Networking::WinSock::AF_INET;
-    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    let mut pids = Vec::new();
+    let loopback_v4 = u32::from_ne_bytes([127, 0, 0, 1]);
+    let loopback_v6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let any_v6: [u8; 16] = [0; 16];
     unsafe {
+        // IPv4 listeners
         let mut size = 0u32;
         let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
         for _ in 0..3 {
@@ -1025,43 +1113,83 @@ pub fn tcp_listener_pids(port: u16) -> Vec<u32> {
             let mut buf_bytes = (buf.len() * std::mem::size_of::<u32>()) as u32;
             let rc = GetExtendedTcpTable(Some(buf.as_mut_ptr() as *mut _), &mut buf_bytes, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
             if rc == 122 {
-                // ERROR_INSUFFICIENT_BUFFER: table grew between size query and read; retry.
                 size = buf_bytes;
                 continue;
             }
             if rc != 0 {
-                return Vec::new();
+                break;
             }
-            // Project raw pointers without forming `&MIB_TCPTABLE_OWNER_PID` (whose flexible-array
-            // field has type `[MIB_TCPROW_OWNER_PID; 1]`) and bounds-check `dwNumEntries`.
             let base = buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
             let header_bytes = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
             if (buf_bytes as usize) < header_bytes {
-                return Vec::new();
+                break;
             }
             let count = std::ptr::addr_of!((*base).dwNumEntries).read_unaligned() as usize;
             let Some(needed) = count
                 .checked_mul(std::mem::size_of::<MIB_TCPROW_OWNER_PID>())
                 .and_then(|n| n.checked_add(header_bytes))
             else {
-                return Vec::new();
+                break;
             };
             if needed > buf_bytes as usize {
-                return Vec::new();
+                break;
             }
             let rows_ptr = std::ptr::addr_of!((*base).table) as *const MIB_TCPROW_OWNER_PID;
             let rows = std::slice::from_raw_parts(rows_ptr, count);
-            return rows
-                .iter()
-                .filter(|r| {
-                    u16::from_be((r.dwLocalPort & 0xFFFF) as u16) == port
-                        && (r.dwLocalAddr == loopback || r.dwLocalAddr == 0)
-                })
-                .map(|r| r.dwOwningPid)
-                .collect();
+            for r in rows {
+                if u16::from_be((r.dwLocalPort & 0xFFFF) as u16) == port
+                    && (r.dwLocalAddr == loopback_v4 || r.dwLocalAddr == 0)
+                {
+                    pids.push(r.dwOwningPid);
+                }
+            }
+            break;
         }
-        Vec::new()
+        // IPv6 listeners (detect dual-stack or ::1/:: squatters on the same port)
+        let mut size6 = 0u32;
+        let _ = GetExtendedTcpTable(None, &mut size6, false, AF_INET6.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        for _ in 0..3 {
+            let words = (size6 as usize + 1024).div_ceil(std::mem::size_of::<u32>()).max(64);
+            let mut buf = vec![0u32; words];
+            let mut buf_bytes = (buf.len() * std::mem::size_of::<u32>()) as u32;
+            let rc = GetExtendedTcpTable(Some(buf.as_mut_ptr() as *mut _), &mut buf_bytes, false, AF_INET6.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            if rc == 122 {
+                size6 = buf_bytes;
+                continue;
+            }
+            if rc != 0 {
+                break;
+            }
+            let base = buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
+            let header_bytes = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+            if (buf_bytes as usize) < header_bytes {
+                break;
+            }
+            let count = std::ptr::addr_of!((*base).dwNumEntries).read_unaligned() as usize;
+            let Some(needed) = count
+                .checked_mul(std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>())
+                .and_then(|n| n.checked_add(header_bytes))
+            else {
+                break;
+            };
+            if needed > buf_bytes as usize {
+                break;
+            }
+            let rows_ptr = std::ptr::addr_of!((*base).table) as *const MIB_TCP6ROW_OWNER_PID;
+            let rows = std::slice::from_raw_parts(rows_ptr, count);
+            for r in rows {
+                if u16::from_be((r.dwLocalPort & 0xFFFF) as u16) == port
+                    && (r.ucLocalAddr == loopback_v6 || r.ucLocalAddr == any_v6)
+                {
+                    pids.push(r.dwOwningPid);
+                }
+            }
+            break;
+        }
     }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 #[cfg(test)]
