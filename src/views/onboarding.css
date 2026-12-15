@@ -11,7 +11,6 @@
 
 .onb-body { padding: 48px 56px 60px; }
 .onb-panel { max-width: 640px; animation: rise .28s ease-out; }
-@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
 .onb-panel h1 { margin: 8px 0 10px; font-size: 34px; letter-spacing: -.03em; line-height: 1.1; font-weight: 600; }
 .onb-panel .lead { margin: 0 0 22px; color: var(--ink-2); font-size: 15px; }
 .big-btn { height: 40px; padding: 0 20px; font-size: 14px; margin-top: 30px; }
@@ -56,7 +55,10 @@
 .led i.on { background: var(--float-ink); }
 .led i.hot { background: var(--accent); }
 
-blockquote { margin: 0 0 14px; padding: 12px 16px; border-inline-start: 3px solid var(--accent); background: var(--paper-2); font-size: 18px; }
+.onb-panel blockquote { margin: 0 0 14px; padding: 12px 16px; border-inline-start: 3px solid var(--accent); background: var(--paper-2); font-size: 18px; }
 .onb-try { min-height: 120px; font-size: 17px; }
 .onb-name { display: flex; flex-direction: column; gap: 6px; max-width: 320px; margin: 4px 0 22px; font-size: 13.5px; font-weight: 500; }
 .onb-name small { font-weight: 400; font-size: 12px; line-height: 1.5; }
+@media (prefers-reduced-motion: reduce) {
+  .onb-panel { animation: none; }
+}

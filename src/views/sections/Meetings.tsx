@@ -60,7 +60,8 @@ export function fromMine(line: string, mine: string[][]): boolean {
  *  With `mine` (the user's own notes), their lines are marked so they read darker than the AI's.
  *  When `onToggleTask` is given, clicking a task checkbox toggles `[ ]` ↔ `[x]` in place. */
 function Notes({ md, mine = "", onToggleTask }: { md: string; mine?: string; onToggleTask?: (lineIdx: number) => void }) {
-  const inline = (t: string) => t.split(/(\*\*[^*]+\*\*)/).map((p, i) => (p.startsWith("**") ? <b key={i}>{p.slice(2, -2)}</b> : p));
+  const inline = (t: string) =>
+    t.split(/(\*\*[^*]+\*\*)/).map((p, i) => (p.startsWith("**") && p.endsWith("**") && p.length > 4 ? <b key={i}>{p.slice(2, -2)}</b> : p));
   const own = ownLines(mine);
   const who = (l: string) => (own.length ? (fromMine(l, own) ? " mine" : " ai") : "");
   return (
@@ -71,7 +72,8 @@ function Notes({ md, mine = "", onToggleTask }: { md: string; mine?: string; onT
         // Sub-points are indented by 2+ spaces (or a tab) under their bullet.
         const depth = Math.min(2, Math.floor((raw.match(/^[ \t]*/)?.[0].replace(/\t/g, "  ").length ?? 0) / 2));
         const style = depth ? { marginInlineStart: depth * 20 } : undefined;
-        if (l.startsWith("#")) return <h3 key={i} className={who(l).trim()} dir="auto">{l.replace(/^#+\s*/, "")}</h3>;
+        const heading = l.match(/^#{1,6}\s+(.*)$/);
+        if (heading) return <h3 key={i} className={who(l).trim()} dir="auto">{inline(heading[1])}</h3>;
         const task = l.match(/^[-*]\s*\[( |x)\]\s*(.*)$/i);
         if (task) {
           const checked = task[1] !== " ";
@@ -97,8 +99,9 @@ function Notes({ md, mine = "", onToggleTask }: { md: string; mine?: string; onT
 }
 
 /** "My notes" after the meeting: edit them, then have Seda rebuild the notes around them. */
-function MyNotes({ id, initial, onSaved, flushRef }: { id: number; initial: string; onSaved: (text: string) => void; flushRef: MutableRefObject<(() => Promise<void>) | null> }) {
+function MyNotes({ id, initial, onSaved, onRebuilt, flushRef }: { id: number; initial: string; onSaved: (text: string) => void; onRebuilt: () => void; flushRef: MutableRefObject<(() => Promise<void>) | null> }) {
   const [text, setText] = useState(initial);
+  const [rebuilding, setRebuilding] = useState(false);
   const timer = useRef<number | undefined>(undefined);
   const pending = useRef<string | null>(null);
   // Copy reads the stored notepad: save what is typed but not yet saved first.
@@ -113,29 +116,38 @@ function MyNotes({ id, initial, onSaved, flushRef }: { id: number; initial: stri
   // Leaving the tab must not drop the last few keystrokes: flush instead of cancelling.
   useEffect(() => () => {
     clearTimeout(timer.current);
-    if (pending.current !== null) { api.meetingUpdateMyNotes(id, pending.current); onSaved(pending.current); }
+    if (pending.current !== null) { api.meetingUpdateMyNotes(id, pending.current).catch(() => {}); onSaved(pending.current); }
   }, [id]);
   const change = (v: string) => {
     setText(v);
     pending.current = v;
     clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => { pending.current = null; api.meetingUpdateMyNotes(id, v); onSaved(v); }, 400);
+    timer.current = window.setTimeout(() => { pending.current = null; api.meetingUpdateMyNotes(id, v).catch(() => {}); onSaved(v); }, 400);
   };
   const reenhance = async () => {
+    if (rebuilding) return;
+    setRebuilding(true);
     clearTimeout(timer.current);
     pending.current = null;
-    await api.meetingUpdateMyNotes(id, text);
-    onSaved(text);
-    // The part notes don't depend on the notepad, so only the last step runs again. It refuses
-    // while the writing AI is down (the notes stay as they are), so no fallback that wipes them.
-    try { await api.meetingRebuild(id); } catch (e) { alert(String(e)); }
+    try {
+      await api.meetingUpdateMyNotes(id, text);
+      onSaved(text);
+      // The part notes don't depend on the notepad, so only the last step runs again. It refuses
+      // while the writing AI is down (the notes stay as they are), so no fallback that wipes them.
+      await api.meetingRebuild(id);
+      onRebuilt();
+    } catch (e) {
+      alert(String(e));
+    } finally {
+      setRebuilding(false);
+    }
   };
   return (
     <div className="mine-edit">
       <textarea className="mine-pad" dir="auto" value={text} onChange={(e) => change(e.target.value)} placeholder="Write notes… (# heading, - bullet)" aria-label="My notes" />
       <div className="mine-actions">
         <span className="faint">Seda keeps your lines word for word and fills in the rest from the transcript.</span>
-        <IconButton icon="rewrite" label="Rebuild notes around these" onClick={reenhance} />
+        <IconButton icon="rewrite" label={rebuilding ? "Rebuilding…" : "Rebuild notes around these"} disabled={rebuilding} onClick={reenhance} />
       </div>
     </div>
   );
@@ -192,6 +204,8 @@ function MoreMenu({ items }: { items: MenuItem[] }) {
 /** One finished meeting, full page. */
 function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: string; go: Go }) {
   const [m, setM] = useState<Meeting | null>(null);
+  const [missing, setMissing] = useState(false);
+  const [loadErr, setLoadErr] = useState("");
   const [tab, setTab] = useState<"notes" | "mine" | "transcript">("notes");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -206,13 +220,37 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   const revert = useRef(false);
   const flushMine = useRef<(() => Promise<void>) | null>(null);
   const copyTimer = useRef<number | undefined>(undefined);
-  const load = useCallback(() => { api.meetingGet(id).then(setM); }, [id]);
+  const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const load = useCallback(() => {
+    setLoadErr("");
+    api.meetingGet(id).then(
+      (res) => {
+        if (!res) { setM(null); setMissing(true); }
+        else { setMissing(false); setM(res); }
+      },
+      (e) => setLoadErr(e instanceof Error ? e.message : String(e)),
+    );
+  }, [id]);
   useEffect(() => { load(); return on("meetings-changed", load); }, [load]);
   // Follow the stored title, but never under the user's cursor.
   useEffect(() => { if (m && document.activeElement !== titleRef.current) setTitle(m.title); }, [m?.title]);
   useEffect(() => { if (m?.notes) setRewriting(""); }, [m?.notes]);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
-  if (!m) return null;
+  if (!m) {
+    if (!missing && !loadErr) return null;
+    return (
+      <div className="mdoc">
+        <div className="mdoc-top">
+          <IconButton icon="back" label="Back to meetings" iconOnly onClick={back} />
+        </div>
+        <div className="empty">
+          <div className="big">{loadErr ? "Couldn't load meeting" : "Meeting not found"}</div>
+          <p>{loadErr || "This meeting may have been deleted."}</p>
+          <button className="btn" onClick={back}>Back to meetings</button>
+        </div>
+      </div>
+    );
+  }
 
   const segs: Segment[] = (() => { try { return JSON.parse(m.transcript || "[]"); } catch { return []; } })();
   const chat: ChatTurn[] = (() => { try { return JSON.parse(m.chat || "[]"); } catch { return []; } })();
@@ -232,24 +270,43 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
     } catch (e) { alert(String(e)); }
   };
   const exportMd = async () => { try { await api.meetingExport(id); } catch (e) { alert(String(e)); } };
-  const save = async () => { await api.meetingSaveNotes(id, title.trim() || m.title, draft); setEditing(false); load(); };
+  const queueSave = (nextTitle: string, nextNotes: string) => {
+    const job = saveQueue.current
+      .then(() => api.meetingSaveNotes(id, nextTitle, nextNotes))
+      .catch((e) => { alert(String(e)); load(); });
+    saveQueue.current = job;
+    return job;
+  };
+  const save = async () => {
+    const nextTitle = title.trim() || m.title;
+    setM((p) => (p ? { ...p, title: nextTitle, notes: draft } : p));
+    setEditing(false);
+    await queueSave(nextTitle, draft);
+    load();
+  };
   const toggleTask = (lineIdx: number) => {
-    const lines = m.notes.split("\n");
-    const line = lines[lineIdx];
-    if (line === undefined) return;
-    const next = line.replace(/^(\s*[-*]\s*\[)( |x)(\]\s*)/i, (_, a, box, b) => `${a}${box === " " ? "x" : " "}${b}`);
-    if (next === line) return;
-    lines[lineIdx] = next;
-    const updated = lines.join("\n");
-    setM({ ...m, notes: updated });
-    api.meetingSaveNotes(id, m.title, updated);
+    setM((cur) => {
+      if (!cur) return cur;
+      const lines = cur.notes.split("\n");
+      const line = lines[lineIdx];
+      if (line === undefined) return cur;
+      const next = line.replace(/^(\s*[-*]\s*\[)( |x)(\]\s*)/i, (_, a, box, b) => `${a}${box === " " ? "x" : " "}${b}`);
+      if (next === line) return cur;
+      lines[lineIdx] = next;
+      const updated = lines.join("\n");
+      void queueSave(cur.title, updated);
+      return { ...cur, notes: updated };
+    });
   };
   const edit = () => { setTab("notes"); setDraft(m.notes); setEditing(true); };
   const commitTitle = () => {
     const t = title.trim();
     if (revert.current || !t || t === m.title) { revert.current = false; setTitle(m.title); return; }
-    setM({ ...m, title: t });
-    api.meetingSaveNotes(id, t, m.notes);
+    setM((cur) => {
+      if (!cur) return cur;
+      void queueSave(t, cur.notes);
+      return { ...cur, title: t };
+    });
   };
   const remove = async () => { if (confirm("Delete this meeting, its notes and recording?")) { await api.meetingDelete(id); back(); } };
   const stopWriting = async () => {
@@ -380,7 +437,7 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
             </div>
           )
           : <Notes md={m.notes} mine={m.my_notes} onToggleTask={toggleTask} />)}
-        {tab === "mine" && <MyNotes id={id} initial={m.my_notes} flushRef={flushMine} onSaved={(v) => setM((p) => p && { ...p, my_notes: v })} />}
+        {tab === "mine" && <MyNotes id={id} initial={m.my_notes} flushRef={flushMine} onRebuilt={() => setTab("notes")} onSaved={(v) => setM((p) => p && { ...p, my_notes: v })} />}
         {tab === "transcript" && <Transcript segs={segs} me={me} />}
       </div>
 
@@ -393,10 +450,11 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
 }
 
 /** While recording: a notepad as the page, a small recording chip, the live transcript docked below. */
-function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; stop: () => void; busy: boolean; me: string; setTemplate: (t: string) => void; go: Go }) {
+function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; stop: () => Promise<void>; busy: boolean; me: string; setTemplate: (t: string) => void; go: Go }) {
   const [mine, setMine] = useState(st.my_notes);
   const mineDirty = useRef(false);
   const mineRef = useRef(st.my_notes);
+  const finishingRef = useRef(false);
   const [showAll, setShowAll] = useState(false);
   // When this session started (a resumed meeting's clock includes the earlier part).
   const [startedAt] = useState(() => (st.resuming ? Date.now() : Date.now() - st.secs * 1000));
@@ -440,7 +498,17 @@ function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; s
     if (showAll && el) el.scrollTop = el.scrollHeight;
   }, [st.segments.length, showAll]);
   // Save the last keystrokes before stopping, so the notes are written with them.
-  const finish = async () => { clearTimeout(timer.current); try { await api.meetingSetMyNotes(mine); } catch { /* stop anyway */ } stop(); };
+  const finish = async () => {
+    if (finishingRef.current || busy) return;
+    finishingRef.current = true;
+    clearTimeout(timer.current);
+    try {
+      try { await api.meetingSetMyNotes(mineRef.current); } catch { /* stop anyway */ }
+      await stop();
+    } finally {
+      finishingRef.current = false;
+    }
+  };
   const last = st.segments[st.segments.length - 1];
   const n = st.segments.length;
   const liveId = st.id || 0;
@@ -651,11 +719,16 @@ export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { m
                 const hit = words.length ? hits?.get(m.id) : undefined;
                 const snip = hit && (hit.field === "notes" || hit.field === "said") && hit.snippet[1] ? hit : null;
                 return (
-                  <button key={m.id} className={`mrow ${sel.on ? "selecting" : ""} ${sel.on && sel.has(m.id) ? "picked" : ""} ${writing ? "writing" : ""} ${snip ? "hit" : ""}`} onClick={() => (sel.on ? sel.toggle(m.id) : open(m.id))}>
+                  <button
+                    key={m.id}
+                    className={`mrow ${sel.on ? "selecting" : ""} ${sel.on && sel.has(m.id) ? "picked" : ""} ${writing ? "writing" : ""} ${snip ? "hit" : ""}`}
+                    aria-pressed={sel.on ? sel.has(m.id) : undefined}
+                    onClick={() => (sel.on ? sel.toggle(m.id) : open(m.id))}
+                  >
                     {sel.on && <Tick on={sel.has(m.id)} />}
                     {writing
-                      ? <span className="ttl"><span className="lamp busy" aria-hidden />Writing notes…{m.cal?.trim() && <span className="who-bit" dir="auto"> · {m.cal.trim()}</span>}</span>
-                      : <span className="ttl" dir="auto">{m.title.trim()}{people && <span className="who-bit"> · {people}</span>}</span>}
+                      ? <span className="ttl"><span className="lamp busy" aria-hidden />Writing notes…{m.cal?.trim() && <span className="who-bit"> · <bdi>{m.cal.trim()}</bdi></span>}</span>
+                      : <span className="ttl"><span className="bidi-clip" dir="auto">{m.title.trim()}</span>{people && <span className="who-bit"> · <bdi>{people}</bdi></span>}</span>}
                     <span className="mmeta">{hhmm(m.ts)} · {mins(m.secs)}</span>
                     {snip && (
                       <span className="snip">

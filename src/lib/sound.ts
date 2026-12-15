@@ -64,6 +64,10 @@ function scheduleNotes(ctx: AudioContext, freqs: number[], baseGain: number, not
 
 export async function playCue(kind: CueKind, volume: SoundVolume = "medium"): Promise<void> {
   try {
+    // Cancel any pending idle suspend BEFORE awaiting resume() so a timer firing mid-resume
+    // cannot suspend the AudioContext right before notes are scheduled.
+    clearTimeout(suspendTimer);
+    if (audioCtx && audioCtx.state === "closed") audioCtx = null;
     audioCtx ??= new AudioContext();
     if (audioCtx.state === "suspended") {
       await audioCtx.resume();

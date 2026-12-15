@@ -45,6 +45,22 @@ export type Settings = {
   snippets: Snippet[];
   keep_meeting_audio: boolean;
   templates: Template[]; // custom note templates only (built-ins live in the core)
+  sync_enabled: boolean;
+  sync_client_id: string;
+};
+
+export type SyncStatus = {
+  state: "disconnected" | "connecting" | "idle" | "syncing" | "needs_passphrase" | "auth_expired" | "error";
+  connected: boolean;
+  enabled: boolean;
+  encrypted: boolean;
+  unlocked: boolean;
+  account_name: string;
+  account_email: string;
+  last_sync_ms: number;
+  error: string;
+  has_builtin_client_id: boolean;
+  client_id_configured: boolean;
 };
 
 export type Snippet = { say: string; paste: string };
@@ -177,6 +193,14 @@ export const api = {
   callOpen: () => invoke<void>("call_open"),
   callApps: () => invoke<CallApp[]>("call_apps"),
   getCallState: () => invoke<{ state: "detected" | "starting" | "recording" | "ended" | "hidden"; app: string }>("get_call_state"),
+  syncStatus: () => invoke<SyncStatus>("sync_status"),
+  syncConnect: () => invoke<SyncStatus>("sync_connect"),
+  syncCancelConnect: () => invoke<void>("sync_cancel_connect"),
+  syncDisconnect: () => invoke<SyncStatus>("sync_disconnect"),
+  syncNow: () => invoke<SyncStatus>("sync_now"),
+  syncSetPassphrase: (passphrase: string) => invoke<SyncStatus>("sync_set_passphrase", { passphrase }),
+  syncUnlock: (passphrase: string) => invoke<SyncStatus>("sync_unlock", { passphrase }),
+  syncDisableEncryption: () => invoke<SyncStatus>("sync_disable_encryption"),
 };
 
 const MOUSE: Record<number, string> = { 1: "Mouse 4 (Back)", 2: "Mouse 5 (Forward)", 3: "Middle click" };

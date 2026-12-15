@@ -40,6 +40,22 @@ let settings: Settings = {
   }],
   meeting_apps: ["teams", "zoom", "browser", "webex", "slack", "ringcentral", "chime", "3cx"],
   onboarded: !location.search.includes("setup"), // preview the setup flow with ?setup
+  sync_enabled: false,
+  sync_client_id: "",
+};
+
+let mockSyncStatus = {
+  state: "disconnected" as const,
+  connected: false,
+  enabled: false,
+  encrypted: false,
+  unlocked: true,
+  account_name: "",
+  account_email: "",
+  last_sync_ms: 0,
+  error: "",
+  has_builtin_client_id: false,
+  client_id_configured: false,
 };
 
 const history: HistoryItem[] = [
@@ -204,6 +220,18 @@ export function mockInvoke(cmd: string, args: any): any {
     }
     case "update_status": case "update_check": return null;
     case "update_install": return;
+    case "sync_status": return { ...mockSyncStatus, enabled: settings.sync_enabled, client_id_configured: !!settings.sync_client_id.trim() };
+    case "sync_cancel_connect": return;
+    case "sync_disconnect":
+      settings = { ...settings, sync_enabled: false };
+      mockSyncStatus = { ...mockSyncStatus, state: "disconnected", connected: false, enabled: false, account_name: "", account_email: "", last_sync_ms: 0, error: "" };
+      return mockSyncStatus;
+    case "sync_connect":
+    case "sync_now":
+    case "sync_set_passphrase":
+    case "sync_unlock":
+    case "sync_disable_encryption":
+      return Promise.reject("OneDrive sync requires the desktop app.");
     case "call_start": case "call_dismiss": case "call_hide": case "call_open": return;
     case "meeting_save_notes": { const m = meetings.find((x) => x.id === args.id); if (m) { m.title = args.title; m.notes = args.notes; } return; }
     case "meeting_set_my_notes": case "meeting_clear_chat": return;

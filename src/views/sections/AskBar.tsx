@@ -26,9 +26,12 @@ type Props = {
 
 function CopyBtn({ text }: { text: string }) {
   const [done, setDone] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timerRef.current), []);
   const mark = () => {
     setDone(true);
-    window.setTimeout(() => setDone(false), 1400);
+    clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setDone(false), 1400);
   };
   const copy = async () => {
     try {
@@ -116,16 +119,27 @@ export default function AskBar({ initial, ask, clear, placeholder, label, sugges
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const end = useRef<HTMLDivElement>(null);
+  const genRef = useRef(0);
   useEffect(() => { end.current?.scrollIntoView({ block: "nearest" }); }, [chat.length, busy, open]);
 
   const send = async (text: string) => {
     const question = text.trim();
     if (!question || busy) return;
+    const g = ++genRef.current;
     setQ(""); setErr(""); setBusy(true); setOpen(true);
     setChat((c) => [...c, { role: "you", text: question }]);
-    try { setChat(await ask(question)); }
-    catch (e) { setErr(String(e)); setChat((c) => c.slice(0, -1)); setQ(question); }
-    setBusy(false);
+    try {
+      const next = await ask(question);
+      if (g === genRef.current) setChat(next);
+    } catch (e) {
+      if (g === genRef.current) {
+        setErr(String(e));
+        setChat((c) => c.slice(0, -1));
+        setQ(question);
+      }
+    } finally {
+      if (g === genRef.current) setBusy(false);
+    }
   };
   const answers = chat.filter((t) => t.role === "ai").length;
 
@@ -143,9 +157,9 @@ export default function AskBar({ initial, ask, clear, placeholder, label, sugges
           <div className="ask-thread-head">
             <span>Ask Seda{scope && <span className="ask-scope"> · {scope}</span>}</span>
             <span>
-              <button className="link" onClick={() => { clear(); setChat([]); setOpen(false); }}>Clear</button>
+              <button type="button" className="link" disabled={busy} onClick={() => { genRef.current += 1; clear(); setChat([]); setErr(""); setOpen(false); }}>Clear</button>
               <span className="sep" aria-hidden>·</span>
-              <button className="link" onClick={() => setOpen(false)}>Hide</button>
+              <button type="button" className="link" onClick={() => setOpen(false)}>Hide</button>
             </span>
           </div>
           <div className="ask-log">

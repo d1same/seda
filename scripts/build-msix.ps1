@@ -42,15 +42,20 @@ $MsixVersion = "$AppVersion.0"
 $LlamaZipUrl = "https://github.com/ggml-org/llama.cpp/releases/download/b11819/llama-b11819-bin-win-vulkan-x64.zip"
 $LlamaZipSha256 = "c3b2484d18258425fe3f69d0b6d07dce01501d6e010578dad3e53150a30df557"
 
-# Locate Windows SDK makeappx.exe and makepri.exe
+# Locate Windows SDK makeappx.exe and makepri.exe (sort by semantic SDK version, not lexicographical string)
 $MakeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "makeappx.exe" -Recurse -ErrorAction SilentlyContinue |
   Where-Object { $_.FullName -like "*\x64\makeappx.exe" } |
-  Sort-Object FullName -Descending |
+  Sort-Object {
+    if ($_.FullName -match '\\bin\\(\d+\.\d+\.\d+\.\d+)\\') { [version]$Matches[1] } else { [version]"0.0.0.0" }
+  } -Descending |
   Select-Object -First 1 -ExpandProperty FullName
 if (-not $MakeAppx) {
   throw "makeappx.exe not found in Windows Kits. Install the Windows 10/11 SDK."
 }
 $MakePri = Join-Path (Split-Path -Parent $MakeAppx) "makepri.exe"
+if (-not (Test-Path -LiteralPath $MakePri)) {
+  throw "makepri.exe not found next to $MakeAppx. Install the Windows 10/11 SDK."
+}
 
 # Ensure llama-server runtime directory exists (auto-download + SHA-256 verify for CI / clean PCs)
 if (-not (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
@@ -203,8 +208,10 @@ foreach ($pat in $LlamaPatterns) {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageLlama $_.Name) -Force
   }
 }
-if (-not (Test-Path (Join-Path $StageLlama "llama-server.exe"))) {
-  throw "Failed to stage llama-server.exe"
+foreach ($reqFile in @("llama-server.exe", "llama.dll", "ggml.dll", "ggml-base.dll")) {
+  if (-not (Test-Path -LiteralPath (Join-Path $StageLlama $reqFile))) {
+    throw "Failed to stage required llama runtime file: $reqFile (check $LlamaDir)"
+  }
 }
 
 # 3. Visual tile assets (base + scale-200 high-DPI + unplated taskbar/Start target sizes)
@@ -257,13 +264,14 @@ if ((Test-Path $MasterIcon) -and (Test-Path $MakePri)) {
   }
 }
 
-# 4. Generate AppxManifest.xml
+# 4. Generate AppxManifest.xml (XML-escaped literal replacements, safe against special chars and regex $)
+$escXml = { param([string]$s) [System.Security.SecurityElement]::Escape($s) }
 $Template = Get-Content -Raw (Join-Path $RepoRoot "store\AppxManifest.template.xml")
-$Manifest = $Template `
-  -replace "__IDENTITY_NAME__", $IdentityName `
-  -replace "__PUBLISHER__", $Publisher `
-  -replace "__PUBLISHER_DISPLAY_NAME__", $PublisherDisplayName `
-  -replace "__VERSION__", $MsixVersion
+$Manifest = $Template.
+  Replace("__IDENTITY_NAME__", (& $escXml $IdentityName)).
+  Replace("__PUBLISHER__", (& $escXml $Publisher)).
+  Replace("__PUBLISHER_DISPLAY_NAME__", (& $escXml $PublisherDisplayName)).
+  Replace("__VERSION__", (& $escXml $MsixVersion))
 $ManifestPath = Join-Path $StageDir "AppxManifest.xml"
 [System.IO.File]::WriteAllText(
   $ManifestPath,

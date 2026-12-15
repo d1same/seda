@@ -7,9 +7,10 @@ import { execSync } from "node:child_process";
 export function parseNetUse(stdout) {
   const maps = [];
   for (const line of String(stdout).split(/\r?\n/)) {
-    const m = line.match(/(\w:)\s+(\\\\[^\r\n]+?)\s{2,}\S/);
+    // Match `Status  X:  \\server\share  Microsoft Windows Network` (with 1+ spaces before network provider or EOL on wrapped lines).
+    const m = line.match(/\b([A-Za-z]:)\s+(\\\\[^\r\n]+?)(?:\s{2,}\S|\s+Microsoft Windows Network\b|\s*$)/i);
     if (!m) continue;
-    maps.push([m[2], m[1]]);
+    maps.push([m[2].trimEnd(), m[1]]);
   }
   maps.sort((a, b) => b[0].length - a[0].length);
   return maps;
@@ -25,8 +26,10 @@ export function toDrivePath(real, maps) {
   return real;
 }
 
+let patched = false;
+
 export function installWindowsDrivePatch() {
-  if (process.platform !== "win32") return;
+  if (patched || process.platform !== "win32") return;
   let maps = [];
   try {
     maps = parseNetUse(execSync("net use", { encoding: "utf8", windowsHide: true }));
@@ -34,6 +37,7 @@ export function installWindowsDrivePatch() {
     return;
   }
   if (maps.length === 0) return;
+  patched = true;
   const realpathSync = fs.realpathSync;
   const native = fs.realpathSync.native;
   const wrapped = (p, options) => toDrivePath(realpathSync(p, options), maps);

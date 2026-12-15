@@ -37,6 +37,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 arboard = "3"
 sha2 = "0.10"
 getrandom = "0.3"
+aes-gcm = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+zeroize = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 hound = "3.5"
 dirs = "6"
@@ -56,6 +60,7 @@ features = [
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",
   "Win32_UI_Accessibility",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_System_Threading",
@@ -68,6 +73,7 @@ features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dwm",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_System_Registry",
   "Win32_NetworkManagement_IpHelper",
   "Win32_Networking_WinSock",

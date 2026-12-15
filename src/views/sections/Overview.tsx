@@ -15,13 +15,18 @@ const greeting = () => {
 
 export default function Overview({ settings, status, go, open, openMeeting, openSettingsAdvanced }: { settings: Settings; status: Status; go: (s: SectionId) => void; open: (item: HistoryItem) => void; openMeeting?: (id: number) => void; openSettingsAdvanced?: () => void }) {
   const [meetingErr, setMeetingErr] = useState("");
+  const [starting, setStarting] = useState(false);
   const startMeeting = async () => {
+    if (starting) return;
+    setStarting(true);
     setMeetingErr("");
     try {
       await api.meetingStart();
       go("meetings");
     } catch (e) {
       setMeetingErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStarting(false);
     }
   };
   const [items, setItems] = useState<HistoryItem[]>([]);
@@ -39,7 +44,7 @@ export default function Overview({ settings, status, go, open, openMeeting, open
     const t = items.filter((i) => new Date(i.ts).toDateString() === today);
     const words = t.reduce((n, i) => n + (i.corrected ?? i.cleaned).split(/\s+/).filter(Boolean).length, 0);
     const recent = items.slice(0, 20);
-    const avg = recent.length ? recent.reduce((n, i) => n + i.asr_ms, 0) / recent.length / 1000 : 0;
+    const avg = recent.length ? recent.reduce((n, i) => n + i.asr_ms + i.llm_ms, 0) / recent.length / 1000 : 0;
     return { today: t.length, words, avg };
   }, [items]);
 
@@ -65,7 +70,7 @@ export default function Overview({ settings, status, go, open, openMeeting, open
       )}
 
       <div className="quick">
-        <button className="btn accent" onClick={startMeeting}><Icon name="record" size={14} /> Start meeting</button>
+        <button className="btn accent" disabled={starting} onClick={startMeeting}><Icon name="record" size={14} /> {starting ? "Starting…" : "Start meeting"}</button>
         <span className="quick-hint">Talk anywhere: {verb} <span className="keycap small">{bindingShort(settings.dictate_binding)}</span></span>
         <span className="quick-hint">Fix text: select it, press <span className="keycap small">{fixKeys}</span></span>
         <button className="link" onClick={() => go("words")}>Teach a word</button>

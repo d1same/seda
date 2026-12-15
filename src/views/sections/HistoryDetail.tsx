@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type HistoryItem } from "../../lib/api";
 import Icon, { IconButton } from "../Icons";
 import { dayOf } from "./HistoryRow";
@@ -14,24 +14,43 @@ export default function HistoryDetail({ item, back }: { item: HistoryItem; back:
   const [draft, setDraft] = useState(text);
   const [learned, setLearned] = useState<[string, string][] | null>(null);
   const [copied, setCopied] = useState(false);
+  const [err, setErr] = useState("");
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
 
   const save = async () => {
     const t = draft.trim();
     if (!t) return;
-    setLearned(await api.correctHistory(item.id, t));
-    setShown(t);
-    setCorrected(true);
-    setEditing(false);
+    setErr("");
+    try {
+      setLearned(await api.correctHistory(item.id, t));
+      setShown(t);
+      setCorrected(true);
+      setEditing(false);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
   };
   const copy = async () => {
-    await navigator.clipboard.writeText(shown);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    setErr("");
+    try {
+      await navigator.clipboard.writeText(shown);
+      setCopied(true);
+      clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 1200);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
   };
   const remove = async () => {
     if (!confirm("Delete this dictation and its saved audio?")) return;
-    await api.deleteHistory(item.id);
-    back();
+    setErr("");
+    try {
+      await api.deleteHistory(item.id);
+      back();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const time = new Date(item.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -64,8 +83,9 @@ export default function HistoryDetail({ item, back }: { item: HistoryItem; back:
         {corrected && <span className="meta-chip ok"><Icon name="check" size={13} />Corrected · saved</span>}
       </div>
 
+      {err && <div className="error-text" style={{ marginBottom: 10 }}>{err}</div>}
       {editing
-        ? <textarea className="detail-edit" dir="auto" value={draft} onChange={(e) => setDraft(e.target.value)} autoFocus onKeyDown={(e) => {
+        ? <textarea className="detail-edit" dir="auto" aria-label="Edit dictation" value={draft} onChange={(e) => setDraft(e.target.value)} autoFocus onKeyDown={(e) => {
             if (e.key === "Escape") { setEditing(false); setDraft(shown); }
             if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
           }} />

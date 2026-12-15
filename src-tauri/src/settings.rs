@@ -80,6 +80,12 @@ pub struct Settings {
     pub keep_meeting_audio: bool,
     /// The user's own note templates (built-ins are in templates.rs). Cleaned on every save.
     pub templates: Vec<crate::templates::Template>,
+    /// Opt-in OneDrive AppFolder sync (off by default).
+    #[serde(default)]
+    pub sync_enabled: bool,
+    /// Optional user-provided Microsoft Entra ID Public Client Application ID (PKCE, no secret).
+    #[serde(default)]
+    pub sync_client_id: String,
 }
 
 fn default_sound_volume() -> String {
@@ -119,14 +125,20 @@ impl Default for Settings {
             snippets: Vec::new(),
             keep_meeting_audio: false,
             templates: Vec::new(),
+            sync_enabled: false,
+            sync_client_id: String::new(),
         }
     }
 }
 
 pub fn data_dir() -> PathBuf {
-    let d = dirs::data_dir().unwrap_or_default().join("Seda");
-    let _ = std::fs::create_dir_all(d.join("audio"));
-    d
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = dirs::data_dir().unwrap_or_default().join("Seda");
+        let _ = std::fs::create_dir_all(d.join("audio"));
+        d
+    })
+    .clone()
 }
 
 impl Settings {
@@ -135,7 +147,14 @@ impl Settings {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut s: Self = match serde_json::from_str(&raw) {
+            Ok(s) => s,
+            Err(e) => {
+                crate::log::log(format!("settings.json corrupt ({e}); backing up and resetting to defaults"));
+                let _ = std::fs::copy(&path, data_dir().join("settings.json.corrupt"));
+                Self::default()
+            }
+        };
         // Existing installs before v0.4.14 lack `known_meeting_apps`: seed it with the original
         // 14 apps so disabled legacy apps stay off, then auto-enable newly added default_on apps.
         if s.known_meeting_apps.is_empty() {
@@ -157,7 +176,21 @@ impl Settings {
         s
     }
     pub fn save(&self) -> anyhow::Result<()> {
-        std::fs::write(data_dir().join("settings.json"), serde_json::to_string_pretty(self)?)?;
+        use std::io::Write;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = data_dir();
+        let target = dir.join("settings.json");
+        let tmp = dir.join(format!("settings.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let json = serde_json::to_string_pretty(self)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            let _ = f.sync_all();
+        }
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 }

@@ -460,6 +460,8 @@ export function buildCleanCopyPayload(sel: Selection): { plain: string; html?: s
   // Remove any UI chrome nodes cloned into the fragment.
   const hadCites = !!frag.querySelector(".cite, .cite-btn");
   frag.querySelectorAll(STRIP_SELECTOR).forEach((n) => n.remove());
+  // Merge adjacent text nodes created when an inline citation button between "Thursday " and "." is removed.
+  frag.normalize();
   // Stripping inline citation buttons ("Thursday [1].") can leave a stray space before punctuation.
   if (hadCites) {
     const walker = document.createTreeWalker(frag, NodeFilter.SHOW_TEXT);

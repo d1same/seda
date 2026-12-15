@@ -436,7 +436,7 @@ fn latin_fraction(text: &str) -> f32 {
 
 /// For Persian mode: keep the English decode when it came out in English letters and is about as sure.
 fn prefer_english_fa(primary: Decoded, en: Decoded) -> (Decoded, bool) {
-    if en.text.trim().is_empty() || looping(&en.text) || en.conf < KEEP_ABOVE {
+    if en.text.trim().is_empty() || looping(&en.text) || en.conf < KEEP_ABOVE || is_noise(&en) {
         return (primary, false);
     }
     if primary.text.trim().is_empty() || looping(&primary.text) {
@@ -478,7 +478,7 @@ fn target_script_fraction(language: &str, text: &str) -> f32 {
 /// never overwrite valid speech in the user's chosen language with an English hallucination; switch
 /// to English only when primary failed/noise, or when English wins decisively over weak/Latin output.
 fn prefer_english_other(language: &str, primary: Decoded, en: Decoded) -> (Decoded, bool) {
-    if en.text.trim().is_empty() || looping(&en.text) || en.conf < KEEP_ABOVE {
+    if en.text.trim().is_empty() || looping(&en.text) || en.conf < KEEP_ABOVE || is_noise(&en) {
         return (primary, false);
     }
     if primary.text.trim().is_empty() || looping(&primary.text) || is_noise(&primary) {

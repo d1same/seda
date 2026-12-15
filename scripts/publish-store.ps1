@@ -49,6 +49,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ParentDir = Split-Path -Parent $RepoRoot
 $PkgJson = Get-Content -Raw (Join-Path $RepoRoot "package.json") | ConvertFrom-Json
@@ -218,41 +219,38 @@ try {
     Write-Host "Updating Store listing release notes..."
     $getRes = Invoke-MsStore $Msstore @("submission", "get", $ProductId, "--output-stream", "Stderr") -CaptureStdout
     if ($getRes.ExitCode -ne 0) {
-      Write-Warning "Could not retrieve draft submission JSON (exit $($getRes.ExitCode)); skipping release notes update."
-    } else {
-      $tmpJson = Join-Path $env:TEMP ("seda-store-sub-" + [Guid]::NewGuid().ToString("N") + ".json")
-      try {
-        $sub = $getRes.Output | ConvertFrom-Json
-        $updatedAny = $false
-        $listingsProp = $sub.PSObject.Properties | Where-Object { $_.Name -ieq "Listings" } | Select-Object -First 1
-        if ($listingsProp -and $listingsProp.Value) {
-          foreach ($localeProp in $listingsProp.Value.PSObject.Properties) {
-            $listingObj = $localeProp.Value
-            if (-not $listingObj) { continue }
-            $baseProp = $listingObj.PSObject.Properties | Where-Object { $_.Name -ieq "BaseListing" } | Select-Object -First 1
-            if ($baseProp -and $baseProp.Value) {
-              $rnProp = $baseProp.Value.PSObject.Properties | Where-Object { $_.Name -ieq "ReleaseNotes" } | Select-Object -First 1
-              $rnKey = if ($rnProp) { $rnProp.Name } else { "ReleaseNotes" }
-              $baseProp.Value | Add-Member -NotePropertyName $rnKey -NotePropertyValue $notesText -Force
-              $updatedAny = $true
-            }
+      throw "Could not retrieve draft submission JSON (exit $($getRes.ExitCode)); aborting instead of publishing stale release notes."
+    }
+    $tmpJson = Join-Path $env:TEMP ("seda-store-sub-" + [Guid]::NewGuid().ToString("N") + ".json")
+    try {
+      $sub = $getRes.Output | ConvertFrom-Json
+      $updatedAny = $false
+      $listingsProp = $sub.PSObject.Properties | Where-Object { $_.Name -ieq "Listings" } | Select-Object -First 1
+      if ($listingsProp -and $listingsProp.Value) {
+        foreach ($localeProp in $listingsProp.Value.PSObject.Properties) {
+          $listingObj = $localeProp.Value
+          if (-not $listingObj) { continue }
+          $baseProp = $listingObj.PSObject.Properties | Where-Object { $_.Name -ieq "BaseListing" } | Select-Object -First 1
+          if ($baseProp -and $baseProp.Value) {
+            $rnProp = $baseProp.Value.PSObject.Properties | Where-Object { $_.Name -ieq "ReleaseNotes" } | Select-Object -First 1
+            $rnKey = if ($rnProp) { $rnProp.Name } else { "ReleaseNotes" }
+            $baseProp.Value | Add-Member -NotePropertyName $rnKey -NotePropertyValue $notesText -Force
+            $updatedAny = $true
           }
         }
-        if ($updatedAny) {
-          $jsonPayload = $sub | ConvertTo-Json -Depth 30
-          [System.IO.File]::WriteAllText($tmpJson, $jsonPayload, [System.Text.UTF8Encoding]::new($false))
-          $updRes = Invoke-MsStore $Msstore @("submission", "update", $ProductId, $tmpJson, "--output-stream", "Stderr") -CaptureStdout
-          if ($updRes.ExitCode -ne 0) {
-            Write-Warning "Updating release notes failed (exit $($updRes.ExitCode)); proceeding with existing Store listing notes."
-          } else {
-            Write-Host "Updated Store listing release notes."
-          }
-        }
-      } catch {
-        Write-Warning "Failed to update Store release notes ($($_.Exception.Message)); proceeding with existing listing notes."
-      } finally {
-        if (Test-Path -LiteralPath $tmpJson) { Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $tmpJson }
       }
+      if (-not $updatedAny) {
+        throw "No Store listing BaseListing entries found to update ReleaseNotes."
+      }
+      $jsonPayload = $sub | ConvertTo-Json -Depth 30
+      [System.IO.File]::WriteAllText($tmpJson, $jsonPayload, [System.Text.UTF8Encoding]::new($false))
+      $updRes = Invoke-MsStore $Msstore @("submission", "update", $ProductId, $tmpJson, "--output-stream", "Stderr") -CaptureStdout
+      if ($updRes.ExitCode -ne 0) {
+        throw "Updating release notes failed (exit $($updRes.ExitCode)); aborting before commit."
+      }
+      Write-Host "Updated Store listing release notes."
+    } finally {
+      if (Test-Path -LiteralPath $tmpJson) { Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $tmpJson }
     }
 
     # Step 3: Commit & poll unless -NoCommit was requested

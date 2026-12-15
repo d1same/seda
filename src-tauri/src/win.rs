@@ -30,6 +30,10 @@ const VK_RWIN: u16 = 0x5C;
 /// Bumped on every clipboard write Seda makes, so an older paste's delayed restore never overwrites
 /// a newer paste or copy.
 static CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
+/// Pending original clipboard saved before an in-flight Seda paste, so back-to-back pastes inherit
+/// the user's true original clipboard instead of overwriting it with the previous dictation.
+static PENDING_CLIPBOARD: std::sync::LazyLock<parking_lot::Mutex<Option<(u64, SavedClipboard)>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
 
 /// Navigation/system keys whose hardware scan codes carry the 0xE0 extended prefix. Without
 /// `KEYEVENTF_EXTENDEDKEY`, `VK_LEFT` (scan 0x4B) is read by RDP and NumLock-sensitive apps as
@@ -89,7 +93,17 @@ pub fn foreground_is_elevated() -> bool {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        if pid == 0 {
+            return false;
+        }
+        let proc_handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(e) => {
+                // ERROR_ACCESS_DENIED (5) on a real PID means an elevated/PPL/SYSTEM process.
+                let denied = (e.code().0 as u32 & 0xFFFF) == 5;
+                return denied && !self_is_elevated();
+            }
+        };
         let mut token = Default::default();
         let mut elevated = false;
         if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).is_ok() {
@@ -128,18 +142,29 @@ fn self_is_elevated() -> bool {
 /// `slow`: slightly wider pauses between key transitions so remote desktop sessions (RDP, Citrix,
 /// VNC) don't drop or coalesce the chord.
 fn ctrl_combo(letter: u16, slow: bool) {
-    let mut release = Vec::new();
-    for vk in [VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN, VK_RCONTROL] {
+    let gap = Duration::from_millis(if slow { 25 } else { 10 });
+    // Release Shift / RCtrl first. Alt and Win are released AFTER VK_CONTROL is held down so
+    // releasing bare Alt/Win never activates the app menu bar (SC_KEYMENU) or opens the Start Menu.
+    let mut pre_release = Vec::new();
+    for vk in [VK_LSHIFT, VK_RSHIFT, VK_RCONTROL] {
         if key_is_down(vk) {
-            release.push(key(vk, true));
+            pre_release.push(key(vk, true));
         }
     }
-    if !release.is_empty() {
-        send_keys(&release);
-        std::thread::sleep(Duration::from_millis(if slow { 25 } else { 10 }));
+    if !pre_release.is_empty() {
+        send_keys(&pre_release);
+        std::thread::sleep(gap);
     }
-    let gap = Duration::from_millis(if slow { 25 } else { 10 });
     send_keys(&[key(VK_CONTROL, false)]);
+    let mut alt_win_release = Vec::new();
+    for vk in [VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN] {
+        if key_is_down(vk) {
+            alt_win_release.push(key(vk, true));
+        }
+    }
+    if !alt_win_release.is_empty() {
+        send_keys(&alt_win_release);
+    }
     std::thread::sleep(gap);
     send_keys(&[key(letter, false)]);
     std::thread::sleep(gap);
@@ -148,12 +173,26 @@ fn ctrl_combo(letter: u16, slow: bool) {
     send_keys(&[key(VK_CONTROL, true)]);
 }
 
-/// Paste `text` at the cursor of the focused app.
-///
-/// The previous clipboard comes back only after a delay, and only if the clipboard still holds our
-/// text and no newer Seda paste/copy ran: browsers, Electron apps (Teams, Slack, Discord…) and RDP
-/// sessions read the clipboard asynchronously after Ctrl+V, and restoring sooner made them paste
-/// the OLD clipboard instead.
+/// Retry an actual clipboard operation (OpenClipboard happens on get/set, not Clipboard::new()).
+/// Office apps (Excel, Word, Outlook) and clipboard managers can hold the clipboard for 150-300 ms.
+fn retry_clipboard<T>(mut op: impl FnMut(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> anyhow::Result<T> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| anyhow::anyhow!("clipboard init: {e}"))?;
+    let mut last_err = None;
+    for attempt in 0..12 {
+        match op(&mut cb) {
+            Ok(v) => return Ok(v),
+            Err(arboard::Error::ClipboardOccupied) => {
+                last_err = Some(arboard::Error::ClipboardOccupied);
+                if attempt < 11 {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+            Err(e) => return Err(anyhow::anyhow!("clipboard: {e}")),
+        }
+    }
+    Err(anyhow::anyhow!("clipboard busy: {:?}", last_err))
+}
+
 /// Put text on the clipboard without it landing in Windows clipboard history (Win+V) or the cloud
 /// clipboard: what you dictate shouldn't be kept or synced anywhere.
 fn set_private(cb: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::Error> {
@@ -161,22 +200,8 @@ fn set_private(cb: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::E
     cb.set().exclude_from_history().exclude_from_cloud().text(text.to_string())
 }
 
-fn open_clipboard() -> anyhow::Result<arboard::Clipboard> {
-    let mut last_err = None;
-    // Office apps (Excel, Word, Outlook) and clipboard managers can briefly lock the clipboard
-    // for 150-300 ms right around copy/paste; retry gracefully with zero cost when unlocked.
-    for attempt in 0..12 {
-        match arboard::Clipboard::new() {
-            Ok(cb) => return Ok(cb),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < 11 {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
-            }
-        }
-    }
-    Err(anyhow::anyhow!("clipboard busy: {:?}", last_err))
+fn set_private_retry(text: &str) -> anyhow::Result<()> {
+    retry_clipboard(|cb| set_private(cb, text))
 }
 
 /// The text already in the focused box, just before the caret. Empty when the app has no text
@@ -202,6 +227,10 @@ pub fn text_before_caret(max_chars: usize) -> String {
             return String::new();
         };
         let Ok(focused) = auto.GetFocusedElement() else { return String::new() };
+        // Never read password inputs into LLM context.
+        if focused.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+            return String::new();
+        }
         let Ok(pattern) = focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) else {
             return String::new();
         };
@@ -209,7 +238,8 @@ pub fn text_before_caret(max_chars: usize) -> String {
         let Ok(range) = pattern.GetCaretRange(&mut active) else { return String::new() };
         let back = max_chars.min(800) as i32;
         let _ = range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -back);
-        let Ok(text) = range.GetText(back.max(1)) else { return String::new() };
+        // Pass -1 so CRLF/surrogate expansion never truncates the tail closest to the caret.
+        let Ok(text) = range.GetText(-1) else { return String::new() };
         let owned = text.to_string();
         let count = owned.chars().count();
         if count <= max_chars {
@@ -246,12 +276,17 @@ fn save_clipboard(cb: &mut arboard::Clipboard) -> SavedClipboard {
 }
 
 fn restore_clipboard(cb: &mut arboard::Clipboard, saved: SavedClipboard) {
+    use arboard::SetExtWindows;
     match saved {
         SavedClipboard::Text(p) => {
             let _ = set_private(cb, &p);
         }
         SavedClipboard::Image { width, height, bytes } => {
-            let _ = cb.set_image(arboard::ImageData { width, height, bytes: std::borrow::Cow::Owned(bytes) });
+            let _ = cb
+                .set()
+                .exclude_from_history()
+                .exclude_from_cloud()
+                .image(arboard::ImageData { width, height, bytes: std::borrow::Cow::Owned(bytes) });
         }
         SavedClipboard::Empty => {
             let _ = cb.clear();
@@ -261,15 +296,30 @@ fn restore_clipboard(cb: &mut arboard::Clipboard, saved: SavedClipboard) {
 
 pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
     if foreground_is_elevated() {
-        let mut cb = open_clipboard()?;
         CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst);
-        set_private(&mut cb, text)?;
+        *PENDING_CLIPBOARD.lock() = None;
+        set_private_retry(text)?;
         anyhow::bail!("This window runs as administrator, so Windows blocks typing into it. The text is on your clipboard — press Ctrl+V.");
     }
-    let mut cb = open_clipboard()?;
-    let previous = save_clipboard(&mut cb);
+    // If a prior paste hasn't restored the user's original clipboard yet, inherit that true original
+    // instead of saving our own previous dictated text as the "original" clipboard.
+    let previous = {
+        let mut pending = PENDING_CLIPBOARD.lock();
+        if let Some((_, saved)) = pending.take() {
+            saved
+        } else {
+            retry_clipboard(|cb| Ok(save_clipboard(cb))).unwrap_or(SavedClipboard::Empty)
+        }
+    };
     let generation = CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    set_private(&mut cb, text)?;
+    *PENDING_CLIPBOARD.lock() = Some((generation, previous));
+    if let Err(e) = set_private_retry(text) {
+        let mut pending = PENDING_CLIPBOARD.lock();
+        if pending.as_ref().is_some_and(|(g, _)| *g == generation) {
+            pending.take();
+        }
+        return Err(e);
+    }
     // RDP syncs the host clipboard over a virtual channel (`rdpclip.exe`), which takes ~150-300 ms
     // rather than ~50 ms locally. Give it enough time so Ctrl+V reads our new text once.
     std::thread::sleep(Duration::from_millis(if remote { 220 } else { 70 }));
@@ -277,8 +327,6 @@ pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
     let ours = text.to_string();
     let restore_ms = if remote { 2500 } else { 1500 };
     std::thread::spawn(move || {
-        // Wake periodically so if a newer dictation supersedes this restore, any saved clipboard
-        // buffer (e.g. a screenshot) is dropped immediately rather than held for the full delay.
         let mut slept = 0u64;
         while slept < restore_ms {
             let step = (restore_ms - slept).min(150);
@@ -288,9 +336,24 @@ pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
                 return;
             }
         }
-        let Ok(mut cb) = open_clipboard() else { return };
-        if cb.get_text().ok().as_deref() == Some(ours.as_str()) {
-            restore_clipboard(&mut cb, previous);
+        let saved = {
+            let mut pending = PENDING_CLIPBOARD.lock();
+            if pending.as_ref().is_some_and(|(g, _)| *g == generation) {
+                pending.take().map(|(_, s)| s)
+            } else {
+                None
+            }
+        };
+        let Some(previous) = saved else { return };
+        let current = retry_clipboard(|cb| cb.get_text()).ok();
+        if current.as_deref() == Some(ours.as_str()) {
+            let mut slot = Some(previous);
+            let _ = retry_clipboard(|cb| {
+                if let Some(s) = slot.take() {
+                    restore_clipboard(cb, s);
+                }
+                Ok(())
+            });
         }
     });
     Ok(())
@@ -299,11 +362,17 @@ pub fn paste_for(text: &str, remote: bool) -> anyhow::Result<()> {
 /// Copy the current selection of the focused app. Returns None if nothing is selected.
 pub fn copy_selection() -> Option<String> {
     let remote = is_remote_desktop_hwnd(foreground());
-    let mut cb = open_clipboard().ok()?;
-    let previous = save_clipboard(&mut cb);
+    let previous = {
+        let mut pending = PENDING_CLIPBOARD.lock();
+        if let Some((_, saved)) = pending.take() {
+            saved
+        } else {
+            retry_clipboard(|cb| Ok(save_clipboard(cb))).unwrap_or(SavedClipboard::Empty)
+        }
+    };
     let marker = "\u{2063}seda-empty\u{2063}";
     CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst);
-    set_private(&mut cb, marker).ok()?;
+    set_private_retry(marker).ok()?;
     if remote {
         std::thread::sleep(Duration::from_millis(120));
     }
@@ -311,6 +380,7 @@ pub fn copy_selection() -> Option<String> {
     let t = Instant::now();
     let mut got = None;
     let wait = Duration::from_millis(if remote { 1000 } else { 600 });
+    let mut cb = arboard::Clipboard::new().ok()?;
     while t.elapsed() < wait {
         std::thread::sleep(Duration::from_millis(30));
         if let Ok(s) = cb.get_text() {
@@ -320,16 +390,21 @@ pub fn copy_selection() -> Option<String> {
             }
         }
     }
-    restore_clipboard(&mut cb, previous);
+    let mut slot = Some(previous);
+    let _ = retry_clipboard(|c| {
+        if let Some(s) = slot.take() {
+            restore_clipboard(c, s);
+        }
+        Ok(())
+    });
     got.filter(|s| !s.trim().is_empty())
 }
 
 /// Put text on the clipboard (kept out of clipboard history) without pasting it.
 pub fn copy_private(text: &str) -> anyhow::Result<()> {
-    let mut cb = open_clipboard()?;
     CLIPBOARD_GEN.fetch_add(1, Ordering::SeqCst);
-    set_private(&mut cb, text)?;
-    Ok(())
+    *PENDING_CLIPBOARD.lock() = None;
+    set_private_retry(text)
 }
 
 fn window_class(hwnd: isize) -> String {
@@ -936,7 +1011,9 @@ pub fn launched_by_startup_task() -> bool {
 /// All processes listening on loopback/wildcard:`port` (IPv4). Seda only talks to its writing AI
 /// when the sole listener on `port` is the exact child process it started.
 pub fn tcp_listener_pids(port: u16) -> Vec<u32> {
-    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
     use windows::Win32::Networking::WinSock::AF_INET;
     let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
     unsafe {
@@ -955,8 +1032,25 @@ pub fn tcp_listener_pids(port: u16) -> Vec<u32> {
             if rc != 0 {
                 return Vec::new();
             }
-            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            // Project raw pointers without forming `&MIB_TCPTABLE_OWNER_PID` (whose flexible-array
+            // field has type `[MIB_TCPROW_OWNER_PID; 1]`) and bounds-check `dwNumEntries`.
+            let base = buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+            let header_bytes = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+            if (buf_bytes as usize) < header_bytes {
+                return Vec::new();
+            }
+            let count = std::ptr::addr_of!((*base).dwNumEntries).read_unaligned() as usize;
+            let Some(needed) = count
+                .checked_mul(std::mem::size_of::<MIB_TCPROW_OWNER_PID>())
+                .and_then(|n| n.checked_add(header_bytes))
+            else {
+                return Vec::new();
+            };
+            if needed > buf_bytes as usize {
+                return Vec::new();
+            }
+            let rows_ptr = std::ptr::addr_of!((*base).table) as *const MIB_TCPROW_OWNER_PID;
+            let rows = std::slice::from_raw_parts(rows_ptr, count);
             return rows
                 .iter()
                 .filter(|r| {

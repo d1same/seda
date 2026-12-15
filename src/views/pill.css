@@ -70,6 +70,7 @@ html.view-pill:has(.pill-stage.dot) #root { background: transparent !important; 
 /* The tile sits at 84 % so the desktop shows through; full strength on hover. */
 .idle-dot rect { transition: fill-opacity var(--t-fast); }
 .idle-dot:hover rect { fill-opacity: 1; }
+.idle-dot:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 14px; }
 .idle-dot circle { fill: var(--accent); }
 .idle-dot:active { cursor: grabbing; }
 .idle-time {

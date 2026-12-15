@@ -9,6 +9,7 @@ import type { SectionId } from "../Main";
 import Engine from "./Engine";
 import Training from "./Training";
 import Templates from "./Templates";
+import SyncCard from "./SyncCard";
 import { Head, Row, Segmented, ToggleRow, type Update } from "./ui";
 
 const MODE_HELP: Record<S["dictate_mode"], string> = {
@@ -54,21 +55,25 @@ function VersionRow() {
   const [version, setVersion] = useState("");
   const [isStore, setIsStore] = useState(false);
   const [state, setState] = useState("");
+  const [checking, setChecking] = useState(false);
   useEffect(() => {
     api.appVersion().then(setVersion).catch(() => {});
     api.isStoreBuild().then(setIsStore).catch(() => {});
   }, []);
   const check = async () => {
+    if (checking) return;
+    setChecking(true);
     setState("Checking…");
     try {
       const u = await api.updateCheck();
       setState(u ? `Version ${u.version} is available — use the Update button in the sidebar.` : "You have the latest version.");
     } catch (e) { setState(`Couldn't check: ${e}`); }
+    finally { setChecking(false); }
   };
   return (
     <Row title="Version" help={isStore ? "Updates are delivered automatically through the Microsoft Store." : state || "Checks for signed updates automatically."}>
       <span className="mono">{version}</span>
-      {!isStore && <button className="btn small" onClick={check}>Check for updates</button>}
+      {!isStore && <button className="btn small" disabled={checking} onClick={check}>{checking ? "Checking…" : "Check for updates"}</button>}
     </Row>
   );
 }
@@ -78,14 +83,14 @@ export function NameField({ settings, update, autoFocus }: { settings: S; update
   const [v, setV] = useState(settings.user_name);
   useEffect(() => { setV(settings.user_name); }, [settings.user_name]);
   const save = () => { const next = v.trim(); if (next !== settings.user_name) update("user_name", next); };
-  return <input className="field" style={{ width: 240 }} dir="auto" placeholder="e.g. Alex" value={v} autoFocus={autoFocus} onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />;
+  return <input className="field" style={{ width: 240 }} dir="auto" aria-label="Your name" placeholder="e.g. Alex" value={v} autoFocus={autoFocus} onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />;
 }
 
 function EmailField({ settings, update }: { settings: S; update: Update }) {
   const [v, setV] = useState(settings.email);
   useEffect(() => { setV(settings.email); }, [settings.email]);
   const save = () => { const next = v.trim(); if (next !== settings.email) update("email", next); };
-  return <input className="field" style={{ width: 240 }} dir="auto" placeholder="you@company.com" value={v} onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />;
+  return <input className="field" style={{ width: 240 }} dir="auto" aria-label="Your email" placeholder="you@company.com" value={v} onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />;
 }
 
 function SnippetEditor({ settings, update }: { settings: S; update: Update }) {
@@ -95,15 +100,17 @@ function SnippetEditor({ settings, update }: { settings: S; update: Update }) {
     const phrase = say.trim();
     const text = paste.trim();
     if (!phrase || !text) return;
-    update("snippets", [...settings.snippets, { say: phrase, paste: text }]);
+    const key = phrase.toLowerCase();
+    const rest = settings.snippets.filter((x) => x.say.trim().toLowerCase() !== key);
+    update("snippets", [...rest, { say: phrase, paste: text }]);
     setSay("");
     setPaste("");
   };
   return (
     <div className="snippet-editor">
       <div className="snippet-add">
-        <input className="field" dir="auto" placeholder="When you say…" value={say} onChange={(e) => setSay(e.target.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
-        <input className="field" dir="auto" placeholder="Seda pastes…" value={paste} onChange={(e) => setPaste(e.target.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
+        <input className="field" dir="auto" aria-label="Spoken phrase" placeholder="When you say…" value={say} onChange={(e) => setSay(e.target.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
+        <input className="field" dir="auto" aria-label="Pasted text" placeholder="Seda pastes…" value={paste} onChange={(e) => setPaste(e.target.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
         <button className="btn small" type="button" onClick={add}>Add</button>
       </div>
       {settings.snippets.map((sn) => (
@@ -198,7 +205,7 @@ export default function Settings({ settings, update, status, go, startAdvanced }
         <MicPicker settings={settings} update={update} />
       </Row>
       <Row title="Language" help="Pick your main language for highest accuracy, or Auto-detect for multilingual speech. Persian uses a dedicated fine-tuned model.">
-        <select className="field" style={{ width: 280 }} value={settings.language} onChange={(e) => update("language", e.target.value)}>
+        <select className="field" style={{ width: 280 }} aria-label="Language" value={settings.language} onChange={(e) => update("language", e.target.value)}>
           {LANGUAGES.map((l) => (
             <option key={l.code} value={l.code}>{l.native === l.name ? l.name : `${l.native} — ${l.name}`}</option>
           ))}
@@ -237,6 +244,9 @@ export default function Settings({ settings, update, status, go, startAdvanced }
       <Row title="Note templates" help="Sections Seda fills in when it writes the notes. Pick one during a meeting or afterwards." top>
         <Templates settings={settings} update={update} />
       </Row>
+
+      <div className="group-label">Sync</div>
+      <SyncCard settings={settings} update={update} />
 
       <div className="group-label">General</div>
       <Row title="Your name" help="Seda greets you, labels you in transcripts, and knows “Alex, can you…” in a meeting is a task for you.">
@@ -277,6 +287,7 @@ export default function Settings({ settings, update, status, go, startAdvanced }
             <button
               className={`switch ${storeStartup === "enabled" ? "on" : ""}`}
               role="switch"
+              aria-label="Start with Windows"
               aria-checked={storeStartup === "enabled"}
               onClick={() => {
                 if (storeStartup === "disabled_by_user") {
@@ -304,6 +315,7 @@ export default function Settings({ settings, update, status, go, startAdvanced }
           <button
             className={`switch ${settings.autostart ? "on" : ""}`}
             role="switch"
+            aria-label="Start with Windows"
             aria-checked={settings.autostart}
             onClick={() => {
               const next = !settings.autostart;

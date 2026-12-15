@@ -473,6 +473,9 @@ pub fn drop_empty_sections(md: &str) -> String {
         "无后续步骤",
         "暂无",
     ];
+    let single_paren_note = |s: &str| {
+        s.starts_with('(') && s.ends_with(')') && !s[1..s.len() - 1].contains(')')
+    };
     let empty = |l: &str| {
         let l = l
             .trim()
@@ -481,7 +484,7 @@ pub fn drop_empty_sections(md: &str) -> String {
             .trim_end_matches(['.', '!', '。', '！'])
             .to_lowercase();
         l.is_empty()
-            || (l.starts_with('(') && l.ends_with(')'))
+            || single_paren_note(&l)
             || ["none", "n/a", "nothing", "not applicable", "none mentioned", "none discussed", "none identified", "ندارد", "هیچ", "هیچ‌کدام", "ninguna", "ninguno", "aucune", "aucun", "keine", "لا يوجد", "κανένα", "καμία", "τίποτα", "无", "没有", "暂无", "-"]
                 .contains(&l.as_str())
             || FILLER_PREFIXES.iter().any(|p| l.starts_with(p))
@@ -517,6 +520,17 @@ Answer the user's question using only these excerpts. Be short and direct: one o
 After every fact, cite the meeting it comes from with its number in square brackets, like [2]. If two meetings support it, write [1][3]. Use only numbers that appear in <meeting_excerpts>. Do not write a title or a date as the citation.
 When meetings disagree, say what changed and cite both, oldest first. Today is {TODAY}.
 If the excerpts do not answer the question, say in one sentence that you couldn't find it in these meetings, and nothing else. Never invent facts, names, dates or numbers. You cannot change notes here.";
+
+/// Unwrap a single matching pair of outer double-quotes only when the entire reply was wrapped
+/// (never strip a legitimate closing quote from `She said "see you Friday."`).
+pub(crate) fn strip_outer_quotes(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') && !t[1..t.len() - 1].contains('"') {
+        t[1..t.len() - 1].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
 
 /// Search keywords in English and the user's configured language (or the question's language)
 /// so cross-language queries can find meetings spoken in another language.
@@ -611,6 +625,11 @@ impl Llm {
             // Prevent llama-server from probing/initializing a broken Vulkan driver on CPU fallback.
             cmd.args(["--device", "none"]);
         }
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+            .build()?;
         let child = cmd
             .env("LLAMA_API_KEY", &key)
             .stdout(Stdio::null())
@@ -620,11 +639,6 @@ impl Llm {
         SERVER_PID.store(child.id(), Ordering::SeqCst);
         die_with_parent(&child);
         crate::log::log(format!("writing AI starting on {}", if gpu { "GPU" } else { "CPU" }));
-        let http = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(60))
-            .build()?;
         let mut me = Self { child, http, key, port, server: server.to_string(), model: model.to_string() };
         let t = Instant::now();
         let mut noted = false;
@@ -657,9 +671,15 @@ impl Llm {
             std::thread::sleep(Duration::from_millis(400));
         }
         // Warm up the exact DICTATION prompt prefix so the very first dictation hits the KV cache
-        // (~1s instead of ~10s cold prompt eval).
+        // (~1s instead of ~10s cold prompt eval). Propagate compute errors so a broken GPU driver
+        // falls back to CPU immediately instead of returning a broken instance.
         let warm_sys = dictation_system_prompt("", &[], true, &[], &[], false);
-        let _ = me.chat_with(&warm_sys, "<dictation>\nhello\n</dictation>", 4, Duration::from_secs(60));
+        me.post_chat(
+            vec![json!({"role": "system", "content": warm_sys}), json!({"role": "user", "content": "<dictation>\nhello\n</dictation>"})],
+            4,
+            Duration::from_secs(60),
+            false,
+        )?;
         crate::log::log(format!("writing AI started on {} in {:.1}s", if gpu { "GPU" } else { "CPU" }, t.elapsed().as_secs_f32()));
         Ok(me)
     }
@@ -688,13 +708,24 @@ impl Llm {
             }
         }
         crate::log::log("writing AI exited or lost its port; restarting automatically");
+        // Terminate and reap the old child BEFORE spawning the replacement so two 5.5 GB processes
+        // never compete for VRAM simultaneously.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = SERVER_PID.compare_exchange(self.child.id(), 0, Ordering::SeqCst, Ordering::SeqCst);
         let fresh = Self::start(&self.server, &self.model)?;
         *self = fresh;
         Ok(())
     }
 
     fn chat_messages(&mut self, messages: Vec<serde_json::Value>, max_tokens: usize, timeout: Duration) -> Result<String> {
-        self.ensure_running()?;
+        self.post_chat(messages, max_tokens, timeout, true)
+    }
+
+    fn post_chat(&mut self, messages: Vec<serde_json::Value>, max_tokens: usize, timeout: Duration, allow_restart: bool) -> Result<String> {
+        if allow_restart {
+            self.ensure_running()?;
+        }
         let body = json!({
             "messages": messages,
             "temperature": 0.2,
@@ -702,30 +733,48 @@ impl Llm {
             "cache_prompt": true,
             "chat_template_kwargs": {"enable_thinking": false},
         });
+        let deadline = Instant::now() + timeout;
         let mut last_err = None;
-        for attempt in 0..4 {
-            // Re-verify port ownership on retries (attempt 0 was just verified by `ensure_running()`).
+        let mut attempt = 0u32;
+        loop {
+            // Re-verify port ownership on retries (attempt 0 was just verified by `ensure_running()` / `launch()`).
             if attempt > 0 {
                 let pids = crate::win::tcp_listener_pids(self.port);
                 if pids.len() != 1 || pids[0] != self.child.id() {
                     return Err(anyhow!("the writing AI port is no longer owned exclusively by Seda — restart Seda"));
                 }
             }
-            let r: serde_json::Value = self
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let resp = self
                 .http
                 .post(format!("http://127.0.0.1:{}/v1/chat/completions", self.port))
                 .bearer_auth(&self.key)
-                .timeout(timeout)
+                .timeout(remaining)
                 .json(&body)
-                .send()?
-                .json()?;
-            // llama-server answers a request it can't take (e.g. longer than its context, or briefly
-            // waking from --sleep-idle-seconds) with an error object.
+                .send()?;
+            let status = resp.status();
+            let raw_body = resp.text()?;
+            let r: serde_json::Value = match serde_json::from_str(&raw_body) {
+                Ok(v) => v,
+                Err(_) if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && Instant::now() < deadline => {
+                    last_err = Some("loading model".into());
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
+                    continue;
+                }
+                Err(e) => return Err(anyhow!("AI engine HTTP {status}: {e}")),
+            };
+            // llama-server answers a request it can't take (e.g. longer than its context, or waking
+            // from --sleep-idle-seconds 300) with an error object. Keep retrying while loading until deadline.
             if let Some(err) = r.get("error").filter(|e| !e.is_null()) {
                 let msg = err["message"].as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
-                if attempt < 3 && msg.to_lowercase().contains("loading model") {
-                    std::thread::sleep(Duration::from_millis(600));
+                if msg.to_lowercase().contains("loading model") && Instant::now() < deadline {
                     last_err = Some(msg);
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
                     continue;
                 }
                 return Err(anyhow!("AI engine: {msg}"));
@@ -734,7 +783,7 @@ impl Llm {
                 crate::log::log(format!("ai request: {n} prompt tokens"));
             }
             let text = r["choices"][0]["message"]["content"].as_str().ok_or_else(|| anyhow!("empty AI reply"))?;
-            return Ok(text.trim().trim_matches('"').trim().to_string());
+            return Ok(strip_outer_quotes(text));
         }
         Err(anyhow!("AI engine: {}", last_err.unwrap_or_else(|| "still loading model".into())))
     }
@@ -1414,5 +1463,15 @@ mod tests {
         let es = translate_system_prompt("Spanish", "", &[], true, false);
         assert!(el.contains("into natural, fluent Greek"));
         assert!(es.contains("into natural, fluent Spanish"));
+    }
+
+    #[test]
+    fn strip_outer_quotes_and_parenthetical_bullets() {
+        assert_eq!(strip_outer_quotes(r#"  "Hello world."  "#), "Hello world.");
+        assert_eq!(strip_outer_quotes(r#"She said "ship it""#), r#"She said "ship it""#);
+        assert_eq!(strip_outer_quotes(r#""Alpha" and "Beta""#), r#""Alpha" and "Beta""#);
+
+        let md = "## Next steps\n- (Draft) Send quote (Sam)\n## Decisions\n- (none)\n## Open questions\n- (None mentioned.)";
+        assert_eq!(drop_empty_sections(md), "## Next steps\n- (Draft) Send quote (Sam)");
     }
 }

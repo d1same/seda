@@ -32,6 +32,9 @@ struct Config {
     dictate: Binding,
     fix: Binding,
     dictate_held: bool,
+    dictate_down_at: Option<Instant>,
+    fix_held: bool,
+    cancel_held: bool,
     recording: bool,
     last_hook: Option<Instant>,
     tx: Sender<HotkeyEvent>,
@@ -57,7 +60,17 @@ const WM_XBUTTONUP: u32 = 0x020C;
 const VK_ESCAPE: u32 = 0x1B;
 
 pub fn start(dictate: Binding, fix: Binding, tx: Sender<HotkeyEvent>) {
-    let _ = CFG.set(Mutex::new(Config { dictate, fix, dictate_held: false, recording: false, last_hook: None, tx }));
+    let _ = CFG.set(Mutex::new(Config {
+        dictate,
+        fix,
+        dictate_held: false,
+        dictate_down_at: None,
+        fix_held: false,
+        cancel_held: false,
+        recording: false,
+        last_hook: None,
+        tx,
+    }));
     std::thread::spawn(|| unsafe {
         let install = || -> (Option<HHOOK>, Option<HHOOK>) {
             let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok();
@@ -80,13 +93,25 @@ pub fn start(dictate: Binding, fix: Binding, tx: Sender<HotkeyEvent>) {
         });
         SetTimer(None, 0, 30_000, None);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // GetMessageW returns -1 on error (which `.as_bool()` treats as true); check `.0 > 0`.
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == WM_TIMER {
-                // Self-heal if key-up happened over an elevated window and left `dictate_held` stuck.
+                // Never poll GetAsyncKeyState on a key our LL hook swallowed (returning LRESULT(1)
+                // prevents win32k from updating gafAsyncKeyState, which caused 30 s mid-sentence
+                // cutoffs!). Only clear stale `dictate_held` if NOT recording and held > 15 s.
                 if let Some(mut c) = CFG.get().and_then(|cfg| cfg.try_lock()) {
-                    if c.dictate_held && !binding_physically_down(&c.dictate) {
+                    if c.dictate_held
+                        && !c.recording
+                        && c.dictate_down_at.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(15))
+                    {
                         c.dictate_held = false;
-                        let _ = c.tx.send(HotkeyEvent::DictateUp);
+                        c.dictate_down_at = None;
+                    }
+                    if c.fix_held && !down(c.fix.code as i32) {
+                        c.fix_held = false;
+                    }
+                    if c.cancel_held && !down(VK_ESCAPE as i32) {
+                        c.cancel_held = false;
                     }
                 }
                 // Skip unhooking while a dictation shortcut is held, recording is active, or the lock
@@ -117,6 +142,9 @@ pub fn set_bindings(dictate: Binding, fix: Binding) {
         c.dictate = dictate;
         c.fix = fix;
         c.dictate_held = false;
+        c.dictate_down_at = None;
+        c.fix_held = false;
+        c.cancel_held = false;
     }
 }
 
@@ -124,7 +152,11 @@ pub fn set_bindings(dictate: Binding, fix: Binding) {
 pub fn set_paused(paused: bool) {
     PAUSED.store(paused, Ordering::SeqCst);
     if let Some(c) = CFG.get() {
-        c.lock().dictate_held = false;
+        let mut c = c.lock();
+        c.dictate_held = false;
+        c.dictate_down_at = None;
+        c.fix_held = false;
+        c.cancel_held = false;
     }
 }
 
@@ -147,10 +179,12 @@ pub fn local(event: &str) {
     match event {
         "down" if !c.dictate_held => {
             c.dictate_held = true;
+            c.dictate_down_at = Some(Instant::now());
             let _ = c.tx.send(HotkeyEvent::DictateDown);
         }
         "up" if c.dictate_held => {
             c.dictate_held = false;
+            c.dictate_down_at = None;
             let _ = c.tx.send(HotkeyEvent::DictateUp);
         }
         "cancel" if c.recording => {
@@ -168,20 +202,6 @@ pub fn set_recording(on: bool) {
 
 fn down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
-}
-
-fn binding_physically_down(b: &Binding) -> bool {
-    let vk = if b.kind == "mouse" {
-        match b.code {
-            1 => 0x05, // VK_XBUTTON1
-            2 => 0x06, // VK_XBUTTON2
-            3 => 0x04, // VK_MBUTTON
-            _ => return false,
-        }
-    } else {
-        b.code as i32
-    };
-    down(vk)
 }
 
 fn mods() -> (bool, bool, bool, bool) {
@@ -217,9 +237,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     c.last_hook = Some(Instant::now());
                     if is_down && !c.dictate_held {
                         c.dictate_held = true;
+                        c.dictate_down_at = Some(Instant::now());
                         let _ = c.tx.send(HotkeyEvent::DictateDown);
                     } else if !is_down && c.dictate_held {
                         c.dictate_held = false;
+                        c.dictate_down_at = None;
                         let _ = c.tx.send(HotkeyEvent::DictateUp);
                     }
                     return LRESULT(1);
@@ -250,21 +272,39 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                         key_matches(&c.fix, vk)
                     )));
                 }
-                if c.dictate.kind == "key" && c.dictate.code == vk && (c.dictate_held || key_matches(&c.dictate, vk)) {
+                if c.dictate.kind == "key"
+                    && c.dictate.code == vk
+                    && ((is_down && (c.dictate_held || key_matches(&c.dictate, vk))) || (is_up && c.dictate_held))
+                {
                     c.last_hook = Some(Instant::now());
                     if is_down && !c.dictate_held {
                         c.dictate_held = true;
+                        c.dictate_down_at = Some(Instant::now());
                         let _ = c.tx.send(HotkeyEvent::DictateDown);
                     } else if is_up && c.dictate_held {
                         c.dictate_held = false;
+                        c.dictate_down_at = None;
                         let _ = c.tx.send(HotkeyEvent::DictateUp);
                     }
                     return LRESULT(1); // also swallows auto-repeat while held
-                } else if is_down && key_matches(&c.fix, vk) {
-                    let _ = c.tx.send(HotkeyEvent::Fix);
+                } else if c.fix.kind == "key"
+                    && c.fix.code == vk
+                    && ((is_down && (c.fix_held || key_matches(&c.fix, vk))) || (is_up && c.fix_held))
+                {
+                    if is_down && !c.fix_held {
+                        c.fix_held = true;
+                        let _ = c.tx.send(HotkeyEvent::Fix);
+                    } else if is_up && c.fix_held {
+                        c.fix_held = false;
+                    }
                     return LRESULT(1);
-                } else if is_down && vk == VK_ESCAPE && c.recording {
-                    let _ = c.tx.send(HotkeyEvent::Cancel);
+                } else if vk == VK_ESCAPE && ((is_down && c.recording) || (is_up && c.cancel_held)) {
+                    if is_down && !c.cancel_held {
+                        c.cancel_held = true;
+                        let _ = c.tx.send(HotkeyEvent::Cancel);
+                    } else if is_up && c.cancel_held {
+                        c.cancel_held = false;
+                    }
                     return LRESULT(1);
                 }
             }

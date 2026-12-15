@@ -340,9 +340,11 @@ pub fn download_missing(pack: &str, language: &str, progress: &dyn Fn(&str, u64,
 }
 
 fn fetch_and_verify(url: &str, dest: &Path, expected_sha256: &str, progress: &dyn Fn(u64, u64)) -> Result<()> {
+    const MAX_DOWNLOAD_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12 GB hard cap
     let part = dest.with_file_name(format!("{}.part", dest.file_name().unwrap().to_string_lossy()));
     let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let client = reqwest::blocking::Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(30))
         .timeout(None)
@@ -366,9 +368,22 @@ fn fetch_and_verify(url: &str, dest: &Path, expected_sha256: &str, progress: &dy
         resp = client.get(url).send()?;
     }
     let mut resp = resp.error_for_status()?;
-    let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let expected_range_prefix = format!("bytes {have}-");
+    let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        && have > 0
+        && resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.starts_with(&expected_range_prefix));
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && !resumed {
+        // Unexpected Content-Range: restart cleanly from byte 0 rather than appending misaligned bytes.
+        let _ = std::fs::remove_file(&part);
+        resp = client.get(url).send()?.error_for_status()?;
+    }
     let mut done = if resumed { have } else { 0 };
-    let total = done + resp.content_length().unwrap_or(0);
+    let expected_total = resp.content_length().map(|n| done.saturating_add(n));
+    let total = expected_total.unwrap_or(0);
     let mut f = std::fs::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&part)?;
     let mut buf = vec![0u8; 1 << 20];
     let mut last = Instant::now();
@@ -381,8 +396,13 @@ fn fetch_and_verify(url: &str, dest: &Path, expected_sha256: &str, progress: &dy
         if n == 0 {
             break;
         }
+        done = done.saturating_add(n as u64);
+        if done > MAX_DOWNLOAD_BYTES {
+            drop(f);
+            let _ = std::fs::remove_file(&part);
+            bail!("Download exceeded safety size limit");
+        }
         f.write_all(&buf[..n])?;
-        done += n as u64;
         if last.elapsed() > Duration::from_millis(150) {
             progress(done, total);
             last = Instant::now();
@@ -391,8 +411,10 @@ fn fetch_and_verify(url: &str, dest: &Path, expected_sha256: &str, progress: &dy
     f.flush()?;
     drop(f);
     progress(done, total);
-    if total > 0 && done != total {
-        bail!("Download incomplete ({done} of {total} bytes) — try again to resume");
+    if let Some(exp) = expected_total {
+        if done != exp {
+            bail!("Download incomplete ({done} of {exp} bytes) — try again to resume");
+        }
     }
     // Verify SHA-256 on the staged .part file BEFORE moving into place so an unverified file
     // is never visible at `dest` even briefly.
@@ -428,18 +450,43 @@ pub fn download_test(dir: &Path) -> Result<()> {
 
 fn unzip(zip_path: &Path, into: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
-    std::fs::create_dir_all(into)?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(rel) = entry.enclosed_name() else { continue };
-        // The release zips put files either at the root or in one folder; flatten to `into`.
-        let name = rel.file_name().ok_or_else(|| anyhow!("bad zip entry"))?;
-        if entry.is_dir() {
-            continue;
+    // Extract into a sibling staging folder first so a crash mid-unzip can never leave
+    // `llama-server.exe` present without its companion Vulkan/GGML DLLs.
+    let staging = into.with_file_name(format!("{}.staging", into.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
+    let res = (|| -> Result<()> {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(rel) = entry.enclosed_name() else { continue };
+            // The release zips put files either at the root or in one folder; flatten to `staging`.
+            let name = rel.file_name().ok_or_else(|| anyhow!("bad zip entry"))?;
+            let mut out = std::fs::File::create(staging.join(name))?;
+            std::io::copy(&mut entry, &mut out)?;
         }
-        let mut out = std::fs::File::create(into.join(name))?;
-        std::io::copy(&mut entry, &mut out)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
     }
+    let backup = into.with_file_name(format!("{}.old", into.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&backup);
+    let had_old = into.exists();
+    if had_old {
+        std::fs::rename(into, &backup)?;
+    }
+    if let Err(e) = std::fs::rename(&staging, into) {
+        if had_old {
+            let _ = std::fs::rename(&backup, into);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e.into());
+    }
+    let _ = std::fs::remove_dir_all(&backup);
     Ok(())
 }
 

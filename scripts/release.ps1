@@ -137,7 +137,8 @@ function Remove-BuildTree([string] $dir) {
 function Repair-VulkanShaderSteps([string] $TargetDir) {
     $utf8 = New-Object System.Text.UTF8Encoding $false
     $lists = @()
-    $cargoSrc = Join-Path $env:USERPROFILE ".cargo\registry\src"
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+    $cargoSrc = Join-Path $cargoHome "registry\src"
     if (Test-Path -LiteralPath $cargoSrc) {
         $lists += @(Get-ChildItem -Path (Join-Path $cargoSrc "*\whisper-rs-sys-*\whisper.cpp\ggml\src\ggml-vulkan\CMakeLists.txt") -File -ErrorAction SilentlyContinue)
     }
@@ -303,6 +304,7 @@ if (-not $layout.Allowed) { throw "Run this from the Seda repository root. Curre
 if ($SkipBuild) { Write-Host "Signing the installer that is already built." }
 if ($CleanupOnly) { return }
 if (-not $Version -or -not $Notes) { throw "Pass -Version and -Notes." }
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid -Version '$Version'. Expected semantic version X.Y.Z." }
 $noteText = Read-ReleaseNotes $Notes
 
 $key = Join-Path $env:USERPROFILE ".tauri\seda-updater.key"
@@ -317,8 +319,14 @@ $installer = Join-Path $bundle "Seda_${Version}_x64-setup.exe"
 
 # The Windows build needs the Microsoft linker. A GNU Rust toolchain calls dlltool.exe and stops.
 if (-not $SkipBuild -and -not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
-    $vs = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1"
-    if (Test-Path -LiteralPath $vs) { & $vs -Arch amd64 }
+    $vsCandidates = @(
+        "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1",
+        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\Launch-VsDevShell.ps1",
+        "C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\Tools\Launch-VsDevShell.ps1",
+        "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1"
+    )
+    $vs = $vsCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($vs) { & $vs -Arch amd64 -SkipAutomaticLocation | Out-Null }
 }
 if (-not $SkipBuild) {
     rustup toolchain install stable-x86_64-pc-windows-msvc
@@ -427,10 +435,18 @@ if ($SkipStore -or $PublishStore) {
 
 Write-Host "Publishing $Tag."
 $ghArgs = @("release", "create", $Tag, $installer, $latestPath, "--repo", $Repo, "--title", "Seda $Version", "--notes-file", $notesFile)
-# Tag the commit that was just built. Without this, GitHub tags main, which can be an older copy.
+# Tag the commit that was just built, and refuse to tag a pre-bump commit if version files are uncommitted.
 $built = ""
 try { $built = (& git -C $root rev-parse HEAD).Trim() } catch { $built = "" }
 if ($built) {
+    $dirtyVer = (& git -C $root status --porcelain -- package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml 2>$null)
+    if ($dirtyVer) {
+        throw "Version files have uncommitted edits ($($dirtyVer -join ', ')). Commit and push the $Version bump before publishing $Tag."
+    }
+    $headPkg = (& git -C $root show "HEAD:package.json" 2>$null) | ConvertFrom-Json
+    if ($headPkg.version -ne $Version) {
+        throw "HEAD package.json is $($headPkg.version), not $Version. Commit and push the version bump before publishing $Tag."
+    }
     Write-Host "The GitHub tag points at $built."
     $ghArgs += @("--target", $built)
 }

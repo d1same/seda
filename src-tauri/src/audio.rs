@@ -41,14 +41,20 @@ struct Buf {
 impl Buf {
     /// Loopback only: Windows sends nothing while nothing plays. Count that time as silence (up to
     /// 50 ms ago, so audio still on its way isn't overtaken) so the track keeps time with the clock.
+    /// Clamped to `max_buf_samples` so resuming from Windows sleep/hibernate never causes an OOM.
     fn fill_gap(&mut self, started: Instant, rate: u32) {
         let expected = (started.elapsed().as_secs_f64() * rate as f64) as usize;
         let gap = expected.saturating_sub(self.written);
-        if gap > GAP_SLACK(rate) {
-            let pad = gap - GAP_SLACK(rate);
-            let n = self.data.len();
-            self.data.resize(n + pad, 0.0);
-            self.written += pad;
+        let slack = GAP_SLACK(rate);
+        if gap > slack {
+            let want = gap - slack;
+            let max_buf_samples = (rate as usize).saturating_mul(120).max(48_000 * 60);
+            let pad = want.min(max_buf_samples.saturating_sub(self.data.len()));
+            if pad > 0 {
+                let n = self.data.len();
+                self.data.resize(n + pad, 0.0);
+            }
+            self.written += want;
         }
     }
 }
@@ -316,7 +322,7 @@ fn build_stream(name: &str, buf: Arc<Mutex<Buf>>, level: Arc<AtomicU32>) -> Resu
     };
     let config = if loopback { device.default_output_config() } else { device.default_input_config() }
         .context("Audio device config unavailable")?;
-    let channels = config.channels() as usize;
+    let channels = (config.channels() as usize).max(1);
     let rate = config.sample_rate().0;
     crate::log::log(format!(
         "{}: {} ({rate} Hz, {channels} ch, {:?})",
@@ -343,7 +349,7 @@ fn build_stream(name: &str, buf: Arc<Mutex<Buf>>, level: Arc<AtomicU32>) -> Resu
         scratch.clear();
         let frames = len / channels;
         if scratch.capacity() < frames {
-            scratch.reserve(frames - scratch.capacity());
+            scratch.reserve(frames);
         }
         let mut acc = 0.0f32;
         let mut sum_sq = 0.0f32;
@@ -381,7 +387,7 @@ fn build_stream(name: &str, buf: Arc<Mutex<Buf>>, level: Arc<AtomicU32>) -> Resu
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
             &cfg,
-            move |d: &[f32], _: &_| push_frames(&mut d.iter().copied(), d.len()),
+            move |d: &[f32], _: &_| push_frames(&mut d.iter().map(|&s| if s.is_finite() { s } else { 0.0 }), d.len()),
             err,
             None,
         )?,
@@ -415,13 +421,27 @@ pub fn load_wav(path: &str) -> Result<Vec<f32>> {
     let spec = r.spec();
     let ch = spec.channels.max(1) as usize;
     let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => r.samples::<f32>().filter_map(Result::ok).collect(),
+        hound::SampleFormat::Float => r
+            .samples::<f32>()
+            .filter_map(Result::ok)
+            .map(|s| if s.is_finite() { s } else { 0.0 })
+            .collect(),
         hound::SampleFormat::Int => {
+            if spec.bits_per_sample == 0 || spec.bits_per_sample > 32 {
+                anyhow::bail!("Unsupported WAV bit depth: {}", spec.bits_per_sample);
+            }
             let scale = (1u64 << (spec.bits_per_sample - 1)) as f32;
             r.samples::<i32>().filter_map(Result::ok).map(|s| s as f32 / scale).collect()
         }
     };
-    let mono: Vec<f32> = raw.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
+    let mono: Vec<f32> = if ch == 1 {
+        raw
+    } else {
+        raw.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect()
+    };
+    if spec.sample_rate == RATE {
+        return Ok(mono);
+    }
     Ok(resample(&mono, spec.sample_rate, RATE))
 }
 
@@ -601,5 +621,27 @@ mod tests {
         buf[RATE as usize * 5..RATE as usize * 5 + burst.len()].copy_from_slice(&burst);
         assert!(rms(&buf) < 0.0015);
         assert!(peak_window_rms(&buf) > 0.005);
+    }
+
+    #[test]
+    fn load_wav_rejects_zero_bit_depth() {
+        let path = std::env::temp_dir().join(format!("seda-bad-wav-{}.wav", std::process::id()));
+        // Minimal 44-byte PCM WAV header with bits_per_sample = 0 (must return Err, never underflow-panic).
+        let mut hdr = [0u8; 44];
+        hdr[0..4].copy_from_slice(b"RIFF");
+        hdr[4..8].copy_from_slice(&36u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(b"WAVE");
+        hdr[12..16].copy_from_slice(b"fmt ");
+        hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+        hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        hdr[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+        hdr[24..28].copy_from_slice(&16_000u32.to_le_bytes());
+        hdr[34..36].copy_from_slice(&0u16.to_le_bytes()); // bits_per_sample = 0
+        hdr[36..40].copy_from_slice(b"data");
+        hdr[40..44].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &hdr).unwrap();
+        let res = load_wav(&path.to_string_lossy());
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err(), "expected Err on 0-bit WAV");
     }
 }

@@ -20,7 +20,9 @@ export default function ShortcutPicker({ which, settings, update, big }: { which
   const [waiting, setWaiting] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
   const key = which === "fix" ? "fix_binding" : "dictate_binding";
+  const otherKey = which === "fix" ? "dictate_binding" : "fix_binding";
   const b = settings[key];
+  const other = settings[otherKey];
 
   const start = () => {
     window.dispatchEvent(new CustomEvent("seda-shortcut-capture", { detail: which }));
@@ -41,7 +43,21 @@ export default function ShortcutPicker({ which, settings, update, big }: { which
 
   useEffect(() => {
     if (!waiting) return;
-    const save = (nb: Binding) => { update(key, nb); stop(); };
+    const sameAsOther = (nb: Binding) =>
+      nb.kind === other.kind &&
+      nb.code === other.code &&
+      nb.ctrl === other.ctrl &&
+      nb.shift === other.shift &&
+      nb.alt === other.alt &&
+      nb.win === other.win;
+    const save = (nb: Binding) => {
+      if (sameAsOther(nb)) {
+        setHint(which === "fix" ? "That's already your Dictate shortcut. Pick a different one." : "That's already your Fix shortcut. Pick a different one.");
+        return;
+      }
+      update(key, nb);
+      stop();
+    };
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -53,6 +69,10 @@ export default function ShortcutPicker({ which, settings, update, big }: { which
       }
       save({ kind: "key", code: e.keyCode, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, win: e.metaKey });
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
     const onMouse = (e: MouseEvent) => {
       if (!(e.button in MOUSE)) return; // left/right clicks keep working (e.g. the Cancel button)
       e.preventDefault();
@@ -61,9 +81,15 @@ export default function ShortcutPicker({ which, settings, update, big }: { which
       save({ kind: "mouse", code: MOUSE[e.button], ctrl: false, shift: false, alt: false, win: false });
     };
     // Stop the back/forward buttons from doing anything else while choosing.
-    const swallow = (e: MouseEvent) => { if (e.button in MOUSE) e.preventDefault(); };
+    const swallow = (e: MouseEvent) => {
+      if (e.button in MOUSE) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
     const opts = { capture: true };
     window.addEventListener("keydown", onKey, opts);
+    window.addEventListener("keyup", onKeyUp, opts);
     window.addEventListener("mousedown", onMouse, opts);
     window.addEventListener("mouseup", swallow, opts);
     window.addEventListener("auxclick", swallow, opts);
@@ -71,13 +97,14 @@ export default function ShortcutPicker({ which, settings, update, big }: { which
     const timer = setTimeout(stop, 10_000);
     return () => {
       window.removeEventListener("keydown", onKey, opts);
+      window.removeEventListener("keyup", onKeyUp, opts);
       window.removeEventListener("mousedown", onMouse, opts);
       window.removeEventListener("mouseup", swallow, opts);
       window.removeEventListener("auxclick", swallow, opts);
       window.removeEventListener("blur", stop);
       clearTimeout(timer);
     };
-  }, [waiting, which, key, update, stop]);
+  }, [waiting, which, key, other.kind, other.code, other.ctrl, other.shift, other.alt, other.win, update, stop]);
 
   // Never leave the hooks paused if this view closes mid-capture.
   useEffect(() => () => { api.setHotkeysPaused(false); }, []);

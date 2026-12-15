@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type UpdateInfo } from "../lib/api";
 import { on } from "../lib/events";
 
@@ -6,6 +6,8 @@ import { on } from "../lib/events";
  *  and restarts. */
 export default function UpdateBanner() {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const installingRef = useRef(false);
   const [pct, setPct] = useState<number | null>(null);
   const [err, setErr] = useState("");
 
@@ -13,25 +15,37 @@ export default function UpdateBanner() {
     api.updateStatus().then(setInfo).catch(() => {});
     const un = [
       on<UpdateInfo>("update-available", setInfo),
-      on<{ done: number; total: number | null }>("update-progress", (p) => setPct(p.total ? Math.round((p.done / p.total) * 100) : null)),
+      on<{ done: number; total: number | null }>("update-progress", (p) => {
+        if (!installingRef.current) return;
+        setPct(p.total ? Math.round((p.done / p.total) * 100) : null);
+      }),
     ];
     return () => un.forEach((f) => f());
   }, []);
 
   if (!info) return null;
-  const busy = pct !== null || err === "…";
   const install = async () => {
-    setErr("…");
+    if (installingRef.current) return;
+    installingRef.current = true;
+    setInstalling(true);
+    setErr("");
     setPct(0);
-    try { await api.updateInstall(); } catch (e) { setErr(String(e)); setPct(null); }
+    try {
+      await api.updateInstall();
+    } catch (e) {
+      installingRef.current = false;
+      setInstalling(false);
+      setErr(String(e));
+      setPct(null);
+    }
   };
 
   return (
     <div className="update-line">
-      {busy
+      {installing
         ? <span className="faint">{pct ? `Installing… ${pct}%` : "Installing…"}</span>
         : <button className="link accent" onClick={install} title="Downloads, installs and restarts Seda (about a minute)">↻ Update to {info.version}</button>}
-      {err && err !== "…" && <span className="error-text">{err}</span>}
+      {err && <span className="error-text">{err}</span>}
     </div>
   );
 }

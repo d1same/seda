@@ -2,13 +2,29 @@ import { useEffect, useState } from "react";
 import { api, type Settings, type Status } from "../../lib/api";
 import { Head, Row, type Update } from "./ui";
 
-function PathField({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+function PathField({ label, value, settingKey }: { label: string; value: string; settingKey: "whisper_model" | "llm_model" | "llm_server" }) {
   const [v, setV] = useState(value);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
   useEffect(() => { setV(value); }, [value]);
+  const save = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      await api.updateSetting(settingKey, v);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <div style={{ display: "flex", gap: 8, width: "100%" }}>
-      <input className="field mono" style={{ fontSize: 12 }} value={v} onChange={(e) => setV(e.target.value)} spellCheck={false} />
-      <button className="btn small" disabled={v === value} onClick={() => onSave(v)}>Apply</button>
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}>
+      <div style={{ display: "flex", gap: 8, width: "100%" }}>
+        <input className="field mono" style={{ fontSize: 12 }} aria-label={label} value={v} onChange={(e) => { setV(e.target.value); setErr(""); }} spellCheck={false} />
+        <button className="btn small" disabled={busy || v === value} onClick={save}>{busy ? "Saving…" : "Apply"}</button>
+      </div>
+      {err && <div className="error-text">{err}</div>}
     </div>
   );
 }
@@ -16,7 +32,7 @@ function PathField({ value, onSave }: { value: string; onSave: (v: string) => vo
 const lamp = (s: string) => (s === "ready" ? "ok" : s === "loading" ? "busy" : s === "error" ? "err" : "");
 const fileName = (p: string) => p.split(/[\\/]/).pop() || "";
 
-export default function Engine({ settings, update, status, embedded }: { settings: Settings; update: Update; status: Status; embedded?: boolean }) {
+export default function Engine({ settings, status, embedded }: { settings: Settings; update: Update; status: Status; embedded?: boolean }) {
   const asrLabel = status.asr_model || fileName(settings.whisper_model) || "Not downloaded";
   const asrDevice = status.asr_gpu === true ? " · GPU" : status.asr_gpu === false ? " · CPU" : "";
   const llmLabel = status.llm === "off" ? "Off (speech-only mode)" : status.llm_model || fileName(settings.llm_model) || "Not downloaded";
@@ -28,15 +44,15 @@ export default function Engine({ settings, update, status, embedded }: { setting
         <button className="btn" onClick={() => api.reloadModels()}>Restart models</button>
       </Row>
       <Row top title="Speech model" help={<><span className={`lamp ${lamp(status.asr)}`} style={{ display: "inline-block", marginRight: 6 }} />{asrLabel}{asrDevice}</>}>
-        <PathField value={settings.whisper_model} onSave={(v) => update("whisper_model", v)} />
+        <PathField label="Speech model path" settingKey="whisper_model" value={settings.whisper_model} />
         {status.asr_error && <div className="error-text">{status.asr_error}</div>}
       </Row>
       <Row top title="Writing AI" help={<><span className={`lamp ${lamp(status.llm)}`} style={{ display: "inline-block", marginRight: 6 }} />{llmLabel}</>}>
-        <PathField value={settings.llm_model} onSave={(v) => update("llm_model", v)} />
+        <PathField label="Writing AI model path" settingKey="llm_model" value={settings.llm_model} />
         {status.llm_error && <div className="error-text">{status.llm_error}</div>}
       </Row>
       <Row top title="AI server" help="llama.cpp server (local), started and stopped automatically by Seda.">
-        <PathField value={settings.llm_server} onSave={(v) => update("llm_server", v)} />
+        <PathField label="AI server path" settingKey="llm_server" value={settings.llm_server} />
       </Row>
       <TestRow />
       <Row title="Your data" help="History, recordings, learned fixes and settings.">
@@ -62,8 +78,8 @@ function TestRow() {
   return (
     <Row top title="Test with a recording" help="Run any .wav file through the whole pipeline without pasting, to check accuracy and speed.">
       <div style={{ display: "flex", gap: 8, width: "100%" }}>
-        <input className="field mono" style={{ fontSize: 12 }} placeholder="C:\path\to\recording.wav" value={path} onChange={(e) => setPath(e.target.value)} spellCheck={false} />
-        <select className="field" style={{ width: 120 }} value={style} onChange={(e) => setStyle(e.target.value)}>
+        <input className="field mono" style={{ fontSize: 12 }} aria-label="Recording WAV path" placeholder="C:\path\to\recording.wav" value={path} onChange={(e) => setPath(e.target.value)} spellCheck={false} />
+        <select className="field" style={{ width: 120 }} aria-label="Writing style" value={style} onChange={(e) => setStyle(e.target.value)}>
           <option value="">Plain</option>
           <option value="email">Email</option>
           <option value="ticket">Ticket</option>

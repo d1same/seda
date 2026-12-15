@@ -29,7 +29,8 @@
 .rail nav button.on { color: var(--ink); font-weight: 500; background: var(--paper); }
 .rail nav button.on svg { color: var(--accent); }
 .rail-foot { margin-top: auto; padding: 14px 18px 18px; border-top: 1px solid var(--rule); display: flex; flex-direction: column; gap: 9px; }
-.status-line { all: unset; cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; }
+.status-line { all: unset; cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; border-radius: var(--r-1); }
+.status-line:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .shortcut-line { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; font-size: 12px; color: var(--ink-3); }
 .shortcut-line > span:first-child { white-space: nowrap; }
 .shortcut-line .keycap { justify-self: end; height: 21px; font-size: 10.5px; padding: 0 6px; }
@@ -94,8 +95,9 @@
 .home-section-head { display: flex; align-items: baseline; justify-content: space-between; padding-bottom: 6px; border-bottom: 1px solid var(--rule); }
 .home-section-head h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
 .home-empty { padding: 14px 0 0; font-size: 13.5px; color: var(--ink-3); }
-.link { all: unset; cursor: pointer; font-size: 13px; color: var(--ink-3); }
+.link { all: unset; cursor: pointer; font-size: 13px; color: var(--ink-3); border-radius: var(--r-1); }
 .link:hover { color: var(--ink); }
+.link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 /* Meeting row: 44px, hairline between, the whole row lights up on hover. The row bleeds 8px
    past the column on each side so the hover fill has room while the text stays aligned. */
@@ -154,7 +156,8 @@
 .detail-bar-actions { display: flex; gap: 8px; }
 .detail-chips { margin-bottom: 16px; }
 .detail-text { font-size: 17px; line-height: 1.8; white-space: pre-wrap; unicode-bidi: plaintext; user-select: text; padding: 22px 24px; border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--paper-2); }
-.detail-edit { display: block; width: 100%; box-sizing: border-box; min-height: 280px; padding: 22px 24px; border: 1px solid var(--ink-3); border-radius: var(--r-2); background: var(--paper-2); color: var(--ink); font: 17px/1.8 var(--sans); resize: vertical; outline: none; unicode-bidi: plaintext; }
+.detail-edit { display: block; width: 100%; box-sizing: border-box; min-height: 280px; padding: 22px 24px; border: 1px solid var(--ink-3); border-radius: var(--r-2); background: var(--paper-2); color: var(--ink); font: 17px/1.8 var(--sans); resize: vertical; outline: none; unicode-bidi: plaintext; transition: border-color var(--t-fast), box-shadow var(--t-fast); }
+.detail-edit:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-faint); }
 .detail-hint { margin: 8px 2px 0; font-size: 12.5px; color: var(--ink-3); }
 .detail-raw { margin-top: 16px; padding: 14px 18px; border: 1px dashed var(--rule-strong); border-radius: var(--r-2); font-size: 14px; line-height: 1.7; color: var(--ink-2); unicode-bidi: plaintext; user-select: text; }
 .detail-raw-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; font-size: 12px; font-weight: 600; color: var(--ink-3); }
@@ -261,3 +264,6 @@
 .tpl-actions { display: flex; gap: 8px; }
 .path-inline { font-family: var(--mono); font-size: 12px; unicode-bidi: isolate; overflow-wrap: anywhere; }
 .row .ctl .ctl-line { flex-basis: 100%; margin-top: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .page, .listening-cap { animation: none; }
+}

@@ -31,6 +31,8 @@ export default function Fix() {
   const [original, setOriginal] = useState("");
   const [mode, setMode] = useState("grammar");
   const modeRef = useRef("grammar");
+  const genRef = useRef<number | null>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
   const [result, setResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showDiff, setShowDiff] = useState(true);
@@ -47,7 +49,8 @@ export default function Fix() {
     document.documentElement.style.setProperty("color-scheme", "only light", "important");
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
-    const a = on<{ original: string }>("fix-open", (p) => {
+    const a = on<{ original: string; gen?: number }>("fix-open", (p) => {
+      genRef.current = typeof p.gen === "number" ? p.gen : null;
       setOriginal(p.original);
       modeRef.current = "grammar";
       setMode("grammar");
@@ -56,17 +59,19 @@ export default function Fix() {
       setCopied(false);
       api.getSettings().then(setSettings).catch(() => {});
     });
-    const b = on<{ mode: string; text?: string; error?: string }>("fix-result", (p) => {
+    const b = on<{ mode: string; gen?: number; text?: string; error?: string }>("fix-result", (p) => {
+      if (typeof p.gen === "number" && genRef.current !== null && p.gen !== genRef.current) return;
       if (p.mode !== modeRef.current) return;
       if (p.error) setError(p.error);
       else setResult(p.text ?? "");
     });
+    let demoTimer: number | undefined;
     if (!inTauri) {
       // Browser preview with a sample sentence.
-      emitLocal("fix-open", { original: DEMO_IN });
-      setTimeout(() => emitLocal("fix-result", { mode: "grammar", text: DEMO_OUT.grammar }), 1400);
+      emitLocal("fix-open", { original: DEMO_IN, gen: 1 });
+      demoTimer = window.setTimeout(() => emitLocal("fix-result", { mode: "grammar", gen: 1, text: DEMO_OUT.grammar }), 1400);
     }
-    return () => { a(); b(); };
+    return () => { a(); b(); clearTimeout(demoTimer); clearTimeout(copyTimer.current); };
   }, []);
 
   const run = (m: string) => {
@@ -75,8 +80,8 @@ export default function Fix() {
     setResult(null);
     setError(null);
     setCopied(false);
-    if (inTauri) api.fixRewrite(m);
-    else setTimeout(() => emitLocal("fix-result", { mode: m, text: DEMO_OUT[m] ?? DEMO_OUT.grammar }), 900);
+    if (inTauri) api.fixRewrite(m).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    else setTimeout(() => emitLocal("fix-result", { mode: m, gen: genRef.current ?? undefined, text: DEMO_OUT[m] ?? DEMO_OUT.grammar }), 900);
   };
 
   const accept = useCallback(() => {
@@ -146,7 +151,11 @@ export default function Fix() {
           ) : showDiff && !isTranslate ? (
             <p dir="auto" className="fix-text">
               {pieces.map((p, i) => (
-                <span key={i} className={p.kind}>{p.text}</span>
+                p.kind === "del"
+                  ? <del key={i} className="del">{p.text}</del>
+                  : p.kind === "add"
+                    ? <ins key={i} className="add">{p.text}</ins>
+                    : <span key={i} className="same">{p.text}</span>
               ))}
             </p>
           ) : (
@@ -156,13 +165,13 @@ export default function Fix() {
 
         <footer className="fix-foot">
           {!isTranslate && result != null && (
-            <label className="fix-toggle" onClick={() => setShowDiff(!showDiff)}>
-              <span className={`switch ${showDiff ? "on" : ""}`} /> Show changes
-            </label>
+            <button type="button" role="switch" aria-checked={showDiff} className="fix-toggle" onClick={() => setShowDiff(!showDiff)}>
+              <span className={`switch ${showDiff ? "on" : ""}`} aria-hidden="true" /> Show changes
+            </button>
           )}
           <div className="spacer" />
           <button className="btn ghost" onClick={cancel}>Cancel <span className="keycap">Esc</span></button>
-          <button className="btn" disabled={!result} onClick={() => { if (!result) return; navigator.clipboard.writeText(result).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {}); }}>{copied ? "Copied" : "Copy"}</button>
+          <button className="btn" disabled={!result} onClick={() => { if (!result) return; navigator.clipboard.writeText(result).then(() => { setCopied(true); clearTimeout(copyTimer.current); copyTimer.current = window.setTimeout(() => setCopied(false), 1200); }).catch(() => {}); }}>{copied ? "Copied" : "Copy"}</button>
           <button className="btn accent" disabled={!result} onClick={accept}>Replace <span className="keycap dark">↵</span></button>
         </footer>
       </div>

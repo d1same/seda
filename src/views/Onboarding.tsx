@@ -21,15 +21,29 @@ const gb = (mb: number) => (mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${Mat
 export default function Onboarding({ settings, update, status, onDone }: { settings: Settings; update: Update; status: Status; onDone: () => void }) {
   const [step, setStep] = useState(0);
   const [info, setInfo] = useState<SetupInfo | null>(null);
+  const [infoErr, setInfoErr] = useState<string | null>(null);
+  const [infoRetry, setInfoRetry] = useState(0);
   const [pack, setPack] = useState<Pack>("full");
 
   // The download list depends on the language (Persian has its own speech model).
   useEffect(() => {
-    api.setupInfo(settings.language).then((i) => {
-      setInfo(i);
-      setPack((p) => (info ? p : i.hardware.recommended));
-    });
-  }, [settings.language]); // eslint-disable-line react-hooks/exhaustive-deps
+    let alive = true;
+    setInfoErr(null);
+    api.setupInfo(settings.language).then(
+      (i) => {
+        if (!alive) return;
+        setInfo((prev) => {
+          if (!prev) setPack(i.hardware.recommended);
+          return i;
+        });
+      },
+      (e) => {
+        if (!alive) return;
+        setInfoErr(e instanceof Error ? e.message : String(e));
+      },
+    );
+    return () => { alive = false; };
+  }, [settings.language, infoRetry]);
 
   const finish = async () => { await api.finishOnboarding(); onDone(); };
 
@@ -47,7 +61,7 @@ export default function Onboarding({ settings, update, status, onDone }: { setti
       <main className="onb-body scroll">
         {step === 0 && <Welcome settings={settings} update={update} next={() => setStep(1)} />}
         {step === 1 && <Language settings={settings} update={update} next={() => setStep(2)} />}
-        {step === 2 && <Computer info={info} pack={pack} setPack={setPack} next={() => setStep(3)} />}
+        {step === 2 && <Computer info={info} error={infoErr} retry={() => setInfoRetry((n) => n + 1)} pack={pack} setPack={setPack} next={() => setStep(3)} />}
         {step === 3 && info && <Download info={info} pack={pack} status={status} next={() => setStep(4)} back={() => setStep(2)} />}
         {step === 4 && <Microphone settings={settings} update={update} next={() => setStep(5)} />}
         {step === 5 && <TryIt settings={settings} finish={finish} />}
@@ -99,7 +113,21 @@ function Language({ settings, update, next }: { settings: Settings; update: Upda
   );
 }
 
-function Computer({ info, pack, setPack, next }: { info: SetupInfo | null; pack: Pack; setPack: (p: Pack) => void; next: () => void }) {
+function Computer({ info, error, retry, pack, setPack, next }: { info: SetupInfo | null; error: string | null; retry: () => void; pack: Pack; setPack: (p: Pack) => void; next: () => void }) {
+  if (error) {
+    return (
+      <section className="onb-panel">
+        <div className="label">Setup · 3 of 6</div>
+        <h1>Couldn't inspect your computer</h1>
+        <div className="onb-error">
+          <b>Hardware check failed.</b> {error}
+          <div style={{ marginTop: 10 }}>
+            <button className="btn primary" onClick={retry}>Try again</button>
+          </div>
+        </div>
+      </section>
+    );
+  }
   if (!info) return <section className="onb-panel"><div className="label">Checking your computer…</div></section>;
   const hw = info.hardware;
   return (
@@ -141,13 +169,22 @@ function Download({ info, pack, status, next, back }: { info: SetupInfo; pack: P
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    let alive = true;
     setPhase("running");
     setError(null);
     const offP = on<{ id: string; done: number; total: number }>("setup-progress", (p) => setProgress((x) => ({ ...x, [p.id]: { done: p.done, total: p.total } })));
     const offD = on<{ ok: boolean; error?: string }>("setup-done", (r) => { setPhase(r.ok ? "done" : "error"); setError(r.error ?? null); });
-    if (inTauri) api.setupDownload(pack);
-    else fakeDownload(items);
-    return () => { offP(); offD(); };
+    let stopFake = () => {};
+    if (inTauri) {
+      api.setupDownload(pack).catch((e) => {
+        if (!alive) return;
+        setPhase("error");
+        setError(e instanceof Error ? e.message : String(e));
+      });
+    } else {
+      stopFake = fakeDownload(items);
+    }
+    return () => { alive = false; offP(); offD(); stopFake(); };
   }, [pack, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const modelsReady = status.asr === "ready" && (pack === "speech" || status.llm === "ready");
@@ -199,7 +236,7 @@ function Download({ info, pack, status, next, back }: { info: SetupInfo; pack: P
       <div className="onb-actions">
         {phase === "running" && !allFound && <button className="btn ghost" onClick={() => api.setupCancel()}>Cancel</button>}
         <button className="btn primary big-btn" disabled={phase !== "done" || !modelsReady} onClick={next}>
-          {phase !== "done" ? "Downloading…" : modelsReady ? "Continue →" : modelError ? "Waiting on model…" : "Starting the models…"}
+          {phase === "error" ? "Download stopped" : phase !== "done" ? "Downloading…" : modelsReady ? "Continue →" : modelError ? "Waiting on model…" : "Starting the models…"}
         </button>
       </div>
     </section>
@@ -215,6 +252,7 @@ function Microphone({ settings, update, next }: { settings: Settings; update: Up
 
   // Restart the meter whenever a different microphone is picked.
   useEffect(() => {
+    let alive = true;
     setErr(null);
     setHeard(false);
     setSilentFor(0);
@@ -222,15 +260,21 @@ function Microphone({ settings, update, next }: { settings: Settings; update: Up
       setLevel(l);
       if (l > 0.12) setHeard(true);
     });
-    const tick = setInterval(() => setSilentFor((s) => s + 1), 1000);
-    if (inTauri) api.micTestStart().catch((e) => setErr(String(e)));
-    else {
+    if (inTauri) {
+      api.micTestStart().catch((e) => { if (alive) setErr(String(e)); });
+    } else {
       let t = 0;
       const id = setInterval(() => emitLocal("mic-level", Math.abs(Math.sin((t += 0.3))) * 0.6 * Math.random()), 50);
-      return () => { clearInterval(id); clearInterval(tick); off(); };
+      return () => { alive = false; clearInterval(id); off(); };
     }
-    return () => { clearInterval(tick); off(); api.micTestStop(); };
+    return () => { alive = false; off(); api.micTestStop().catch(() => {}); };
   }, [settings.input_device]);
+
+  useEffect(() => {
+    if (heard || err) return;
+    const tick = setInterval(() => setSilentFor((s) => s + 1), 1000);
+    return () => clearInterval(tick);
+  }, [heard, err, settings.input_device]);
 
   const cells = 28;
   const lit = Math.round(Math.min(1, level * 1.6) * cells);
@@ -308,7 +352,7 @@ function TryIt({ settings, finish }: { settings: Settings; finish: () => void })
 }
 
 /** Browser preview only: pretend to download the missing items. */
-function fakeDownload(items: SetupInfo["packs"][Pack]) {
+function fakeDownload(items: SetupInfo["packs"][Pack]): () => void {
   const missing = items.filter((i) => i.state === "missing");
   let k = 0;
   const tick = setInterval(() => {
@@ -320,4 +364,5 @@ function fakeDownload(items: SetupInfo["packs"][Pack]) {
     });
     if (k > 40 + missing.length * 16) { clearInterval(tick); emitLocal("setup-done", { ok: true }); }
   }, 120);
+  return () => clearInterval(tick);
 }

@@ -85,14 +85,27 @@ pub fn spawn_checker(app: AppHandle) {
 
 /// Download, verify the signature, install and restart. Progress goes out as "update-progress".
 pub async fn install(app: &AppHandle) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static INSTALLING: AtomicBool = AtomicBool::new(false);
     if is_store_managed() {
         return Err("Updates for this edition are delivered automatically through the Microsoft Store.".into());
     }
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("An update is already installing.".into());
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INSTALLING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _reset = Reset;
     let Some(update) = updater(app)?.check().await.map_err(|e| e.to_string())? else {
         return Err("Seda is already up to date".into());
     };
     crate::log::log(format!("installing update {}", update.version));
     let progress = app.clone();
+    let before_exit = app.clone();
     let mut done = 0u64;
     update
         .download_and_install(
@@ -100,7 +113,9 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
                 done += chunk as u64;
                 let _ = progress.emit("update-progress", serde_json::json!({ "done": done, "total": total }));
             },
-            || {},
+            move || {
+                crate::graceful_shutdown_for_exit(&before_exit);
+            },
         )
         .await
         .map_err(|e| e.to_string())?;

@@ -10,7 +10,7 @@ export function useSelection() {
     ids,
     has: (id: number) => ids.has(id),
     toggle: (id: number) => setIds((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; }),
-    setAll: (all: number[]) => setIds((s) => (s.size === all.length ? new Set() : new Set(all))),
+    setAll: (all: number[]) => setIds((s) => (all.length > 0 && all.every((id) => s.has(id)) ? new Set() : new Set(all))),
     start: () => { setIds(new Set()); setOn(true); },
     stop: () => { setIds(new Set()); setOn(false); },
   };
@@ -22,19 +22,25 @@ export function SelectBar({ sel, all, what, onDelete }: { sel: Selection; all: n
   const [busy, setBusy] = useState(false);
   if (!sel.on) return <IconButton icon="check" label="Select" onClick={sel.start} />;
   const n = sel.ids.size;
+  const allSelected = all.length > 0 && all.every((id) => sel.has(id));
   const remove = async () => {
-    if (!n || !confirm(`Delete ${n} ${what}${n === 1 ? "" : "s"}? This can't be undone.`)) return;
+    if (!n || busy || !confirm(`Delete ${n} ${what}${n === 1 ? "" : "s"}? This can't be undone.`)) return;
     setBusy(true);
-    await onDelete([...sel.ids]);
-    setBusy(false);
-    sel.stop();
+    try {
+      await onDelete([...sel.ids]);
+      sel.stop();
+    } catch (e) {
+      alert(String(e));
+    } finally {
+      setBusy(false);
+    }
   };
   return (
     <div className="select-bar">
       <span className="faint">{n} selected</span>
-      <button className="link" onClick={() => sel.setAll(all)}>{n === all.length && n > 0 ? "Select none" : "Select all"}</button>
+      <button className="link" disabled={busy || all.length === 0} onClick={() => sel.setAll(all)}>{allSelected ? "Select none" : "Select all"}</button>
       <IconButton icon="trash" label={busy ? "Deleting…" : `Delete${n ? ` ${n}` : ""}`} danger disabled={!n || busy} onClick={remove} />
-      <IconButton icon="back" label="Cancel" onClick={sel.stop} />
+      <IconButton icon="back" label="Cancel" disabled={busy} onClick={sel.stop} />
     </div>
   );
 }

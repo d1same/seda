@@ -257,7 +257,19 @@ fn write_in(dir: &Path, m: &Meeting, me: &str, template: &str) -> anyhow::Result
         target = dir.join(format!("{stem} ({k}).md"));
         k += 1;
     }
-    // This meeting exported earlier under another title: removed, so the folder holds one copy.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        target.display(),
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, markdown(m, me, template, &What::ALL, true))?;
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!("Couldn't save {}: {e}", target.display()));
+    }
+    // Remove earlier exports of this meeting under a different title only AFTER the new file is safely in place.
     let prefix = stamp(m);
     if let Ok(files) = std::fs::read_dir(dir) {
         for f in files.flatten() {
@@ -268,13 +280,14 @@ fn write_in(dir: &Path, m: &Meeting, me: &str, template: &str) -> anyhow::Result
             }
         }
     }
-    let tmp = PathBuf::from(format!("{}.tmp", target.display()));
-    std::fs::write(&tmp, markdown(m, me, template, &What::ALL, true))?;
-    if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow::anyhow!("Couldn't save {}: {e}", target.display()));
-    }
     Ok(target)
+}
+
+fn explorer_exe() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe")
 }
 
 /// Open Explorer with the file selected. Explorer can't select a path with a comma in it (the
@@ -289,12 +302,12 @@ pub fn reveal(path: &Path) {
         return;
     }
     // .arg() would quote the whole "/select,…" and Explorer would open Documents instead.
-    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{s}\"")).spawn();
+    let _ = std::process::Command::new(explorer_exe()).raw_arg(format!("/select,\"{s}\"")).spawn();
 }
 
 pub fn open_folder(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    let _ = std::process::Command::new(explorer_exe()).arg(dir).spawn();
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type Fix } from "../../lib/api";
+import { on } from "../../lib/events";
 import { Head } from "./ui";
 
 export default function Vocabulary() {
@@ -8,24 +9,36 @@ export default function Vocabulary() {
   const [term, setTerm] = useState("");
   const [wrong, setWrong] = useState("");
   const [right, setRight] = useState("");
+  const [err, setErr] = useState("");
 
   const load = useCallback(() => {
-    api.vocabList().then(setTerms);
-    api.fixesList().then(setFixes);
+    api.vocabList().then(setTerms).catch(() => {});
+    api.fixesList().then(setFixes).catch(() => {});
   }, []);
-  useEffect(load, [load]);
+  useEffect(() => {
+    load();
+    return on("vocab-changed", load);
+  }, [load]);
 
   const addTerm = async () => {
-    for (const t of term.split(/[,،\n]/).map((s) => s.trim()).filter(Boolean)) await api.vocabAdd(t);
-    setTerm("");
-    load();
+    const items = term.split(/[,،\n]/).map((s) => s.trim()).filter(Boolean);
+    if (!items.length) return;
+    setErr("");
+    try {
+      for (const t of items) await api.vocabAdd(t);
+      setTerm("");
+      load();
+    } catch (e) { setErr(String(e)); }
   };
   const addFix = async () => {
     if (!wrong.trim() || !right.trim()) return;
-    await api.fixAdd(wrong, right);
-    setWrong("");
-    setRight("");
-    load();
+    setErr("");
+    try {
+      await api.fixAdd(wrong, right);
+      setWrong("");
+      setRight("");
+      load();
+    } catch (e) { setErr(String(e)); }
   };
 
   return (
@@ -33,9 +46,10 @@ export default function Vocabulary() {
       <Head n="Words" title="Words">
         Names and terms Seda should always spell your way.
       </Head>
+      {err && <div className="error-text" style={{ marginBottom: 10 }}>{err}</div>}
 
       <div className="add-row">
-        <input className="field" dir="auto" placeholder="e.g. Alex Morgan, Jira, Kubernetes, staging" value={term}
+        <input className="field" dir="auto" aria-label="Add vocabulary words" placeholder="e.g. Alex Morgan, Jira, Kubernetes, staging" value={term}
           onChange={(e) => setTerm(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addTerm()} />
         <button className="btn primary" disabled={!term.trim()} onClick={addTerm}>Add</button>
       </div>
@@ -43,7 +57,7 @@ export default function Vocabulary() {
         {terms.map((t) => (
           <span key={t} className="chip">
             <span className="bidi-clip" dir="auto">{t}</span>
-            <button aria-label={`Remove ${t}`} onClick={async () => { await api.vocabRemove(t); load(); }}>×</button>
+            <button aria-label={`Remove ${t}`} onClick={async () => { try { await api.vocabRemove(t); load(); } catch (e) { setErr(String(e)); } }}>×</button>
           </span>
         ))}
         {terms.length === 0 && (
@@ -59,9 +73,9 @@ export default function Vocabulary() {
         Case-insensitive replacements that also guide speech recognition and writing cleanup. Seda learns these safely when you correct dictations in History or fix names in meeting notes.
       </p>
       <div className="add-row">
-        <input className="field" dir="auto" placeholder="When it writes…" value={wrong} onChange={(e) => setWrong(e.target.value)}
+        <input className="field" dir="auto" aria-label="Misheard word or phrase" placeholder="When it writes…" value={wrong} onChange={(e) => setWrong(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && addFix()} />
-        <input className="field" dir="auto" placeholder="…write this instead" value={right} onChange={(e) => setRight(e.target.value)}
+        <input className="field" dir="auto" aria-label="Replacement word or phrase" placeholder="…write this instead" value={right} onChange={(e) => setRight(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && addFix()} />
         <button className="btn primary" disabled={!wrong.trim() || !right.trim()} onClick={addFix}>Add</button>
       </div>
@@ -74,7 +88,7 @@ export default function Vocabulary() {
               <td><span className="bidi-clip r" dir="auto">{f.right}</span></td>
               <td className="uses">used {f.hits}×</td>
               <td className="act">
-                <button className="btn ghost small" onClick={async () => { await api.fixRemove(f.wrong); load(); }}>Remove</button>
+                <button className="btn ghost small" onClick={async () => { try { await api.fixRemove(f.wrong); load(); } catch (e) { setErr(String(e)); } }}>Remove</button>
               </td>
             </tr>
           ))}

@@ -68,6 +68,69 @@ pub struct TrainingStats {
     pub total_dictations: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct SyncMeetingRow {
+    pub id: i64,
+    pub sync_id: String,
+    pub ts: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub secs: f64,
+    pub title: String,
+    pub transcript: String,
+    pub notes: String,
+    pub my_notes: String,
+    pub chat: String,
+    pub people: String,
+    pub cal: String,
+    pub template: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncVocabRow {
+    pub term: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncFixRow {
+    pub wrong: String,
+    pub right: String,
+    pub hits: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncStateRow {
+    pub remote_etag: String,
+    pub synced_at: i64,
+    pub content_hash: String,
+}
+
+pub fn now_utc_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+pub fn parse_ts_ms(ts: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(|_| now_utc_ms())
+}
+
+pub fn new_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    if getrandom::fill(&mut b).is_err() {
+        let fallback = (now_utc_ms() as u128) ^ ((std::process::id() as u128) << 64);
+        b = fallback.to_le_bytes();
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
 impl Store {
     pub fn open() -> anyhow::Result<Self> {
         Self::from_connection(Connection::open(crate::settings::data_dir().join("seda.db"))?)
@@ -98,6 +161,48 @@ impl Store {
         // While the meeting is recording: the time (Unix seconds) of its last checkpoint; 0 when
         // finished. A row whose checkpoints stopped more than a minute ago was left behind by a crash.
         let _ = conn.execute("ALTER TABLE meetings ADD COLUMN live INTEGER DEFAULT 0", []);
+        // Cross-device sync metadata (idempotent upgrades for existing databases).
+        let _ = conn.execute("ALTER TABLE meetings ADD COLUMN sync_id TEXT DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE meetings ADD COLUMN created_at INTEGER DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE meetings ADD COLUMN updated_at INTEGER DEFAULT 0", []);
+        let _ = conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_meetings_sync_id ON meetings(sync_id) WHERE sync_id <> ''", []);
+        let _ = conn.execute("ALTER TABLE vocab ADD COLUMN updated_at INTEGER DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE fixes ADD COLUMN updated_at INTEGER DEFAULT 0", []);
+        let _ = conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_tombstones(
+                kind TEXT NOT NULL, key TEXT NOT NULL, deleted_at INTEGER NOT NULL,
+                PRIMARY KEY(kind, key));
+             CREATE TABLE IF NOT EXISTS sync_state(
+                kind TEXT NOT NULL, key TEXT NOT NULL, remote_etag TEXT NOT NULL,
+                synced_at INTEGER NOT NULL, content_hash TEXT NOT NULL,
+                PRIMARY KEY(kind, key));",
+        );
+        // Backfill missing sync_id / created_at / updated_at on legacy rows.
+        {
+            let mut missing = Vec::new();
+            if let Ok(mut st) = conn.prepare(
+                "SELECT id, ts, COALESCE(sync_id,''), COALESCE(created_at,0), COALESCE(updated_at,0)
+                 FROM meetings WHERE COALESCE(sync_id,'')='' OR COALESCE(created_at,0)=0 OR COALESCE(updated_at,0)=0",
+            ) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
+                }) {
+                    missing.extend(rows.filter_map(Result::ok));
+                }
+            }
+            for (id, ts, sid, ca, ua) in missing {
+                let sync_id = if sid.is_empty() { new_uuid_v4() } else { sid };
+                let created_at = if ca == 0 { parse_ts_ms(&ts) } else { ca };
+                let updated_at = if ua == 0 { created_at } else { ua };
+                let _ = conn.execute(
+                    "UPDATE meetings SET sync_id=?1, created_at=?2, updated_at=?3 WHERE id=?4",
+                    params![sync_id, created_at, updated_at, id],
+                );
+            }
+            let now = now_utc_ms();
+            let _ = conn.execute("UPDATE vocab SET updated_at=?1 WHERE COALESCE(updated_at,0)=0", [now]);
+            let _ = conn.execute("UPDATE fixes SET updated_at=?1 WHERE COALESCE(updated_at,0)=0", [now]);
+        }
         // Full-text search over meetings: one row per meeting (rowid = meetings.id). Contentless:
         // the indexed text is the folded form (search::fold), and snippets come from the original.
         if let Err(e) = conn.execute_batch(
@@ -170,15 +275,24 @@ impl Store {
 
     /// Save the user's corrected text and learn safe word-level mishearings from it.
     pub fn correct(&self, id: i64, text: &str) -> Vec<(String, String)> {
-        let c = self.conn.lock();
-        let before: String = c.query_row("SELECT COALESCE(corrected, cleaned) FROM history WHERE id=?", [id], |r| r.get(0)).unwrap_or_default();
-        let _ = c.execute("UPDATE history SET corrected=? WHERE id=?", params![text, id]);
+        let before: String = {
+            let c = self.conn.lock();
+            let b: String = c.query_row("SELECT COALESCE(corrected, cleaned) FROM history WHERE id=?", [id], |r| r.get(0)).unwrap_or_default();
+            let _ = c.execute("UPDATE history SET corrected=? WHERE id=?", params![text, id]);
+            b
+        };
+        // Run LCS outside the SQLite lock so live checkpoints and UI queries never stall.
         let learned = diff_substitutions(&before, text);
-        for (w, r) in &learned {
-            let _ = c.execute(
-                "INSERT INTO fixes(wrong,right,hits) VALUES(?,?,0) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right",
-                params![w, r],
-            );
+        if !learned.is_empty() {
+            let c = self.conn.lock();
+            let now = now_utc_ms();
+            for (w, r) in &learned {
+                let _ = c.execute(
+                    "INSERT INTO fixes(wrong,right,hits,updated_at) VALUES(?,?,0,?) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right, updated_at=excluded.updated_at",
+                    params![w, r, now],
+                );
+                let _ = c.execute("DELETE FROM sync_tombstones WHERE kind='fix' AND key=?", [w]);
+            }
         }
         learned
     }
@@ -187,6 +301,11 @@ impl Store {
     /// meeting notes. Capped and strict so ordinary note rewriting never creates unwanted rules.
     pub fn learn_from_meeting_edit(&self, before: &str, after: &str) -> Vec<(String, String)> {
         if before.trim().is_empty() || after.trim().is_empty() || before == after {
+            return Vec::new();
+        }
+        // Checkbox toggles (`- [ ]` <-> `- [x]`) never represent spelling corrections.
+        let strip_boxes = |s: &str| s.replace("[x]", "[ ]").replace("[X]", "[ ]");
+        if strip_boxes(before) == strip_boxes(after) {
             return Vec::new();
         }
         let mut learned: Vec<(String, String)> = diff_substitutions(before, after)
@@ -204,29 +323,94 @@ impl Store {
             return learned;
         }
         let c = self.conn.lock();
+        let now = now_utc_ms();
         for (w, r) in &learned {
             let _ = c.execute(
-                "INSERT INTO fixes(wrong,right,hits) VALUES(?,?,0) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right",
-                params![w, r],
+                "INSERT INTO fixes(wrong,right,hits,updated_at) VALUES(?,?,0,?) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right, updated_at=excluded.updated_at",
+                params![w, r, now],
             );
+            let _ = c.execute("DELETE FROM sync_tombstones WHERE kind='fix' AND key=?", [w]);
         }
         learned
     }
 
     /// A meeting that just started (live until `set_meeting_live(id, false)`).
-    pub fn begin_meeting(&self, ts: &str) -> i64 {
+    pub fn try_begin_meeting(&self, ts: &str) -> rusqlite::Result<i64> {
         let c = self.conn.lock();
-        let _ = c.execute(
-            "INSERT INTO meetings(ts,secs,title,transcript,notes,my_notes,chat,live) VALUES(?,0,'','[]','','','[]',strftime('%s','now'))",
-            params![ts],
-        );
-        c.last_insert_rowid()
+        let sid = new_uuid_v4();
+        let created = parse_ts_ms(ts);
+        let now = now_utc_ms();
+        c.execute(
+            "INSERT INTO meetings(ts,secs,title,transcript,notes,my_notes,chat,live,sync_id,created_at,updated_at) VALUES(?,0,'','[]','','','[]',strftime('%s','now'),?,?,?)",
+            params![ts, sid, created, now],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    /// Convenience wrapper for tests; production callers use `try_begin_meeting`.
+    #[allow(dead_code)]
+    pub fn begin_meeting(&self, ts: &str) -> i64 {
+        match self.try_begin_meeting(ts) {
+            Ok(id) => id,
+            Err(e) => {
+                crate::log::log(format!("begin_meeting failed: {e}"));
+                0
+            }
+        }
+    }
+
+    /// Atomically replace meeting `id` with split conversation 0 and insert conversations 1..N.
+    /// Keeps `title` empty until notes generate so crash recovery picks up every split child.
+    pub fn split_meeting_atomic(
+        &self,
+        id: i64,
+        ts: &str,
+        my_notes: &str,
+        template: &str,
+        groups: &[(String, f64, String)],
+    ) -> rusqlite::Result<Vec<i64>> {
+        let c = self.conn.lock();
+        let tx = c.unchecked_transaction()?;
+        let mut ids = Vec::with_capacity(groups.len());
+        let created = parse_ts_ms(ts);
+        let now = now_utc_ms();
+        for (idx, (hint_title, secs, transcript)) in groups.iter().enumerate() {
+            let target_id = if idx == 0 {
+                tx.execute(
+                    "UPDATE meetings SET secs=?, transcript=?, my_notes=?, parts='', title='', notes='', updated_at=? WHERE id=?",
+                    params![secs, transcript, my_notes, now, id],
+                )?;
+                id
+            } else {
+                let sid = new_uuid_v4();
+                tx.execute(
+                    "INSERT INTO meetings(ts,secs,title,transcript,notes,my_notes,chat,cal,template,live,sync_id,created_at,updated_at) VALUES(?,?,'',?,'','','[]',?,?,0,?,?,?)",
+                    params![ts, secs, transcript, hint_title, template, sid, created, now],
+                )?;
+                tx.last_insert_rowid()
+            };
+            index_row(&tx, target_id)?;
+            ids.push(target_id);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Number of OTHER meetings sharing the exact timestamp `ts` (e.g. siblings from a split call).
+    pub fn sibling_count_for_ts(&self, ts: &str, exclude_id: i64) -> i64 {
+        self.conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM meetings WHERE ts=?1 AND id<>?2", params![ts, exclude_id], |r| r.get(0))
+            .unwrap_or(0)
     }
 
     /// A resumed meeting records again.
     pub fn set_meeting_live(&self, id: i64, live: bool) {
-        let sql = if live { "UPDATE meetings SET live=strftime('%s','now') WHERE id=?" } else { "UPDATE meetings SET live=0 WHERE id=?" };
-        let _ = self.conn.lock().execute(sql, [id]);
+        if live {
+            let _ = self.conn.lock().execute("UPDATE meetings SET live=strftime('%s','now') WHERE id=?", [id]);
+        } else {
+            let _ = self.conn.lock().execute("UPDATE meetings SET live=0, updated_at=?1 WHERE id=?2", params![now_utc_ms(), id]);
+        }
     }
 
     /// Written every few seconds while recording, so a crash loses at most that much.
@@ -273,14 +457,17 @@ impl Store {
 
     pub fn update_my_notes(&self, id: i64, my_notes: &str) {
         let c = self.conn.lock();
-        let _ = c.execute("UPDATE meetings SET my_notes=? WHERE id=?", params![my_notes, id]);
+        let _ = c.execute("UPDATE meetings SET my_notes=?, updated_at=? WHERE id=?", params![my_notes, now_utc_ms(), id]);
         self.reindex(&c, id);
     }
 
     /// At Stop (also after resuming): the combined transcript, new length and notepad.
     pub fn update_meeting_recording(&self, id: i64, secs: f64, transcript: &str, my_notes: &str) {
         let c = self.conn.lock();
-        let _ = c.execute("UPDATE meetings SET secs=?, transcript=?, my_notes=? WHERE id=?", params![secs, transcript, my_notes, id]);
+        let _ = c.execute(
+            "UPDATE meetings SET secs=?, transcript=?, my_notes=?, updated_at=? WHERE id=?",
+            params![secs, transcript, my_notes, now_utc_ms(), id],
+        );
         self.reindex(&c, id);
     }
 
@@ -290,18 +477,18 @@ impl Store {
 
     pub fn set_meeting_notes(&self, id: i64, title: &str, notes: &str) {
         let c = self.conn.lock();
-        let _ = c.execute("UPDATE meetings SET title=?, notes=? WHERE id=?", params![title, notes, id]);
+        let _ = c.execute("UPDATE meetings SET title=?, notes=?, updated_at=? WHERE id=?", params![title, notes, now_utc_ms(), id]);
         self.reindex(&c, id);
     }
 
     pub fn set_meeting_meta(&self, id: i64, people: &str, cal: &str) {
         let c = self.conn.lock();
-        let _ = c.execute("UPDATE meetings SET people=?, cal=? WHERE id=?", params![people, cal, id]);
+        let _ = c.execute("UPDATE meetings SET people=?, cal=?, updated_at=? WHERE id=?", params![people, cal, now_utc_ms(), id]);
         self.reindex(&c, id);
     }
 
     pub fn set_meeting_template(&self, id: i64, template: &str) {
-        let _ = self.conn.lock().execute("UPDATE meetings SET template=? WHERE id=?", params![template, id]);
+        let _ = self.conn.lock().execute("UPDATE meetings SET template=?, updated_at=? WHERE id=?", params![template, now_utc_ms(), id]);
     }
 
     pub fn meeting_template(&self, id: i64) -> String {
@@ -328,11 +515,11 @@ impl Store {
         self.conn.lock().query_row("SELECT COALESCE(live,0) FROM meetings WHERE id=?", [id], |r| r.get::<_, i64>(0)).is_ok_and(|l| l > 0)
     }
 
-    /// Newest first. The list leaves out transcript and notes (they can be long).
+    /// Newest first (by UTC creation time so synced older meetings never jump above newer ones).
     pub fn meetings(&self) -> Vec<Meeting> {
         let c = self.conn.lock();
         let Ok(mut st) = c.prepare(
-            "SELECT id,ts,secs,title,COALESCE(people,''),COALESCE(cal,''),COALESCE(template,'') FROM meetings WHERE COALESCE(live,0)=0 ORDER BY id DESC",
+            "SELECT id,ts,secs,title,COALESCE(people,''),COALESCE(cal,''),COALESCE(template,'') FROM meetings WHERE COALESCE(live,0)=0 ORDER BY created_at DESC, id DESC",
         ) else {
             return Vec::new();
         };
@@ -360,14 +547,26 @@ impl Store {
     }
 
     pub fn set_meeting_chat(&self, id: i64, chat: &str) {
-        let _ = self.conn.lock().execute("UPDATE meetings SET chat=? WHERE id=?", params![chat, id]);
+        let _ = self.conn.lock().execute("UPDATE meetings SET chat=?, updated_at=? WHERE id=?", params![chat, now_utc_ms(), id]);
     }
 
     pub fn delete_meeting(&self, id: i64) {
         let c = self.conn.lock();
+        let sync_id: Option<String> = c
+            .query_row("SELECT COALESCE(sync_id,'') FROM meetings WHERE id=?", [id], |r| r.get(0))
+            .optional()
+            .unwrap_or(None)
+            .filter(|s: &String| !s.is_empty());
         let _ = c.execute("DELETE FROM meetings WHERE id=?", [id]);
         if let Err(e) = c.execute("DELETE FROM meeting_fts WHERE rowid=?", [id]) {
             self.fts_failed("delete", e);
+        }
+        if let Some(sid) = sync_id {
+            let _ = c.execute(
+                "INSERT INTO sync_tombstones(kind,key,deleted_at) VALUES('meeting',?1,?2)
+                 ON CONFLICT(kind,key) DO UPDATE SET deleted_at=MAX(deleted_at, excluded.deleted_at)",
+                params![sid, now_utc_ms()],
+            );
         }
     }
 
@@ -470,6 +669,10 @@ impl Store {
         }
     }
 
+    pub fn kv_delete(&self, k: &str) {
+        let _ = self.conn.lock().execute("DELETE FROM kv WHERE k=?", [k]);
+    }
+
     pub fn vocab(&self) -> Vec<String> {
         let c = self.conn.lock();
         let Ok(mut st) = c.prepare("SELECT term FROM vocab ORDER BY term") else {
@@ -483,11 +686,23 @@ impl Store {
     pub fn add_vocab(&self, term: &str) {
         let term = term.trim();
         if !term.is_empty() {
-            let _ = self.conn.lock().execute("INSERT OR IGNORE INTO vocab(term) VALUES(?)", [term]);
+            let c = self.conn.lock();
+            let now = now_utc_ms();
+            let _ = c.execute(
+                "INSERT INTO vocab(term,updated_at) VALUES(?1,?2) ON CONFLICT(term) DO UPDATE SET updated_at=excluded.updated_at",
+                params![term, now],
+            );
+            let _ = c.execute("DELETE FROM sync_tombstones WHERE kind='vocab' AND key=?", [term]);
         }
     }
     pub fn remove_vocab(&self, term: &str) {
-        let _ = self.conn.lock().execute("DELETE FROM vocab WHERE term=?", [term]);
+        let c = self.conn.lock();
+        let _ = c.execute("DELETE FROM vocab WHERE term=?", [term]);
+        let _ = c.execute(
+            "INSERT INTO sync_tombstones(kind,key,deleted_at) VALUES('vocab',?1,?2)
+             ON CONFLICT(kind,key) DO UPDATE SET deleted_at=MAX(deleted_at, excluded.deleted_at)",
+            params![term, now_utc_ms()],
+        );
     }
 
     /// Top learned right-hand terms from `fixes` to bias Whisper's initial_prompt toward the user's
@@ -562,13 +777,22 @@ impl Store {
         if w.is_empty() || r.is_empty() {
             return;
         }
-        let _ = self.conn.lock().execute(
-            "INSERT INTO fixes(wrong,right,hits) VALUES(?,?,0) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right",
-            params![w, r],
+        let c = self.conn.lock();
+        let now = now_utc_ms();
+        let _ = c.execute(
+            "INSERT INTO fixes(wrong,right,hits,updated_at) VALUES(?,?,0,?) ON CONFLICT(wrong) DO UPDATE SET right=excluded.right, updated_at=excluded.updated_at",
+            params![w, r, now],
         );
+        let _ = c.execute("DELETE FROM sync_tombstones WHERE kind='fix' AND key=?", [w]);
     }
     pub fn remove_fix(&self, wrong: &str) {
-        let _ = self.conn.lock().execute("DELETE FROM fixes WHERE wrong=?", [wrong]);
+        let c = self.conn.lock();
+        let _ = c.execute("DELETE FROM fixes WHERE wrong=?", [wrong]);
+        let _ = c.execute(
+            "INSERT INTO sync_tombstones(kind,key,deleted_at) VALUES('fix',?1,?2)
+             ON CONFLICT(kind,key) DO UPDATE SET deleted_at=MAX(deleted_at, excluded.deleted_at)",
+            params![wrong, now_utc_ms()],
+        );
     }
 
     /// Replace every learned wrong→right phrase in a single longest-first, case-insensitive pass
@@ -603,6 +827,267 @@ impl Store {
             .unwrap_or((0, 0.0));
         let total_dictations = c.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0)).unwrap_or(0);
         TrainingStats { samples, seconds, total_dictations }
+    }
+
+    // ---------- cross-device sync queries ----------
+
+    /// All finished meetings eligible for cross-device sync (excludes active live recordings and
+    /// rows whose initial note generation is still in flight).
+    pub fn sync_finished_meetings(&self) -> Vec<SyncMeetingRow> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare(
+            "SELECT id, COALESCE(sync_id,''), ts, COALESCE(created_at,0), COALESCE(updated_at,0),
+                    secs, COALESCE(title,''), COALESCE(transcript,'[]'), COALESCE(notes,''),
+                    COALESCE(my_notes,''), COALESCE(chat,'[]'), COALESCE(people,''),
+                    COALESCE(cal,''), COALESCE(template,'')
+             FROM meetings
+             WHERE COALESCE(live,0)=0
+               AND COALESCE(sync_id,'')<>''
+               AND NOT (trim(COALESCE(title,''))='' AND trim(COALESCE(notes,''))='')
+             ORDER BY created_at DESC, id DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| {
+            Ok(SyncMeetingRow {
+                id: r.get(0)?,
+                sync_id: r.get(1)?,
+                ts: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+                secs: r.get(5)?,
+                title: r.get(6)?,
+                transcript: r.get(7)?,
+                notes: r.get(8)?,
+                my_notes: r.get(9)?,
+                chat: r.get(10)?,
+                people: r.get(11)?,
+                cal: r.get(12)?,
+                template: r.get(13)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// Upsert a synced meeting by `sync_id`. Never overwrites a row currently marked live.
+    pub fn sync_upsert_meeting(&self, row: &SyncMeetingRow) -> rusqlite::Result<Option<i64>> {
+        let c = self.conn.lock();
+        let existing: Option<(i64, i64)> = c
+            .query_row(
+                "SELECT id, COALESCE(live,0) FROM meetings WHERE sync_id=?",
+                [&row.sync_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let id = match existing {
+            Some((_, live)) if live > 0 => return Ok(None),
+            Some((id, _)) => {
+                c.execute(
+                    "UPDATE meetings
+                     SET ts=?1, created_at=?2, updated_at=?3, secs=?4, title=?5, transcript=?6,
+                         notes=?7, my_notes=?8, chat=?9, people=?10, cal=?11, template=?12
+                     WHERE id=?13",
+                    params![
+                        row.ts, row.created_at, row.updated_at, row.secs, row.title, row.transcript,
+                        row.notes, row.my_notes, row.chat, row.people, row.cal, row.template, id
+                    ],
+                )?;
+                id
+            }
+            None => {
+                c.execute(
+                    "INSERT INTO meetings(ts,secs,title,transcript,notes,my_notes,chat,people,cal,template,live,sync_id,created_at,updated_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?12,?13)",
+                    params![
+                        row.ts, row.secs, row.title, row.transcript, row.notes, row.my_notes,
+                        row.chat, row.people, row.cal, row.template, row.sync_id, row.created_at, row.updated_at
+                    ],
+                )?;
+                c.last_insert_rowid()
+            }
+        };
+        let _ = c.execute(
+            "DELETE FROM sync_tombstones WHERE kind='meeting' AND key=?1 AND deleted_at<=?2",
+            params![row.sync_id, row.updated_at],
+        );
+        self.reindex(&c, id);
+        Ok(Some(id))
+    }
+
+    /// Insert a conflict-preserved copy of a meeting with a brand-new `sync_id`.
+    pub fn sync_insert_conflict_copy(&self, row: &SyncMeetingRow) -> rusqlite::Result<(i64, String)> {
+        let c = self.conn.lock();
+        let new_sid = new_uuid_v4();
+        let now = now_utc_ms();
+        c.execute(
+            "INSERT INTO meetings(ts,secs,title,transcript,notes,my_notes,chat,people,cal,template,live,sync_id,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?12,?13)",
+            params![
+                row.ts, row.secs, row.title, row.transcript, row.notes, row.my_notes,
+                row.chat, row.people, row.cal, row.template, new_sid, row.created_at, now
+            ],
+        )?;
+        let id = c.last_insert_rowid();
+        self.reindex(&c, id);
+        Ok((id, new_sid))
+    }
+
+    /// Apply a remote meeting tombstone: deletes the local row (unless live) and records tombstone.
+    pub fn sync_delete_meeting_by_sync_id(&self, sync_id: &str, deleted_at: i64) -> bool {
+        let c = self.conn.lock();
+        let existing: Option<(i64, i64)> = c
+            .query_row("SELECT id, COALESCE(live,0) FROM meetings WHERE sync_id=?", [sync_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .unwrap_or(None);
+        let mut deleted = false;
+        if let Some((id, live)) = existing {
+            if live > 0 {
+                return false;
+            }
+            let _ = c.execute("DELETE FROM meetings WHERE id=?", [id]);
+            if let Err(e) = c.execute("DELETE FROM meeting_fts WHERE rowid=?", [id]) {
+                self.fts_failed("delete", e);
+            }
+            deleted = true;
+        }
+        let _ = c.execute(
+            "INSERT INTO sync_tombstones(kind,key,deleted_at) VALUES('meeting',?1,?2)
+             ON CONFLICT(kind,key) DO UPDATE SET deleted_at=MAX(deleted_at, excluded.deleted_at)",
+            params![sync_id, deleted_at],
+        );
+        deleted
+    }
+
+    pub fn sync_vocab_all(&self) -> Vec<SyncVocabRow> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare("SELECT term, COALESCE(updated_at,0) FROM vocab ORDER BY term") else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| Ok(SyncVocabRow { term: r.get(0)?, updated_at: r.get(1)? })) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn sync_upsert_vocab(&self, term: &str, updated_at: i64) {
+        let term = term.trim();
+        if term.is_empty() {
+            return;
+        }
+        let c = self.conn.lock();
+        let _ = c.execute(
+            "INSERT INTO vocab(term,updated_at) VALUES(?1,?2) ON CONFLICT(term) DO UPDATE SET updated_at=MAX(updated_at, excluded.updated_at)",
+            params![term, updated_at],
+        );
+        let _ = c.execute("DELETE FROM sync_tombstones WHERE kind='vocab' AND key=?1 AND deleted_at<=?2", params![term, updated_at]);
+    }
+
+    pub fn sync_delete_vocab(&self, term: &str, deleted_at: i64) {
+        let c = self.conn.lock();
+        let _ = c.execute("DELETE FROM vocab WHERE term=?", [term]);
+        let _ = c.execute(
+            "INSERT INTO sync_tombstones(kind,key,deleted_at) VALUES('vocab',?1,?2)
+             ON CONFLICT(kind,key) DO UPDATE SET deleted_at=MAX(deleted_at, excluded.deleted_at)",
+            params![term, deleted_at],
+        );
+    }
+
+    pub fn sync_fixes_all(&self) -> Vec<SyncFixRow> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare("SELECT wrong, right, hits, COALESCE(updated_at,0) FROM fixes ORDER BY wrong") else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| {
+            Ok(SyncFixRow { wrong: r.get(0)?, right: r.get(1)?, hits: r.get(2)?, updated_at: r.get(3)? })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn sync_upsert_fix(&self, wrong: &str, right: &str, hits: i64, updated_at: i64) {
+        let (w, r) = (wrong.trim(), right.trim());
+        if w.is_empty() || r.is_empty() {
+            return;
+        }
+        let c = self.conn.lock();
+        let _ = c.execute(
+            "INSERT INTO fixes(wrong,right,hits,updated_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(wrong) DO UPDATE SET right=excluded.right, hits=MAX(hits, excluded.hits), updated_at=MAX(updated_at, excluded.updated_at)",
+            params![w, r, hits, updated_at],
+        );
+        let _ = c.execute("DELETE FROM sync_tombstones WHERE kind='fix' AND key=?1 AND deleted_at<=?2", params![w, updated_at]);
+    }
+
+    pub fn sync_delete_fix(&self, wrong: &str, deleted_at: i64) {
+        let c = self.conn.lock();
+        let _ = c.execute("DELETE FROM fixes WHERE wrong=?", [wrong]);
+        let _ = c.execute(
+            "INSERT INTO sync_tombstones(kind,key,deleted_at) VALUES('fix',?1,?2)
+             ON CONFLICT(kind,key) DO UPDATE SET deleted_at=MAX(deleted_at, excluded.deleted_at)",
+            params![wrong, deleted_at],
+        );
+    }
+
+    pub fn sync_tombstones(&self, kind: &str) -> std::collections::HashMap<String, i64> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare("SELECT key, deleted_at FROM sync_tombstones WHERE kind=?") else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(rows) = st.query_map([kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) else {
+            return std::collections::HashMap::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn sync_record_tombstone(&self, kind: &str, key: &str, deleted_at: i64) {
+        let _ = self.conn.lock().execute(
+            "INSERT INTO sync_tombstones(kind,key,deleted_at) VALUES(?1,?2,?3)
+             ON CONFLICT(kind,key) DO UPDATE SET deleted_at=MAX(deleted_at, excluded.deleted_at)",
+            params![kind, key, deleted_at],
+        );
+    }
+
+    pub fn sync_clear_tombstone(&self, kind: &str, key: &str) {
+        let _ = self.conn.lock().execute("DELETE FROM sync_tombstones WHERE kind=?1 AND key=?2", params![kind, key]);
+    }
+
+    pub fn sync_prune_old_tombstones(&self, cutoff_ms: i64) {
+        let _ = self.conn.lock().execute("DELETE FROM sync_tombstones WHERE deleted_at < ?", [cutoff_ms]);
+    }
+
+    pub fn sync_state_map(&self, kind: &str) -> std::collections::HashMap<String, SyncStateRow> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare("SELECT key, remote_etag, synced_at, content_hash FROM sync_state WHERE kind=?") else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(rows) = st.query_map([kind], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                SyncStateRow { remote_etag: r.get(1)?, synced_at: r.get(2)?, content_hash: r.get(3)? },
+            ))
+        }) else {
+            return std::collections::HashMap::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn sync_state_upsert(&self, kind: &str, key: &str, remote_etag: &str, synced_at: i64, content_hash: &str) {
+        let _ = self.conn.lock().execute(
+            "INSERT INTO sync_state(kind,key,remote_etag,synced_at,content_hash) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(kind,key) DO UPDATE SET remote_etag=excluded.remote_etag, synced_at=excluded.synced_at, content_hash=excluded.content_hash",
+            params![kind, key, remote_etag, synced_at, content_hash],
+        );
+    }
+
+    pub fn sync_state_delete(&self, kind: &str, key: &str) {
+        let _ = self.conn.lock().execute("DELETE FROM sync_state WHERE kind=?1 AND key=?2", params![kind, key]);
+    }
+
+    pub fn sync_state_clear_all(&self) {
+        let _ = self.conn.lock().execute("DELETE FROM sync_state", []);
     }
 }
 
@@ -903,9 +1388,26 @@ fn should_auto_learn(wrong: &str, right: &str) -> bool {
 /// Word-level LCS diff; every replaced run of 1–3 words that looks like an actual mishearing,
 /// accent substitution, or casing/script fix becomes a `(wrong, right)` pair.
 fn diff_substitutions(a: &str, b: &str) -> Vec<(String, String)> {
-    let (a, b) = (words(a), words(b));
+    let (a_all, b_all) = (words(a), words(b));
+    // Strip unchanged prefix and suffix so small edits inside long meeting notes stay O(1).
+    let mut prefix = 0usize;
+    while prefix < a_all.len() && prefix < b_all.len() && a_all[prefix] == b_all[prefix] {
+        prefix += 1;
+    }
+    let mut a_end = a_all.len();
+    let mut b_end = b_all.len();
+    while a_end > prefix && b_end > prefix && a_all[a_end - 1] == b_all[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+    let a = &a_all[prefix..a_end];
+    let b = &b_all[prefix..b_end];
     let (n, m) = (a.len(), b.len());
-    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    // Cap DP matrix to ~1 MB (250k u32 cells) so pasting/rewriting huge documents never stalls or OOMs.
+    if n == 0 || m == 0 || n.saturating_mul(m) > 250_000 {
+        return Vec::new();
+    }
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
             dp[i][j] = if a[i] == b[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
@@ -1167,5 +1669,40 @@ mod tests {
         let (el_out, el_counts) = apply_fixes_single_pass("έχουμε συνεδριαση αύριο", &fixes);
         assert_eq!(el_out, "έχουμε Συνεδρίαση αύριο");
         assert_eq!(el_counts, vec![("συνεδρίαση".into(), 1)]);
+    }
+
+    #[test]
+    fn diff_bounds_large_docs_and_checkbox_toggles_learn_nothing() {
+        let store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let before = "## Next steps\n- [ ] **Send invoice** (Sam)\n- [x] **Call Bob** (Alex)";
+        let after = "## Next steps\n- [x] **Send invoice** (Sam)\n- [ ] **Call Bob** (Alex)";
+        assert!(store.learn_from_meeting_edit(before, after).is_empty());
+
+        let big_a = (0..1000).map(|i| format!("alpha{i}")).collect::<Vec<_>>().join(" ");
+        let big_b = (0..1000).map(|i| format!("beta{i}")).collect::<Vec<_>>().join(" ");
+        assert!(diff_substitutions(&big_a, &big_b).is_empty());
+    }
+
+    #[test]
+    fn split_meeting_atomic_keeps_unfinished_and_counts_siblings() {
+        let store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let ts = "2026-12-01T10:00:00Z";
+        let id = store.try_begin_meeting(ts).unwrap();
+        store.set_meeting_live(id, false);
+        let groups = vec![
+            ("Vendor call".to_string(), 120.0, segs(&[("Sam", "Quote looks good")])),
+            ("Printer ticket".to_string(), 90.0, segs(&[("Bob", "Restarted spooler")])),
+        ];
+        let ids = store.split_meeting_atomic(id, ts, "- my note", "ticket", &groups).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], id);
+        assert_eq!(store.sibling_count_for_ts(ts, ids[0]), 1);
+        // Both split rows keep empty `title` (hint goes into `cal`) so interrupted note writing recovers.
+        let unfinished = store.unfinished_meetings();
+        assert!(unfinished.contains(&ids[0]) && unfinished.contains(&ids[1]), "unfinished={unfinished:?}");
+        assert_eq!(store.meeting(ids[1]).unwrap().cal, "Printer ticket");
+        assert!(store.meeting(ids[1]).unwrap().title.is_empty());
+        store.delete_meeting(ids[1]);
+        assert_eq!(store.sibling_count_for_ts(ts, ids[0]), 0);
     }
 }

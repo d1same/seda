@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { emitLocal, inTauri, on } from "../lib/events";
 import Logo from "./Logo";
@@ -13,32 +13,49 @@ const LINGER: Record<string, number> = { detected: 45_000, recording: 5_000, end
 export default function Call() {
   const [card, setCard] = useState<Card>({ state: "hidden", app: "" });
   const [err, setErr] = useState("");
-  const [hovered, setHovered] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const gotEvent = useRef(false);
 
   useEffect(() => {
+    let alive = true;
     const un = on<Card>("call", (next) => {
+      gotEvent.current = true;
       setErr("");
+      setPaused(false);
       setCard(next);
     });
     if (inTauri) {
       api.getCallState().then((cur) => {
+        if (!alive || gotEvent.current) return;
         if (cur && cur.state && cur.state !== "hidden") {
           setErr("");
           setCard(cur);
         }
       }).catch(() => {});
     } else {
-      setTimeout(() => emitLocal("call", { state: "detected", app: "Microsoft Teams call" }), 300);
+      const t = window.setTimeout(() => emitLocal("call", { state: "detected", app: "Microsoft Teams call" }), 300);
+      return () => { alive = false; clearTimeout(t); un(); };
     }
-    return un;
+    return () => { alive = false; un(); };
   }, []);
   useEffect(() => {
-    if (hovered) return;
+    if (paused) return;
     const ms = LINGER[card.state];
     if (!ms) return;
     const t = setTimeout(() => (card.state === "detected" ? api.callDismiss() : api.callHide()), ms);
     return () => clearTimeout(t);
-  }, [card, hovered]);
+  }, [card, paused]);
+  useEffect(() => {
+    if (card.state === "hidden" || card.state === "starting") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      if (card.state === "detected") api.callDismiss();
+      else api.callHide();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [card.state]);
 
   if (card.state === "hidden") return <div className="call-card" />;
   // "Microsoft Teams call" reads as "Teams call" on a card this small.
@@ -67,7 +84,15 @@ export default function Call() {
   };
 
   return (
-    <div className={`call-card ${card.state}`} onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}>
+    <div
+      className={`call-card ${card.state}`}
+      role="status"
+      aria-live="polite"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setPaused(false); }}
+    >
       <Logo size={32} pulse={card.state === "recording" || card.state === "starting"} outline={false} />
       <div className="call-text">
         <b>{text[0]}</b>

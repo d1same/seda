@@ -10,6 +10,7 @@ mod search;
 mod settings;
 mod smart;
 mod store;
+mod sync;
 mod templates;
 mod log;
 mod setup;
@@ -71,6 +72,9 @@ struct ActiveRec {
     /// The window in front when recording started (where the text will be pasted).
     target: isize,
     live: Arc<Mutex<LiveText>>,
+    /// Per-session stop flag so a sleeping live-transcriber/meter thread from a finished dictation
+    /// can never steal audio from a new dictation started within 500 ms.
+    stop: Arc<AtomicBool>,
     /// Text already in that window, read when recording started.
     context: Arc<Mutex<String>>,
 }
@@ -96,6 +100,7 @@ impl Default for LiveText {
 struct FixSession {
     hwnd: isize,
     original: String,
+    req: u64,
 }
 
 /// Call detection (see detect.rs and watch_calls).
@@ -114,6 +119,9 @@ struct CallState {
     /// Last state emitted to the `call` card window so a late-mounting WebView always syncs cleanly.
     card_state: String,
     card_app: String,
+    /// Suppresses starting new call detection briefly after Seda itself finishes dictating or testing
+    /// the mic (prevents Bluetooth HFP audio profile switches from falsely triggering a call).
+    self_mic_until: Option<Instant>,
 }
 
 /// Pop-up sizes (logical px): listening/transcribing capsule, capsule with words, idle circle.
@@ -134,7 +142,11 @@ pub struct Core {
     settings_lock: Mutex<()>,
     store: Store,
     asr: RwLock<Option<asr::Asr>>,
+    asr_gen: AtomicU64,
     llm: Mutex<Option<llm::Llm>>,
+    llm_gen: AtomicU64,
+    /// Serialises `Llm::start` so rapid reloads/toggles never spawn competing 5.5 GB processes.
+    llm_load_lock: Mutex<()>,
     status: Mutex<Status>,
     rec: Mutex<Option<ActiveRec>>,
     recording: Arc<AtomicBool>,
@@ -144,12 +156,21 @@ pub struct Core {
     /// This dictation was started from the on-screen circle, so the circle stays put and a second click stops it.
     from_dot: AtomicBool,
     fix: Mutex<Option<FixSession>>,
+    fix_gen: AtomicU64,
     mic_test: Mutex<Option<audio::Recording>>,
+    mic_test_gen: AtomicU64,
     meeting: Mutex<Option<meeting::Meeting>>,
+    /// Monotonic generation per meeting ID so overlapping note writes/rebuilds never clobber a newer write.
+    note_gen: Mutex<std::collections::HashMap<i64, u64>>,
     call: Mutex<CallState>,
     /// Bumps on every meeting delete; the search index is compacted once the deletes stop.
     compact_gen: AtomicU64,
     downloading_setup: AtomicBool,
+    sync_auth: Mutex<Option<sync::auth::StoredAuth>>,
+    sync_status: Mutex<sync::SyncStatus>,
+    sync_lock: Mutex<()>,
+    sync_gen: AtomicU64,
+    sync_cancel: Arc<AtomicBool>,
 }
 
 type CoreState<'a> = State<'a, Arc<Core>>;
@@ -231,6 +252,7 @@ impl Core {
     }
 
     fn load_asr(self: &Arc<Self>) {
+        let epoch = self.asr_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let me = self.clone();
         std::thread::spawn(move || {
             let (path, lang) = {
@@ -239,6 +261,9 @@ impl Core {
             };
             {
                 let mut s = me.status.lock();
+                if me.asr_gen.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
                 s.asr = "loading".into();
                 s.asr_error = None;
                 s.asr_model = friendly_model_name(&path);
@@ -253,16 +278,26 @@ impl Core {
                 log::log(format!("speech model on GPU failed ({e:#}); trying CPU"));
                 asr::Asr::load(&path, false).and_then(&warm)
             });
+            if me.asr_gen.load(Ordering::SeqCst) != epoch {
+                // Superseded by a newer load while loading: drop this stale model cleanly.
+                return;
+            }
             match result {
                 Ok(a) => {
                     let gpu = a.gpu;
                     *me.asr.write() = Some(a);
                     let mut s = me.status.lock();
+                    if me.asr_gen.load(Ordering::SeqCst) != epoch {
+                        return;
+                    }
                     s.asr = "ready".into();
                     s.asr_gpu = Some(gpu);
                 }
                 Err(e) => {
                     let mut s = me.status.lock();
+                    if me.asr_gen.load(Ordering::SeqCst) != epoch {
+                        return;
+                    }
                     s.asr = "error".into();
                     s.asr_error = Some(e.to_string());
                 }
@@ -272,8 +307,13 @@ impl Core {
     }
 
     fn load_llm(self: &Arc<Self>) {
+        let epoch = self.llm_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let me = self.clone();
         std::thread::spawn(move || {
+            let _load_guard = me.llm_load_lock.lock();
+            if me.llm_gen.load(Ordering::SeqCst) != epoch {
+                return;
+            }
             *me.llm.lock() = None;
             let (enabled, server, model) = {
                 let s = me.settings.read();
@@ -281,6 +321,9 @@ impl Core {
             };
             {
                 let mut s = me.status.lock();
+                if me.llm_gen.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
                 s.llm = if enabled { "loading".into() } else { "off".into() };
                 s.llm_error = None;
                 s.llm_model = if enabled { friendly_model_name(&model) } else { String::new() };
@@ -291,10 +334,17 @@ impl Core {
             }
             match llm::Llm::start(&server, &model) {
                 Ok(l) => {
+                    if me.llm_gen.load(Ordering::SeqCst) != epoch {
+                        drop(l);
+                        return;
+                    }
                     *me.llm.lock() = Some(l);
                     me.status.lock().llm = "ready".into();
                 }
                 Err(e) => {
+                    if me.llm_gen.load(Ordering::SeqCst) != epoch {
+                        return;
+                    }
                     let mut s = me.status.lock();
                     s.llm = "error".into();
                     s.llm_error = Some(e.to_string());
@@ -330,7 +380,6 @@ impl Core {
         // status messages are fine, dictated text is logged as a length only.
         let note = if matches!(state, "error" | "empty" | "cancelled") { message.clone() } else { format!("{} chars", message.chars().count()) };
         log::log(format!("pill {state} {note}"));
-        let generation = self.pill_gen.fetch_add(1, Ordering::SeqCst) + 1;
         match state {
             "listening" => self.set_tray("rec"),
             "transcribing" | "polishing" => self.set_tray("busy"),
@@ -340,7 +389,12 @@ impl Core {
         // That capsule accepts one more click to stop and paste, because there is no key to release.
         let click_stop = state == "listening" && self.from_dot.load(Ordering::SeqCst);
         let payload = PillState { state, app: app.to_string(), message, shape: "pill", click_stop };
-        *self.pill_state.lock() = payload.clone();
+        let generation = {
+            let mut ps = self.pill_state.lock();
+            let g = self.pill_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            *ps = payload.clone();
+            g
+        };
         let _ = self.app.emit_to("pill", "pill", payload);
         self.present_pill_on_main(state, false, generation);
         let linger = match state {
@@ -365,13 +419,16 @@ impl Core {
     /// `generation` is the pill update this rest belongs to. A newer update (a click that
     /// already started dictation) wins, so a late rest cannot cover the listening capsule.
     fn rest_pill(&self, generation: u64) {
-        if self.pill_gen.load(Ordering::SeqCst) != generation {
-            return;
-        }
         let dot = self.settings.read().idle_dot;
         let state = if dot { "idle" } else { "hidden" };
         let payload = PillState { state, app: String::new(), message: String::new(), shape: "dot", click_stop: false };
-        *self.pill_state.lock() = payload.clone();
+        {
+            let mut ps = self.pill_state.lock();
+            if self.pill_gen.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            *ps = payload.clone();
+        }
         let _ = self.app.emit_to("pill", "pill", payload);
         if dot {
             self.present_pill_on_main("idle", true, generation);
@@ -573,9 +630,11 @@ impl Core {
                 self.from_dot.store(false, Ordering::SeqCst);
                 let taken = self.rec.lock().take(); // release the lock before pill() reads it again
                 if let Some(r) = taken {
+                    r.stop.store(true, Ordering::SeqCst);
                     self.recording.store(false, Ordering::SeqCst);
                     hotkey::set_recording(false);
                     let _ = r.rec.stop();
+                    self.call.lock().self_mic_until = Some(Instant::now() + Duration::from_secs(3));
                     self.pill("cancelled", "", "Cancelled");
                 }
             }
@@ -612,13 +671,23 @@ impl Core {
             Ok(rec) => {
                 let app_name = win::friendly_app_name(&exe, &title);
                 let live = Arc::new(Mutex::new(LiveText::default()));
+                let stop = Arc::new(AtomicBool::new(false));
                 let context = Arc::new(Mutex::new(String::new()));
-                *self.rec.lock() = Some(ActiveRec { rec, started: Instant::now(), exe, title, target, live: live.clone(), context: context.clone() });
+                *self.rec.lock() = Some(ActiveRec {
+                    rec,
+                    started: Instant::now(),
+                    exe,
+                    title,
+                    target,
+                    live: live.clone(),
+                    stop: stop.clone(),
+                    context: context.clone(),
+                });
                 self.recording.store(true, Ordering::SeqCst);
                 hotkey::set_recording(true);
                 self.pill("listening", &app_name, "");
-                self.spawn_level_meter();
-                self.spawn_live_transcriber(live);
+                self.spawn_level_meter(live.clone(), stop.clone());
+                self.spawn_live_transcriber(live, stop);
                 std::thread::spawn(move || {
                     let text = win::text_before_caret(500);
                     if !text.trim().is_empty() {
@@ -634,15 +703,19 @@ impl Core {
         }
     }
 
-    fn spawn_level_meter(self: &Arc<Self>) {
+    fn spawn_level_meter(self: &Arc<Self>, live: Arc<Mutex<LiveText>>, stop: Arc<AtomicBool>) {
         let me = self.clone();
         std::thread::spawn(move || {
             let mut ticks = 0u32;
-            while me.recording.load(Ordering::SeqCst) {
-                let payload = me.rec.lock().as_ref().map(|r| (r.rec.level(), r.started.elapsed().as_secs_f32()));
-                if let Some((level, secs)) = payload {
-                    let _ = me.app.emit_to("pill", "level", serde_json::json!({ "level": level, "secs": secs }));
-                }
+            while !stop.load(Ordering::SeqCst) && me.recording.load(Ordering::SeqCst) {
+                let payload = me
+                    .rec
+                    .lock()
+                    .as_ref()
+                    .filter(|r| Arc::ptr_eq(&r.live, &live))
+                    .map(|r| (r.rec.level(), r.started.elapsed().as_secs_f32()));
+                let Some((level, secs)) = payload else { break };
+                let _ = me.app.emit_to("pill", "level", serde_json::json!({ "level": level, "secs": secs }));
                 ticks = ticks.wrapping_add(1);
                 // Every ~1.5 s while recording, gently re-assert HWND_TOPMOST on the UI thread so a
                 // fullscreen app, taskbar, or call bar cannot silently bury the recording capsule.
@@ -667,18 +740,25 @@ impl Core {
 
     /// While you talk: whenever you pause, transcribe everything up to that pause in the
     /// background. When you stop, only the words after the last pause are left to do.
-    fn spawn_live_transcriber(self: &Arc<Self>, live: Arc<Mutex<LiveText>>) {
+    fn spawn_live_transcriber(self: &Arc<Self>, live: Arc<Mutex<LiveText>>, stop: Arc<AtomicBool>) {
         const MAX_DICTATION_SECS: u64 = 600; // 10-minute cap prevents a forgotten toggle shortcut from leaking RAM
         let me = self.clone();
         std::thread::spawn(move || {
-            let (language, save_audio, vocab) = {
+            // Drop `me.settings.read()` BEFORE calling `me.vocab()` (which also acquires
+            // `settings.read()`) — re-entrant read locks on write-preferring parking_lot::RwLock
+            // deadlock if any writer queues in between.
+            let (language, save_audio) = {
                 let s = me.settings.read();
-                (s.language.clone(), s.save_audio, me.vocab())
+                (s.language.clone(), s.save_audio)
             };
+            let vocab = me.vocab();
             let started = Instant::now();
             let mut last_checked_tail = 0usize;
-            while me.recording.load(Ordering::SeqCst) {
+            while !stop.load(Ordering::SeqCst) && me.recording.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(500));
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 if started.elapsed() >= Duration::from_secs(MAX_DICTATION_SECS) {
                     log::log("dictation reached 10-minute safety cap; finishing automatically");
                     let fin = me.clone();
@@ -688,9 +768,16 @@ impl Core {
                 // Held while transcribing, so finishing waits for a chunk that is in progress. Taken
                 // before the recorder, so audio moved out of it is always in `audio` when finishing reads it.
                 let mut l = live.lock();
-                // Only the new audio is moved out (the recorder's buffer is emptied), so this stays
-                // cheap however long you talk and never holds up the audio callback.
-                let Some(new) = me.rec.lock().as_ref().map(|r| r.rec.drain()) else { break };
+                // Verify this recorder is still OUR dictation session before draining PCM.
+                let Some(new) = me
+                    .rec
+                    .lock()
+                    .as_ref()
+                    .filter(|r| Arc::ptr_eq(&r.live, &live))
+                    .map(|r| r.rec.drain())
+                else {
+                    break;
+                };
                 let added = new.len();
                 l.audio.extend(new);
                 let tail_len = l.audio.len().saturating_sub(l.done);
@@ -722,7 +809,7 @@ impl Core {
                 last_checked_tail = 0;
                 if let Ok(res) = spoken {
                     log::log(format!("live chunk {:.1}s → {} ms (conf {:.2})", cut as f32 / audio::RATE as f32, took.as_millis(), res.conf));
-                    if !res.text.trim().is_empty() {
+                    if !res.text.trim().is_empty() && !stop.load(Ordering::SeqCst) {
                         l.min_conf = l.min_conf.min(res.conf);
                         l.parts.push(res.text);
                         let shown = l.parts.join(" ");
@@ -762,6 +849,7 @@ impl Core {
     fn finish(self: &Arc<Self>) {
         self.from_dot.store(false, Ordering::SeqCst);
         let Some(active) = self.rec.lock().take() else { return };
+        active.stop.store(true, Ordering::SeqCst);
         self.recording.store(false, Ordering::SeqCst);
         hotkey::set_recording(false);
         let app_name = win::friendly_app_name(&active.exe, &active.title);
@@ -773,8 +861,12 @@ impl Core {
         }
         let rest = match active.rec.stop() {
             Ok(s) => s,
-            Err(e) => return self.pill("error", "", format!("Microphone: {e}")),
+            Err(e) => {
+                self.call.lock().self_mic_until = Some(Instant::now() + Duration::from_secs(3));
+                return self.pill("error", "", format!("Microphone: {e}"));
+            }
         };
+        self.call.lock().self_mic_until = Some(Instant::now() + Duration::from_secs(3));
         // What the live transcriber already took from the recorder, then the rest.
         let (samples, dropped_secs, had_live_speech) = {
             let mut l = active.live.lock();
@@ -1048,24 +1140,36 @@ impl Core {
         let Some(text) = win::copy_selection() else {
             return self.pill("error", "", "Select some text first, then press the Fix shortcut");
         };
-        *self.fix.lock() = Some(FixSession { hwnd, original: text.clone() });
+        let session_epoch = self.fix_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.fix.lock() = Some(FixSession { hwnd, original: text.clone(), req: 0 });
         if let Some(w) = self.app.get_webview_window("fix") {
             let _ = w.center();
             let _ = w.show();
             let _ = w.set_focus();
         }
-        let _ = self.app.emit_to("fix", "fix-open", serde_json::json!({ "original": text }));
+        let _ = self.app.emit_to("fix", "fix-open", serde_json::json!({ "original": text, "gen": session_epoch }));
         self.fix_run("grammar".into());
     }
 
     fn fix_run(self: &Arc<Self>, mode: String) {
-        let Some(original) = self.fix.lock().as_ref().map(|f| f.original.clone()) else { return };
+        let (session_epoch, req, original) = {
+            let mut guard = self.fix.lock();
+            let Some(f) = guard.as_mut() else { return };
+            f.req += 1;
+            (self.fix_gen.load(Ordering::SeqCst), f.req, f.original.clone())
+        };
         let me = self.clone();
         std::thread::spawn(move || {
+            let still_current = || {
+                me.fix_gen.load(Ordering::SeqCst) == session_epoch
+                    && me.fix.lock().as_ref().is_some_and(|f| f.req == req)
+            };
             // Meeting notes can hold the AI for minutes: say so instead of hanging.
             let Some(mut guard) = me.llm.try_lock_for(Duration::from_secs(2)) else {
-                let payload = serde_json::json!({ "mode": mode, "error": AI_BUSY });
-                let _ = me.app.emit_to("fix", "fix-result", payload);
+                if still_current() {
+                    let payload = serde_json::json!({ "mode": mode, "gen": session_epoch, "error": AI_BUSY });
+                    let _ = me.app.emit_to("fix", "fix-result", payload);
+                }
                 return;
             };
             let result = match guard.as_mut() {
@@ -1076,24 +1180,41 @@ impl Core {
                     _ => "Writing AI isn't running. Check Settings → Advanced → Engine.".to_string(),
                 }),
             };
+            if !still_current() {
+                return;
+            }
             let payload = match result {
-                Ok(t) => serde_json::json!({ "mode": mode, "text": t }),
-                Err(e) => serde_json::json!({ "mode": mode, "error": e }),
+                Ok(t) => serde_json::json!({ "mode": mode, "gen": session_epoch, "text": t }),
+                Err(e) => serde_json::json!({ "mode": mode, "gen": session_epoch, "error": e }),
             };
             let _ = me.app.emit_to("fix", "fix-result", payload);
         });
     }
 
-    fn fix_close(&self, paste: Option<String>) {
+    fn fix_close(self: &Arc<Self>, paste: Option<String>) {
+        self.fix_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(w) = self.app.get_webview_window("fix") {
             let _ = w.hide();
         }
         if let Some(f) = self.fix.lock().take() {
-            win::focus(f.hwnd);
-            if let Some(text) = paste {
-                std::thread::sleep(Duration::from_millis(150));
-                let _ = win::paste(&text);
-            }
+            let me = self.clone();
+            // Run focus + delayed paste off the UI thread so the WebView event loop never blocks,
+            // and verify the target window actually regained focus before sending Ctrl+V.
+            std::thread::spawn(move || {
+                win::focus(f.hwnd);
+                if let Some(text) = paste {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if win::foreground() == f.hwnd {
+                        let remote = win::is_remote_desktop_hwnd(f.hwnd);
+                        if let Err(e) = win::paste_for(&text, remote) {
+                            me.pill("error", "", e.to_string());
+                        }
+                    } else {
+                        let _ = win::copy_private(&text);
+                        me.pill("error", "", "Target window changed — rewritten text copied to clipboard (press Ctrl+V).");
+                    }
+                }
+            });
         }
     }
 }
@@ -1143,8 +1264,12 @@ fn has_correction_cue(text: &str) -> bool {
         .collect();
     let padded = padded.split_whitespace().collect::<Vec<_>>().join(" ");
     let padded = format!(" {padded} ");
-    // Chinese and Japanese don't put spaces between words: plain substring match there.
-    CORRECTION_CUES.iter().any(|c| padded.contains(&format!(" {c} ")) || (!c.is_ascii() && !c.contains(' ') && text.contains(c) && !text.contains(' ')))
+    // Chinese and Japanese don't put spaces between words: plain substring match for CJK cues
+    // even when Whisper inserts spaces or English words in the same sentence.
+    let is_cjk = |ch: char| matches!(ch, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}');
+    CORRECTION_CUES
+        .iter()
+        .any(|c| padded.contains(&format!(" {c} ")) || (c.chars().any(is_cjk) && text.contains(c)))
 }
 
 /// Light touch without the AI: capitalize first letter (any cased Unicode script) and close with
@@ -1217,20 +1342,32 @@ fn apply_settings(core: &CoreState, mut settings: Settings) -> Result<(), String
             None => settings.onboarded = false, // setup downloads it, with this language preselected
         }
     }
-    let (reload_asr, reload_llm, idle_changed, call_detect_changed) = {
+    let (reload_asr, reload_llm, idle_changed, call_detect_changed, old_templates, sync_turned_on, sync_cfg_changed) = {
         let old = core.settings.read();
         (
             old.whisper_model != settings.whisper_model,
             old.llm_model != settings.llm_model || old.llm_server != settings.llm_server || old.cleanup != settings.cleanup,
             old.idle_dot != settings.idle_dot || old.pill_position != settings.pill_position,
             old.meeting_detect != settings.meeting_detect || old.meeting_apps != settings.meeting_apps,
+            if old.templates != settings.templates { Some(old.templates.clone()) } else { None },
+            !old.sync_enabled && settings.sync_enabled,
+            old.sync_enabled != settings.sync_enabled || old.sync_client_id != settings.sync_client_id,
         )
     };
+    if let Some(prev_tpls) = old_templates.as_ref() {
+        sync::track_template_changes(&core.store, prev_tpls, &settings.templates);
+    }
     settings.save().map_err(|e| e.to_string())?;
     hotkey::set_bindings(settings.dictate_binding.clone(), settings.fix_binding.clone());
     sync_autostart(&core.app, settings.autostart);
     *core.settings.write() = settings;
     let _ = core.app.emit("settings-changed", ());
+    if sync_cfg_changed {
+        core.emit_sync_status();
+    }
+    if old_templates.is_some() || sync_turned_on {
+        core.inner().schedule_sync();
+    }
     if call_detect_changed {
         // Switching "When a call starts" (e.g. Ask -> Record automatically, or -> Off) or
         // toggling call apps must take effect immediately even if a call is already active.
@@ -1242,6 +1379,7 @@ fn apply_settings(core: &CoreState, mut settings: Settings) -> Result<(), String
         if hide_card || core.settings.read().meeting_detect == "off" {
             core.call_card("hidden", "");
         }
+        detect::reset_tracking();
         let c = core.inner().clone();
         std::thread::spawn(move || watch_calls_once(&c));
     }
@@ -1280,13 +1418,13 @@ fn dot_click(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String
 #[tauri::command]
 fn dot_nudge(window: tauri::WebviewWindow, dx: f64, dy: f64) -> Result<(), String> {
     only(&window, "pill")?;
-    if dx == 0.0 && dy == 0.0 {
+    if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
         return Ok(());
     }
     let scale = window.scale_factor().unwrap_or(1.0);
     let pos = window.outer_position().map_err(|e| e.to_string())?;
-    let x = pos.x + (dx * scale).round() as i32;
-    let y = pos.y + (dy * scale).round() as i32;
+    let x = pos.x.saturating_add((dx * scale).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32);
+    let y = pos.y.saturating_add((dy * scale).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32);
     window.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())
 }
 
@@ -1335,10 +1473,19 @@ async fn update_install(app: AppHandle, window: tauri::WebviewWindow) -> Result<
     update::install(&app).await
 }
 
+fn system_exe(rel: &str) -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join(rel)
+}
+
 #[tauri::command]
-fn set_hotkeys_paused(paused: bool) {
+fn set_hotkeys_paused(window: tauri::WebviewWindow, paused: bool) -> Result<(), String> {
+    only(&window, "main")?;
     log::log(format!("hotkeys paused: {paused}"));
     hotkey::set_paused(paused);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1347,9 +1494,11 @@ fn get_status(core: CoreState) -> Status {
 }
 
 #[tauri::command]
-fn reload_models(core: CoreState) {
+fn reload_models(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "main")?;
     core.load_asr();
     core.load_llm();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1361,7 +1510,11 @@ fn history(core: CoreState, window: tauri::WebviewWindow, limit: i64) -> Result<
 #[tauri::command]
 fn correct_history(core: CoreState, window: tauri::WebviewWindow, id: i64, text: String) -> Result<Vec<(String, String)>, String> {
     only(&window, "main")?;
-    Ok(core.store.correct(id, &text))
+    let learned = core.store.correct(id, &text);
+    if !learned.is_empty() {
+        core.inner().schedule_sync();
+    }
+    Ok(learned)
 }
 
 #[tauri::command]
@@ -1372,48 +1525,63 @@ fn delete_history(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Res
 }
 
 #[tauri::command]
-fn vocab_list(core: CoreState) -> Vec<String> {
-    core.store.vocab()
+fn vocab_list(core: CoreState, window: tauri::WebviewWindow) -> Result<Vec<String>, String> {
+    only(&window, "main")?;
+    Ok(core.store.vocab())
 }
 
 #[tauri::command]
-fn vocab_add(core: CoreState, term: String) {
+fn vocab_add(core: CoreState, window: tauri::WebviewWindow, term: String) -> Result<(), String> {
+    only(&window, "main")?;
     if !term.trim().is_empty() {
         core.store.add_vocab(&term);
+        core.inner().schedule_sync();
     }
+    Ok(())
 }
 
 #[tauri::command]
-fn vocab_remove(core: CoreState, term: String) {
+fn vocab_remove(core: CoreState, window: tauri::WebviewWindow, term: String) -> Result<(), String> {
+    only(&window, "main")?;
     core.store.remove_vocab(&term);
+    core.inner().schedule_sync();
+    Ok(())
 }
 
 #[tauri::command]
-fn fixes_list(core: CoreState) -> Vec<store::Fix> {
-    core.store.fixes()
+fn fixes_list(core: CoreState, window: tauri::WebviewWindow) -> Result<Vec<store::Fix>, String> {
+    only(&window, "main")?;
+    Ok(core.store.fixes())
 }
 
 #[tauri::command]
-fn fix_add(core: CoreState, wrong: String, right: String) {
+fn fix_add(core: CoreState, window: tauri::WebviewWindow, wrong: String, right: String) -> Result<(), String> {
+    only(&window, "main")?;
     if !wrong.trim().is_empty() {
         core.store.add_fix(&wrong, &right);
+        core.inner().schedule_sync();
     }
+    Ok(())
 }
 
 #[tauri::command]
-fn fix_remove(core: CoreState, wrong: String) {
+fn fix_remove(core: CoreState, window: tauri::WebviewWindow, wrong: String) -> Result<(), String> {
+    only(&window, "main")?;
     core.store.remove_fix(&wrong);
+    core.inner().schedule_sync();
+    Ok(())
 }
 
 #[tauri::command]
-fn training_stats(core: CoreState) -> store::TrainingStats {
-    core.store.training_stats()
+fn training_stats(core: CoreState, window: tauri::WebviewWindow) -> Result<store::TrainingStats, String> {
+    only(&window, "main")?;
+    Ok(core.store.training_stats())
 }
 
 #[tauri::command]
 fn open_data_folder(window: tauri::WebviewWindow) -> Result<(), String> {
     only(&window, "main")?;
-    let _ = std::process::Command::new("explorer").arg(settings::data_dir()).spawn();
+    let _ = std::process::Command::new(system_exe("explorer.exe")).arg(settings::data_dir()).spawn();
     Ok(())
 }
 
@@ -1462,12 +1630,15 @@ fn fix_accept(core: CoreState, window: tauri::WebviewWindow, text: String) {
     if only(&window, "fix").is_err() {
         return;
     }
-    core.fix_close(Some(text));
+    core.inner().fix_close(Some(text));
 }
 
 #[tauri::command]
-fn fix_cancel(core: CoreState) {
-    core.fix_close(None);
+fn fix_cancel(core: CoreState, window: tauri::WebviewWindow) {
+    if only(&window, "fix").is_err() {
+        return;
+    }
+    core.inner().fix_close(None);
 }
 
 /// Current pill state so the pill WebView syncs immediately after cold boot or reload.
@@ -1487,12 +1658,15 @@ fn autostart_blocked() -> bool {
 
 /// Opens Windows Settings → Apps → Startup so Microsoft Store or Windows users can manage startup directly.
 #[tauri::command]
-fn open_startup_settings() {
-    let _ = std::process::Command::new("explorer").arg("ms-settings:startupapps").spawn();
+fn open_startup_settings(window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "main")?;
+    let _ = std::process::Command::new(system_exe("explorer.exe")).arg("ms-settings:startupapps").spawn();
+    Ok(())
 }
 
 /// Live Microsoft Store StartupTask state ("enabled" | "disabled" | "disabled_by_user" | "unavailable").
-#[tauri::command]
+/// Async: WinRT `IAsyncOperation::get()` blocks via WaitForSingleObject and must not run on the STA UI thread.
+#[tauri::command(async)]
 fn startup_state() -> String {
     if !update::is_store_managed() {
         return "unavailable".into();
@@ -1501,7 +1675,8 @@ fn startup_state() -> String {
 }
 
 /// Toggle the Microsoft Store StartupTask ("SedaStartup") directly in-app via WinRT.
-#[tauri::command]
+/// Async so WinRT `.get()` never deadlocks the WebView2 STA thread.
+#[tauri::command(async)]
 fn set_store_startup(window: tauri::WebviewWindow, enable: bool) -> Result<String, String> {
     only(&window, "main")?;
     if !update::is_store_managed() {
@@ -1552,14 +1727,14 @@ struct SetupInfo {
 }
 
 #[tauri::command]
-async fn setup_info(language: String) -> SetupInfo {
+async fn setup_info(language: String) -> Result<SetupInfo, String> {
     tauri::async_runtime::spawn_blocking(move || SetupInfo {
         hardware: setup::hardware(),
         packs: ["full", "light", "speech"].into_iter().map(|p| (p, setup::status(p, &language))).collect(),
         models_dir: setup::models_dir().to_string_lossy().into_owned(),
     })
     .await
-    .expect("setup info")
+    .map_err(|e| format!("Could not check hardware: {e}"))
 }
 
 /// Download what's missing for `pack`, then point Seda at the models and (re)start them.
@@ -1612,14 +1787,17 @@ fn setup_download(core: CoreState, window: tauri::WebviewWindow, pack: String) -
 }
 
 #[tauri::command]
-fn setup_cancel() {
+fn setup_cancel(window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "main")?;
     setup::CANCEL.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 /// Microphone check during setup: emits "mic-level" while running.
 #[tauri::command]
 fn mic_test_start(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
     only(&window, "main")?;
+    let epoch = core.mic_test_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(prev) = core.mic_test.lock().take() {
         let _ = prev.stop();
     }
@@ -1628,6 +1806,9 @@ fn mic_test_start(core: CoreState, window: tauri::WebviewWindow) -> Result<(), S
     *core.mic_test.lock() = Some(rec);
     let core = core.inner().clone();
     std::thread::spawn(move || loop {
+        if core.mic_test_gen.load(Ordering::SeqCst) != epoch {
+            break;
+        }
         let level = match core.mic_test.lock().as_ref() {
             Some(r) => r.level(),
             None => break,
@@ -1661,15 +1842,55 @@ fn list_mics() -> Vec<String> {
 
 /// Windows' microphone privacy page ("Let desktop apps access your microphone").
 #[tauri::command]
-fn open_mic_privacy() {
-    let _ = std::process::Command::new("explorer").arg("ms-settings:privacy-microphone").spawn();
+fn open_mic_privacy(window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "main")?;
+    let _ = std::process::Command::new(system_exe("explorer.exe")).arg("ms-settings:privacy-microphone").spawn();
+    Ok(())
 }
 
 #[tauri::command]
-fn mic_test_stop(core: CoreState) {
+fn mic_test_stop(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "main")?;
+    core.mic_test_gen.fetch_add(1, Ordering::SeqCst);
     if let Some(r) = core.mic_test.lock().take() {
         let _ = r.stop();
+        core.call.lock().self_mic_until = Some(Instant::now() + Duration::from_secs(3));
     }
+    Ok(())
+}
+
+/// Case-insensitive redaction of the Windows profile path in both normal (`C:\Users\<name>`) and
+/// Windows ConsentStore registry (`c:#users#<name>`) formats so diagnostics never leak usernames.
+fn redact_home_paths(report: &str, home: &str) -> String {
+    fn replace_ci(input: &str, needle: &str, repl: &str) -> String {
+        if needle.is_empty() {
+            return input.to_string();
+        }
+        let hay_chars: Vec<char> = input.chars().collect();
+        let hay_low: Vec<char> = hay_chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+        let ndl: Vec<char> = needle.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < hay_chars.len() {
+            if i + ndl.len() <= hay_low.len() && hay_low[i..i + ndl.len()] == ndl[..] {
+                out.push_str(repl);
+                i += ndl.len();
+            } else {
+                out.push(hay_chars[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+    let trimmed = home.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return report.to_string();
+    }
+    let hash_form = trimmed.replace('\\', "#");
+    let slash_form = trimmed.replace('\\', "/");
+    let out = replace_ci(report, trimmed, "~");
+    let out = replace_ci(&out, &hash_form, "~");
+    replace_ci(&out, &slash_form, "~")
 }
 
 /// Everything needed to debug a problem on someone else's PC, as text to paste.
@@ -1703,9 +1924,9 @@ fn diagnostics(core: CoreState, window: tauri::WebviewWindow) -> Result<String, 
         detect::report(),
         tail.join("\n")
     );
-    // Shared with whoever helps: hide the Windows user name in paths (C:\Users\<name>\… → ~\…).
+    // Shared with whoever helps: hide the Windows user name in paths (C:\Users\<name>\… and c:#users#<name>#… → ~).
     Ok(match dirs::home_dir() {
-        Some(home) => report.replace(&home.display().to_string(), "~"),
+        Some(home) => redact_home_paths(&report, &home.display().to_string()),
         None => report,
     })
 }
@@ -1751,17 +1972,19 @@ fn start_meeting_with(core: &Arc<Core>, resume: Option<meeting::Resume>) -> Resu
 /// Stops the meeting, saves the transcript and starts writing the notes in the background.
 /// Async: finishing the last transcription takes a few seconds and must not freeze the window.
 #[tauri::command(async)]
-fn meeting_stop(core: CoreState) -> Option<i64> {
-    stop_meeting(core.inner())
+fn meeting_stop(core: CoreState, window: tauri::WebviewWindow) -> Result<Option<i64>, String> {
+    only(&window, "main")?;
+    Ok(stop_meeting(core.inner()))
 }
 
 fn stop_meeting(core: &Arc<Core>) -> Option<i64> {
     let m = core.meeting.lock().take()?;
     {
         // Stopped while the call goes on: don't offer to record that same call again.
+        let enabled = core.settings.read().meeting_apps.clone();
         let mut c = core.call.lock();
         c.linked = None;
-        c.dismissed = detect::active().iter().map(|a| a.id).collect();
+        c.dismissed = detect::active(&enabled).iter().map(|a| a.id).collect();
     }
     let (secs, id) = (m.offset as f64 + m.started.elapsed().as_secs_f64(), m.id);
     let appt = m.appointment.lock().clone();
@@ -1857,10 +2080,25 @@ fn watch_calls_once(core: &Arc<Core>) {
         let s = core.settings.read();
         (s.meeting_detect.clone(), s.meeting_apps.clone())
     };
-    let active: Vec<&detect::CallApp> =
-        if mode == "off" { Vec::new() } else { detect::active().into_iter().filter(|a| enabled.iter().any(|e| e == a.id)).collect() };
-    let is_active = |id: &str| active.iter().any(|a| a.id == id);
     let running = core.meeting.lock().is_some();
+    // Never trigger a new meeting while Seda itself is dictating, testing the mic, or within the
+    // 3 s cooldown after releasing the mic (avoids Bluetooth HFP switch blips).
+    if !running {
+        let self_mic_busy = core.recording.load(Ordering::SeqCst)
+            || core.mic_test.lock().is_some()
+            || core.call.lock().self_mic_until.is_some_and(|until| Instant::now() < until);
+        if self_mic_busy {
+            detect::reset_tracking();
+            return;
+        }
+    }
+    let active: Vec<&detect::CallApp> = if mode == "off" {
+        detect::reset_tracking();
+        Vec::new()
+    } else {
+        detect::active(&enabled)
+    };
+    let is_active = |id: &str| active.iter().any(|a| a.id == id);
     let mut c = core.call.lock();
     c.dismissed.retain(|d| is_active(d));
     // Devices are opening and the card already changed. Leave it alone.
@@ -1950,6 +2188,9 @@ fn call_start(core: CoreState, window: tauri::WebviewWindow) -> Result<(), Strin
 fn call_start_now(core: &Arc<Core>) -> Result<(), String> {
     let app = {
         let mut c = core.call.lock();
+        if c.starting {
+            return Ok(());
+        }
         let app = c.asking.take();
         c.linked = app;
         c.gone_since = None;
@@ -1974,26 +2215,32 @@ fn call_start_now(core: &Arc<Core>) -> Result<(), String> {
 
 /// "Not now" (or the card timed out).
 #[tauri::command]
-fn call_dismiss(core: CoreState) {
+fn call_dismiss(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "call")?;
     let mut c = core.call.lock();
     if let Some(a) = c.asking.take() {
         c.dismissed.push(a);
     }
     drop(c);
     core.call_card("hidden", "");
+    Ok(())
 }
 
 #[tauri::command]
-fn call_hide(core: CoreState) {
+fn call_hide(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "call")?;
     core.call_card("hidden", "");
+    Ok(())
 }
 
 /// "Open notes" on the card: show the main window on Meetings.
 #[tauri::command]
-fn call_open(core: CoreState) {
+fn call_open(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "call")?;
     core.call_card("hidden", "");
     show_main(&core.app);
     let _ = core.app.emit_to("main", "navigate", "meetings");
+    Ok(())
 }
 
 #[tauri::command]
@@ -2048,6 +2295,10 @@ fn recover_meetings(core: &Arc<Core>) {
         std::thread::sleep(Duration::from_secs(1));
     }
     for id in found {
+        // Re-verify the user didn't resume or start recording this meeting while we waited for LLM load.
+        if core.meeting.lock().as_ref().is_some_and(|m| m.id == id) || core.store.is_live(id) {
+            continue;
+        }
         let Some(m) = core.store.meeting(id) else { continue };
         // If notes were already written or skipped while we waited for the AI to load, leave them alone.
         if !m.title.trim().is_empty() || !m.notes.trim().is_empty() {
@@ -2075,14 +2326,33 @@ fn saved_parts(json: &str) -> (Vec<String>, f32) {
     (parts, until)
 }
 
+/// Claim a fresh per-meeting note-writing generation; returns the claimed token.
+fn bump_note_gen(core: &Core, id: i64) -> u64 {
+    let mut map = core.note_gen.lock();
+    let entry = map.entry(id).or_insert(0);
+    *entry += 1;
+    *entry
+}
+
+fn is_current_note_gen(core: &Core, id: i64, epoch: u64) -> bool {
+    core.note_gen.lock().get(&id).copied() == Some(epoch)
+}
+
 /// live: the part notes written during the meeting (None when rewriting later). False when the
 /// notes could not be written (the row then says so).
-fn write_meeting_notes(core: &Core, id: i64, live: Option<meeting::LiveNotes>) -> bool {
+fn write_meeting_notes(core: &Arc<Core>, id: i64, live: Option<meeting::LiveNotes>) -> bool {
+    let epoch = bump_note_gen(core, id);
+    write_meeting_notes_gen(core, id, live, epoch)
+}
+
+fn write_meeting_notes_gen(core: &Arc<Core>, id: i64, live: Option<meeting::LiveNotes>, epoch: u64) -> bool {
     let Some(m) = core.store.meeting(id) else { return false };
     let segs: Vec<meeting::Segment> = serde_json::from_str(&m.transcript).unwrap_or_default();
     if segs.is_empty() && m.my_notes.trim().is_empty() {
-        core.store.set_meeting_notes(id, "Empty meeting", "Nothing was said.");
-        let _ = core.app.emit("meetings-changed", ());
+        if is_current_note_gen(core, id, epoch) {
+            core.store.set_meeting_notes(id, "Empty meeting", "Nothing was said.");
+            let _ = core.app.emit("meetings-changed", ());
+        }
         return true;
     }
     let t = Instant::now();
@@ -2090,6 +2360,10 @@ fn write_meeting_notes(core: &Core, id: i64, live: Option<meeting::LiveNotes>) -
     // A recovered or rewritten meeting keeps the template chosen for it (a removed one reads as Auto).
     let template = templates::resolve(&core.settings.read().templates, &m.template);
     let notes = meeting::write_notes(core, &segs, live, &m.my_notes, &m.cal, &others, &template);
+    if !is_current_note_gen(core, id, epoch) || core.meeting.lock().as_ref().is_some_and(|r| r.id == id) {
+        log::log(format!("meeting {id}: discarding superseded note generation"));
+        return false;
+    }
     let written = notes.is_ok();
     let (title, notes) = match notes {
         Ok((n, parts, until)) => {
@@ -2112,8 +2386,11 @@ fn write_meeting_notes(core: &Core, id: i64, live: Option<meeting::LiveNotes>) -
         Err(e) => ("Meeting".to_string(), format!("Couldn't write notes: {e}. The transcript is saved — open ⋯ and choose “Rewrite from transcript”.")),
     };
     log::log(format!("meeting notes written in {:.1}s", t.elapsed().as_secs_f32()));
-    core.store.set_meeting_notes(id, &title, &notes);
-    let _ = core.app.emit("meetings-changed", ());
+    if is_current_note_gen(core, id, epoch) {
+        core.store.set_meeting_notes(id, &title, &notes);
+        let _ = core.app.emit("meetings-changed", ());
+        core.schedule_sync();
+    }
     written
 }
 
@@ -2135,8 +2412,9 @@ struct MeetingStatus {
 }
 
 #[tauri::command]
-fn meeting_status(core: CoreState) -> MeetingStatus {
-    match core.meeting.lock().as_ref() {
+fn meeting_status(core: CoreState, window: tauri::WebviewWindow) -> Result<MeetingStatus, String> {
+    only(&window, "main")?;
+    Ok(match core.meeting.lock().as_ref() {
         Some(m) => {
             let appt = m.appointment.lock().clone();
             MeetingStatus {
@@ -2152,29 +2430,36 @@ fn meeting_status(core: CoreState) -> MeetingStatus {
             }
         }
         None => MeetingStatus { running: false, id: 0, template: String::new(), secs: 0.0, resuming: String::new(), title: String::new(), people: String::new(), segments: Vec::new(), my_notes: String::new() },
-    }
+    })
 }
 
 /// The notepad during a meeting, sent as you type (debounced by the window).
 #[tauri::command]
-fn meeting_set_my_notes(core: CoreState, text: String) {
+fn meeting_set_my_notes(core: CoreState, window: tauri::WebviewWindow, text: String) -> Result<(), String> {
+    only(&window, "main")?;
     if let Some(m) = core.meeting.lock().as_ref() {
         *m.my_notes.lock() = text;
     }
+    Ok(())
 }
 
 /// "My notes" edited after the meeting (then "Rebuild notes" rewrites the notes around them).
 #[tauri::command]
-fn meeting_update_my_notes(core: CoreState, id: i64, text: String) {
+fn meeting_update_my_notes(core: CoreState, window: tauri::WebviewWindow, id: i64, text: String) -> Result<(), String> {
+    only(&window, "main")?;
     core.store.update_my_notes(id, &text);
     // The notes page marks your lines from these.
     let _ = core.app.emit("meetings-changed", ());
+    core.inner().schedule_sync();
+    Ok(())
 }
 
 /// Notes edited by hand. Also learns high-confidence proper-noun/jargon spelling fixes automatically.
 #[tauri::command]
 fn meeting_save_notes(core: CoreState, window: tauri::WebviewWindow, id: i64, title: String, notes: String) -> Result<(), String> {
     only(&window, "main")?;
+    // Invalidate any stale in-flight auto-note writer so manual edits / "Stop & keep transcript" win.
+    bump_note_gen(&core, id);
     let prev_notes = core.store.meeting(id).map(|m| m.notes).unwrap_or_default();
     let trimmed_notes = notes.trim();
     core.store.set_meeting_notes(id, title.trim(), trimmed_notes);
@@ -2183,6 +2468,7 @@ fn meeting_save_notes(core: CoreState, window: tauri::WebviewWindow, id: i64, ti
         log::log(format!("learned {} spelling fix(es) from meeting notes edit", learned.len()));
     }
     let _ = core.app.emit("meetings-changed", ());
+    core.inner().schedule_sync();
     Ok(())
 }
 
@@ -2245,6 +2531,7 @@ fn meeting_ask_inner(core: &Arc<Core>, id: i64, question: String) -> Result<Vec<
     chat.push(ChatTurn { role: "ai".into(), text: answer, edited, sources: Vec::new() });
     core.store.set_meeting_chat(id, &serde_json::to_string(&chat).unwrap_or_default());
     let _ = core.app.emit("meetings-changed", ());
+    core.schedule_sync();
     Ok(chat)
 }
 
@@ -2263,8 +2550,11 @@ fn split_notes_reply(reply: &str, nonce: &str) -> (String, Option<String>) {
 }
 
 #[tauri::command]
-fn meeting_clear_chat(core: CoreState, id: i64) {
+fn meeting_clear_chat(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Result<(), String> {
+    only(&window, "main")?;
     core.store.set_meeting_chat(id, "[]");
+    core.inner().schedule_sync();
+    Ok(())
 }
 
 // ---------- ask across meetings ----------
@@ -2275,13 +2565,16 @@ fn ask_thread(core: &Core) -> Vec<ChatTurn> {
 }
 
 #[tauri::command]
-fn meetings_ask_log(core: CoreState) -> Vec<ChatTurn> {
-    ask_thread(&core)
+fn meetings_ask_log(core: CoreState, window: tauri::WebviewWindow) -> Result<Vec<ChatTurn>, String> {
+    only(&window, "main")?;
+    Ok(ask_thread(&core))
 }
 
 #[tauri::command]
-fn meetings_ask_clear(core: CoreState) {
+fn meetings_ask_clear(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "main")?;
     core.store.kv_set("ask_all", "[]");
+    Ok(())
 }
 
 /// Ask about several meetings: `ids` (the ticked or shown ones), or every finished meeting.
@@ -2488,21 +2781,25 @@ fn meeting_get(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Result
 #[tauri::command]
 fn meeting_delete(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Result<(), String> {
     only(&window, "main")?;
+    bump_note_gen(&core, id);
     if let Some(m) = core.store.meeting(id) {
-        // The audio files are named after the start time.
-        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&m.ts) {
-            let name = t.format("%Y%m%d-%H%M%S").to_string();
-            let dir = settings::data_dir().join("meetings");
-            // "-you.wav", "-them.wav", "-them0.wav", …
-            if let Ok(files) = std::fs::read_dir(&dir) {
-                for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&name)) {
-                    let _ = std::fs::remove_file(f.path());
+        // Delete audio files only when no sibling meeting (from `meeting_split`) still shares `m.ts`.
+        if core.store.sibling_count_for_ts(&m.ts, id) == 0 {
+            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&m.ts) {
+                let name = t.format("%Y%m%d-%H%M%S").to_string();
+                let dir = settings::data_dir().join("meetings");
+                // "-you.wav", "-them.wav", "-them0.wav", …
+                if let Ok(files) = std::fs::read_dir(&dir) {
+                    for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&name)) {
+                        let _ = std::fs::remove_file(f.path());
+                    }
                 }
             }
         }
     }
     core.store.delete_meeting(id);
     let _ = core.app.emit("meetings-changed", ());
+    core.inner().schedule_sync();
     // The deleted words stay in the search index until it is compacted. A bulk delete compacts once.
     let n = core.compact_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let c = core.inner().clone();
@@ -2516,11 +2813,19 @@ fn meeting_delete(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Res
 }
 
 #[tauri::command]
-fn meeting_renotes(core: CoreState, id: i64) {
+fn meeting_renotes(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Result<(), String> {
+    only(&window, "main")?;
+    if core.meeting.lock().as_ref().is_some_and(|r| r.id == id) || core.store.is_live(id) {
+        return Err("Stop the recording first before rewriting notes.".into());
+    }
+    let epoch = bump_note_gen(&core, id);
     core.store.set_meeting_notes(id, "", "");
     let _ = core.app.emit("meetings-changed", ());
     let c = core.inner().clone();
-    std::thread::spawn(move || write_meeting_notes(&c, id, None));
+    std::thread::spawn(move || {
+        write_meeting_notes_gen(&c, id, None, epoch);
+    });
+    Ok(())
 }
 
 fn seg_duration(segs: &[meeting::Segment]) -> f64 {
@@ -2557,30 +2862,18 @@ async fn meeting_split(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow,
         if groups.len() < 2 {
             return Err("Seda only found one conversation in this recording.".into());
         }
-        let mut ids = Vec::with_capacity(groups.len());
-        for (idx, (hint_title, gsegs)) in groups.into_iter().enumerate() {
-            let secs = seg_duration(&gsegs);
-            let transcript = serde_json::to_string(&gsegs).unwrap_or_else(|_| "[]".into());
-            let target_id = if idx == 0 {
-                core.store.update_meeting_recording(id, secs, &transcript, &m.my_notes);
-                core.store.set_meeting_parts(id, "");
-                core.store.set_meeting_notes(id, "", "");
-                id
-            } else {
-                let new_id = core.store.begin_meeting(&m.ts);
-                core.store.set_meeting_live(new_id, false);
-                core.store.update_meeting_recording(new_id, secs, &transcript, "");
-                if !m.template.is_empty() {
-                    core.store.set_meeting_template(new_id, &m.template);
-                }
-                if !hint_title.is_empty() {
-                    // Use `title` (not `cal`, which represents Outlook calendar subject) as placeholder while notes generate.
-                    core.store.set_meeting_notes(new_id, &hint_title, "");
-                }
-                new_id
-            };
-            ids.push(target_id);
-        }
+        let prepared: Vec<(String, f64, String)> = groups
+            .into_iter()
+            .map(|(hint_title, gsegs)| {
+                let secs = seg_duration(&gsegs);
+                let transcript = serde_json::to_string(&gsegs).unwrap_or_else(|_| "[]".into());
+                (hint_title, secs, transcript)
+            })
+            .collect();
+        let ids = core
+            .store
+            .split_meeting_atomic(id, &m.ts, &m.my_notes, &m.template, &prepared)
+            .map_err(|e| format!("Could not save split meetings: {e}"))?;
         log::log(format!("meeting {id}: split into {} conversations ({:?})", ids.len(), ids));
         let _ = core.app.emit("meetings-changed", ());
         let c = core.clone();
@@ -2701,7 +2994,8 @@ fn meeting_templates(core: CoreState) -> Vec<templates::TemplateInfo> {
 /// Choose a meeting's template. A finished meeting's notes are rewritten with it at once (a long
 /// one reuses its part notes, so only the merge runs again); a live one uses it at Stop.
 #[tauri::command]
-fn meeting_set_template(core: CoreState, id: i64, template: String) -> Result<(), String> {
+fn meeting_set_template(core: CoreState, window: tauri::WebviewWindow, id: i64, template: String) -> Result<(), String> {
+    only(&window, "main")?;
     set_template(core.inner(), id, &template)
 }
 
@@ -2731,7 +3025,8 @@ fn set_template(core: &Arc<Core>, id: i64, template: &str) -> Result<(), String>
 /// Write the notes again from the saved part notes ("Rebuild notes around these"): the parts do
 /// not depend on the notepad or the template, so a long meeting only needs the merge again.
 #[tauri::command]
-fn meeting_rebuild(core: CoreState, id: i64) -> Result<(), String> {
+fn meeting_rebuild(core: CoreState, window: tauri::WebviewWindow, id: i64) -> Result<(), String> {
+    only(&window, "main")?;
     if core.meeting.lock().as_ref().is_some_and(|r| r.id == id) {
         return Ok(());
     }
@@ -2746,12 +3041,19 @@ fn meeting_rebuild(core: CoreState, id: i64) -> Result<(), String> {
 /// a template pick must never cost hand-edited notes.
 fn rebuild_notes(core: &Arc<Core>, id: i64) {
     let Some(m) = core.store.meeting(id) else { return };
+    // Don't clobber an already in-progress rebuild with an empty rollback snapshot.
+    if m.title.trim().is_empty() && m.notes.trim().is_empty() {
+        return;
+    }
+    let epoch = bump_note_gen(core, id);
     core.store.set_meeting_notes(id, "", "");
     let _ = core.app.emit("meetings-changed", ());
     let (parts, until) = saved_parts(&m.parts);
     let c = core.clone();
     std::thread::spawn(move || {
-        if !write_meeting_notes(&c, id, Some(meeting::LiveNotes::from_saved(parts, until))) {
+        if !write_meeting_notes_gen(&c, id, Some(meeting::LiveNotes::from_saved(parts, until)), epoch)
+            && is_current_note_gen(&c, id, epoch)
+        {
             c.store.set_meeting_notes(id, &m.title, &m.notes);
             let _ = c.app.emit("meetings-changed", ());
         }
@@ -2774,8 +3076,9 @@ const SNIPPET_HITS: usize = 30;
 
 /// Meetings that match what was typed in the list's search box, best first.
 #[tauri::command(async)]
-fn meetings_search(core: CoreState, query: String) -> Vec<SearchHit> {
-    search_hits(&core, &query)
+fn meetings_search(core: CoreState, window: tauri::WebviewWindow, query: String) -> Result<Vec<SearchHit>, String> {
+    only(&window, "main")?;
+    Ok(search_hits(&core, &query))
 }
 
 fn search_hits(core: &Core, query: &str) -> Vec<SearchHit> {
@@ -2825,7 +3128,8 @@ fn hit_snippet(m: &store::Meeting, terms: &[String]) -> (&'static str, [String; 
 }
 
 #[tauri::command]
-fn finish_onboarding(core: CoreState) {
+fn finish_onboarding(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "main")?;
     {
         let _guard = core.settings_lock.lock();
         let mut s = core.settings.write();
@@ -2833,6 +3137,7 @@ fn finish_onboarding(core: CoreState) {
         let _ = s.save();
     }
     let _ = core.app.emit("settings-changed", ());
+    Ok(())
 }
 
 /// Open seda.log in Notepad (the folder also holds llama.log, the writing AI engine's own log).
@@ -2848,7 +3153,458 @@ fn open_log_file() {
     if !path.exists() {
         log::log("log opened");
     }
-    let _ = std::process::Command::new("notepad").arg(path).spawn();
+    let _ = std::process::Command::new(system_exe(r"System32\notepad.exe")).arg(path).spawn();
+}
+
+/// Shared non-blocking shutdown hook used by both Tray Quit and the NSIS self-updater before exit.
+pub(crate) fn graceful_shutdown_for_exit(app: &AppHandle) {
+    // Terminate llama-server via its atomic PID without blocking the UI thread on `c.llm.lock()`.
+    llm::kill_running_server();
+    if let Some(c) = app.try_state::<Arc<Core>>() {
+        // Flush an active meeting immediately (including prior segments if resumed!) so nothing is lost.
+        if let Some(m) = c.meeting.try_lock().and_then(|mut g| g.take()) {
+            let id = m.id;
+            let resumed = m.resumed;
+            let (segs, notepad, secs, has_new) = m.snapshot_for_quit();
+            let transcript = serde_json::to_string(&segs).unwrap_or_default();
+            c.store.update_meeting_recording(id, secs, &transcript, &notepad);
+            if resumed && has_new {
+                // Clear pre-resume title/notes so startup recovery re-summarizes the resumed speech too.
+                c.store.set_meeting_notes(id, "", "");
+            }
+            c.store.set_meeting_live(id, false);
+        }
+    }
+}
+
+// ---------- cross-device OneDrive sync ----------
+
+impl Core {
+    fn sync_status_snapshot(&self) -> sync::SyncStatus {
+        let s = self.settings.read();
+        let mut st = self.sync_status.lock().clone();
+        st.enabled = s.sync_enabled;
+        st.has_builtin_client_id = sync::BUILTIN_CLIENT_ID.is_some_and(|v| !v.trim().is_empty());
+        st.client_id_configured = sync::effective_client_id(&s.sync_client_id).is_some();
+        st
+    }
+
+    fn emit_sync_status(&self) {
+        let st = self.sync_status_snapshot();
+        let _ = self.app.emit("sync-status", st);
+    }
+
+    fn build_onedrive_transport(self: &Arc<Self>) -> Result<sync::transport::OneDriveTransport, String> {
+        let core = self.clone();
+        let provider: sync::transport::TokenProvider = Arc::new(move |force_refresh| {
+            let mut auth = core
+                .sync_auth
+                .lock()
+                .clone()
+                .ok_or(sync::transport::TransportError::Unauthorized)?;
+            let now = store::now_utc_ms();
+            if !force_refresh && !auth.access_token.is_empty() && now + 120_000 < auth.expires_at_ms {
+                return Ok(auth.access_token.clone());
+            }
+            if auth.refresh_token.is_empty() {
+                return Err(sync::transport::TransportError::Unauthorized);
+            }
+            let cid = sync::effective_client_id(&core.settings.read().sync_client_id)
+                .unwrap_or_else(|| auth.client_id.clone());
+            let tok = sync::transport::refresh_access_token(&cid, &auth.refresh_token)?;
+            auth.access_token = tok.access_token.clone();
+            if let Some(rt) = tok.refresh_token.filter(|s| !s.is_empty()) {
+                auth.refresh_token = rt;
+            }
+            auth.expires_at_ms = store::now_utc_ms() + tok.expires_in.max(60) * 1000;
+            let _ = sync::auth::save_auth(&auth);
+            *core.sync_auth.lock() = Some(auth);
+            Ok(tok.access_token)
+        });
+        sync::transport::OneDriveTransport::new(provider).map_err(|e| e.to_string())
+    }
+
+    fn schedule_sync(self: &Arc<Self>) {
+        if !self.settings.read().sync_enabled || self.sync_auth.lock().is_none() {
+            return;
+        }
+        let state = self.sync_status.lock().state.clone();
+        if state == "needs_passphrase" || state == "auth_expired" || state == "connecting" {
+            return;
+        }
+        let epoch = self.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let c = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            if c.sync_gen.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            if c.meeting.lock().is_some() {
+                return;
+            }
+            let _ = c.run_sync_now(false);
+        });
+    }
+
+    fn run_sync_now(self: &Arc<Self>, manual: bool) -> Result<sync::SyncStatus, String> {
+        let Some(_guard) = self.sync_lock.try_lock() else {
+            if manual {
+                return Err("Sync is already running.".into());
+            }
+            return Ok(self.sync_status_snapshot());
+        };
+        let auth = match self.sync_auth.lock().clone() {
+            Some(a) => a,
+            None => return Err("Connect OneDrive first.".into()),
+        };
+        if !manual && !self.settings.read().sync_enabled {
+            return Ok(self.sync_status_snapshot());
+        }
+        {
+            let mut st = self.sync_status.lock();
+            st.state = "syncing".into();
+            st.error.clear();
+        }
+        self.emit_sync_status();
+
+        let transport = match self.build_onedrive_transport() {
+            Ok(t) => t,
+            Err(e) => {
+                let mut st = self.sync_status.lock();
+                st.state = "error".into();
+                st.error = e.clone();
+                drop(st);
+                self.emit_sync_status();
+                return Err(e);
+            }
+        };
+        let local_templates = self.settings.read().templates.clone();
+        let vault_key = auth.vault_key();
+
+        match sync::run_sync_with_transport(&self.store, &local_templates, &transport, vault_key.as_deref()) {
+            Ok(report) => {
+                if let Some(merged_tpls) = report.merged_templates {
+                    let _g = self.settings_lock.lock();
+                    let mut s = self.settings.write();
+                    s.templates = merged_tpls;
+                    let _ = s.save();
+                    drop(s);
+                    let _ = self.app.emit("settings-changed", ());
+                }
+                if report.changed_meetings {
+                    let _ = self.app.emit("meetings-changed", ());
+                }
+                if report.changed_vocab || report.changed_fixes {
+                    let _ = self.app.emit("vocab-changed", ());
+                }
+                let now = store::now_utc_ms();
+                self.store.kv_set("sync_last_ms", &now.to_string());
+                self.store.kv_set("sync_vault_encrypted", if report.vault_encrypted { "1" } else { "0" });
+                {
+                    let mut st = self.sync_status.lock();
+                    st.state = "idle".into();
+                    st.connected = true;
+                    st.encrypted = report.vault_encrypted;
+                    st.unlocked = !report.vault_encrypted || vault_key.is_some();
+                    st.last_sync_ms = now;
+                    st.error.clear();
+                }
+                if report.pulled > 0 || report.pushed > 0 || report.deleted > 0 || report.conflicts > 0 {
+                    log::log(format!(
+                        "onedrive sync: pulled {}, pushed {}, deleted {}, conflicts {}",
+                        report.pulled, report.pushed, report.deleted, report.conflicts
+                    ));
+                }
+                self.emit_sync_status();
+                Ok(self.sync_status_snapshot())
+            }
+            Err(sync::SyncError::NeedsPassphrase) => {
+                self.store.kv_set("sync_vault_encrypted", "1");
+                {
+                    let mut st = self.sync_status.lock();
+                    st.state = "needs_passphrase".into();
+                    st.encrypted = true;
+                    st.unlocked = false;
+                    st.error = "This OneDrive vault is end-to-end encrypted. Enter your passphrase to unlock it.".into();
+                }
+                self.emit_sync_status();
+                Err("Passphrase required to unlock synced notes.".into())
+            }
+            Err(sync::SyncError::AuthExpired) => {
+                {
+                    let mut st = self.sync_status.lock();
+                    st.state = "auth_expired".into();
+                    st.error = "OneDrive sign-in expired — please sign in again.".into();
+                }
+                self.emit_sync_status();
+                Err("OneDrive sign-in expired — please sign in again.".into())
+            }
+            Err(sync::SyncError::Failed(msg)) => {
+                log::log(format!("onedrive sync error: {msg}"));
+                {
+                    let mut st = self.sync_status.lock();
+                    st.state = "error".into();
+                    st.error = msg.clone();
+                }
+                self.emit_sync_status();
+                Err(msg)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn sync_status(core: CoreState, window: tauri::WebviewWindow) -> Result<sync::SyncStatus, String> {
+    only(&window, "main")?;
+    Ok(core.sync_status_snapshot())
+}
+
+#[tauri::command]
+async fn sync_connect(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow) -> Result<sync::SyncStatus, String> {
+    only(&window, "main")?;
+    let client_id = sync::effective_client_id(&core.settings.read().sync_client_id).ok_or_else(|| {
+        "Add your Microsoft Entra ID Application (Client) ID in OneDrive Sync setup first.".to_string()
+    })?;
+    core.sync_cancel.store(false, Ordering::SeqCst);
+    {
+        let mut st = core.sync_status.lock();
+        st.state = "connecting".into();
+        st.error.clear();
+    }
+    core.emit_sync_status();
+
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cancel = core.sync_cancel.clone();
+        match sync::auth::run_loopback_oauth(&client_id, &cancel) {
+            Ok((tok, name, email)) => {
+                let auth = sync::auth::StoredAuth {
+                    client_id,
+                    access_token: tok.access_token,
+                    refresh_token: tok.refresh_token.unwrap_or_default(),
+                    expires_at_ms: store::now_utc_ms() + tok.expires_in.max(60) * 1000,
+                    account_name: name.clone(),
+                    account_email: email.clone(),
+                    vault_key_b64: String::new(),
+                    vault_salt: String::new(),
+                };
+                if let Err(e) = sync::auth::save_auth(&auth) {
+                    let msg = format!("Could not store OneDrive credentials securely: {e}");
+                    let mut st = core.sync_status.lock();
+                    st.state = "error".into();
+                    st.error = msg.clone();
+                    drop(st);
+                    core.emit_sync_status();
+                    return Err(msg);
+                }
+                *core.sync_auth.lock() = Some(auth);
+                {
+                    let _g = core.settings_lock.lock();
+                    let mut s = core.settings.write();
+                    s.sync_enabled = true;
+                    let _ = s.save();
+                }
+                let _ = core.app.emit("settings-changed", ());
+                {
+                    let mut st = core.sync_status.lock();
+                    st.connected = true;
+                    st.enabled = true;
+                    st.account_name = name;
+                    st.account_email = email;
+                    st.state = "idle".into();
+                    st.error.clear();
+                }
+                core.emit_sync_status();
+                log::log("onedrive sync connected");
+                // Kick off initial sync; if remote vault is encrypted, UI will cleanly prompt for passphrase.
+                let _ = core.run_sync_now(true);
+                Ok(core.sync_status_snapshot())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                {
+                    let mut st = core.sync_status.lock();
+                    st.state = if st.connected { "idle".into() } else { "disconnected".into() };
+                    st.error = if msg.contains("cancelled") { String::new() } else { msg.clone() };
+                }
+                core.emit_sync_status();
+                Err(msg)
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn sync_cancel_connect(core: CoreState, window: tauri::WebviewWindow) -> Result<(), String> {
+    only(&window, "main")?;
+    core.sync_cancel.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_disconnect(core: CoreState, window: tauri::WebviewWindow) -> Result<sync::SyncStatus, String> {
+    only(&window, "main")?;
+    core.sync_cancel.store(true, Ordering::SeqCst);
+    let _guard = core.sync_lock.lock();
+    sync::auth::clear_auth();
+    *core.sync_auth.lock() = None;
+    core.store.sync_state_clear_all();
+    core.store.kv_delete("sync_last_ms");
+    core.store.kv_delete("sync_vault_encrypted");
+    {
+        let _g = core.settings_lock.lock();
+        let mut s = core.settings.write();
+        s.sync_enabled = false;
+        let _ = s.save();
+    }
+    let _ = core.app.emit("settings-changed", ());
+    {
+        let mut st = core.sync_status.lock();
+        *st = sync::SyncStatus { state: "disconnected".into(), ..Default::default() };
+    }
+    core.emit_sync_status();
+    log::log("onedrive sync disconnected");
+    Ok(core.sync_status_snapshot())
+}
+
+#[tauri::command]
+async fn sync_now(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow) -> Result<sync::SyncStatus, String> {
+    only(&window, "main")?;
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.run_sync_now(true))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sync_set_passphrase(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow, passphrase: String) -> Result<sync::SyncStatus, String> {
+    only(&window, "main")?;
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = core.sync_lock.try_lock().ok_or("Sync is already running.")?;
+        let mut auth = core.sync_auth.lock().clone().ok_or("Connect OneDrive first.")?;
+        {
+            let mut st = core.sync_status.lock();
+            st.state = "syncing".into();
+            st.error.clear();
+        }
+        core.emit_sync_status();
+        let transport = core.build_onedrive_transport()?;
+        let local_templates = core.settings.read().templates.clone();
+        match sync::enable_vault_encryption(&core.store, &local_templates, &transport, &passphrase) {
+            Ok((manifest, key)) => {
+                auth.set_vault_key(Some(&key), manifest.salt.as_deref());
+                sync::auth::save_auth(&auth).map_err(|e| e.to_string())?;
+                *core.sync_auth.lock() = Some(auth);
+                let now = store::now_utc_ms();
+                core.store.kv_set("sync_last_ms", &now.to_string());
+                core.store.kv_set("sync_vault_encrypted", "1");
+                {
+                    let mut st = core.sync_status.lock();
+                    st.state = "idle".into();
+                    st.encrypted = true;
+                    st.unlocked = true;
+                    st.last_sync_ms = now;
+                    st.error.clear();
+                }
+                core.emit_sync_status();
+                log::log("onedrive sync: end-to-end encryption enabled");
+                Ok(core.sync_status_snapshot())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let mut st = core.sync_status.lock();
+                st.state = "error".into();
+                st.error = msg.clone();
+                drop(st);
+                core.emit_sync_status();
+                Err(msg)
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sync_unlock(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow, passphrase: String) -> Result<sync::SyncStatus, String> {
+    only(&window, "main")?;
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let _guard = core.sync_lock.try_lock().ok_or("Sync is already running.")?;
+            let mut auth = core.sync_auth.lock().clone().ok_or("Connect OneDrive first.")?;
+            let transport = core.build_onedrive_transport()?;
+            let (manifest, key) = sync::unlock_remote_vault(&transport, &passphrase).map_err(|e| e.to_string())?;
+            auth.set_vault_key(Some(&key), manifest.salt.as_deref());
+            sync::auth::save_auth(&auth).map_err(|e| e.to_string())?;
+            *core.sync_auth.lock() = Some(auth);
+            {
+                let mut st = core.sync_status.lock();
+                st.encrypted = true;
+                st.unlocked = true;
+                st.error.clear();
+            }
+        }
+        core.run_sync_now(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sync_disable_encryption(core: State<'_, Arc<Core>>, window: tauri::WebviewWindow) -> Result<sync::SyncStatus, String> {
+    only(&window, "main")?;
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = core.sync_lock.try_lock().ok_or("Sync is already running.")?;
+        let mut auth = core.sync_auth.lock().clone().ok_or("Connect OneDrive first.")?;
+        if core.sync_status.lock().state == "needs_passphrase" {
+            return Err("Unlock the vault with your passphrase before turning off encryption.".into());
+        }
+        {
+            let mut st = core.sync_status.lock();
+            st.state = "syncing".into();
+            st.error.clear();
+        }
+        core.emit_sync_status();
+        let transport = core.build_onedrive_transport()?;
+        let local_templates = core.settings.read().templates.clone();
+        match sync::disable_vault_encryption(&core.store, &local_templates, &transport) {
+            Ok(()) => {
+                auth.set_vault_key(None, None);
+                sync::auth::save_auth(&auth).map_err(|e| e.to_string())?;
+                *core.sync_auth.lock() = Some(auth);
+                let now = store::now_utc_ms();
+                core.store.kv_set("sync_last_ms", &now.to_string());
+                core.store.kv_set("sync_vault_encrypted", "0");
+                {
+                    let mut st = core.sync_status.lock();
+                    st.state = "idle".into();
+                    st.encrypted = false;
+                    st.unlocked = true;
+                    st.last_sync_ms = now;
+                    st.error.clear();
+                }
+                core.emit_sync_status();
+                log::log("onedrive sync: end-to-end encryption disabled");
+                Ok(core.sync_status_snapshot())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let mut st = core.sync_status.lock();
+                st.state = "error".into();
+                st.error = msg.clone();
+                drop(st);
+                core.emit_sync_status();
+                Err(msg)
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn show_main(app: &AppHandle) {
@@ -2999,7 +3755,9 @@ fn tauri_main() {
             meetings_ask_clear, meeting_copy, meeting_export, meetings_export_all, exports_info, open_exports_folder,
             call_start, call_dismiss, call_hide, call_open, call_apps, get_call_state, local_hotkey, dot_click, dot_nudge, dot_save,
             get_pill_state, autostart_blocked, open_startup_settings, startup_state, set_store_startup,
-            app_version, is_store_build, update_status, update_check, update_install, meeting_resume
+            app_version, is_store_build, update_status, update_check, update_install, meeting_resume,
+            sync_status, sync_connect, sync_cancel_connect, sync_disconnect, sync_now,
+            sync_set_passphrase, sync_unlock, sync_disable_encryption
         ])
         .setup(|app| {
             let mut settings = Settings::load();
@@ -3011,13 +3769,33 @@ fn tauri_main() {
             }
             let _ = settings.save();
             let store = Store::open()?;
+            let loaded_auth = sync::auth::load_auth();
+            let sync_connected = loaded_auth.is_some();
+            let sync_enc = store.kv_get("sync_vault_encrypted").as_deref() == Some("1");
+            let sync_last = store.kv_get("sync_last_ms").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let initial_sync_status = sync::SyncStatus {
+                state: if sync_connected { "idle".into() } else { "disconnected".into() },
+                connected: sync_connected,
+                enabled: settings.sync_enabled,
+                encrypted: sync_enc,
+                unlocked: !sync_enc || loaded_auth.as_ref().is_some_and(|a| a.vault_key().is_some()),
+                account_name: loaded_auth.as_ref().map(|a| a.account_name.clone()).unwrap_or_default(),
+                account_email: loaded_auth.as_ref().map(|a| a.account_email.clone()).unwrap_or_default(),
+                last_sync_ms: sync_last,
+                error: String::new(),
+                has_builtin_client_id: sync::BUILTIN_CLIENT_ID.is_some_and(|v| !v.trim().is_empty()),
+                client_id_configured: sync::effective_client_id(&settings.sync_client_id).is_some(),
+            };
             let core = Arc::new(Core {
                 app: app.handle().clone(),
                 settings: RwLock::new(settings.clone()),
                 settings_lock: Mutex::new(()),
                 store,
                 asr: RwLock::new(None),
+                asr_gen: AtomicU64::new(0),
                 llm: Mutex::new(None),
+                llm_gen: AtomicU64::new(0),
+                llm_load_lock: Mutex::new(()),
                 status: Mutex::new(Status { asr: "loading".into(), llm: "loading".into(), ..Default::default() }),
                 rec: Mutex::new(None),
                 recording: Arc::new(AtomicBool::new(false)),
@@ -3031,11 +3809,19 @@ fn tauri_main() {
                 }),
                 from_dot: AtomicBool::new(false),
                 meeting: Mutex::new(None),
+                note_gen: Mutex::new(std::collections::HashMap::new()),
                 call: Mutex::new(CallState::default()),
                 compact_gen: AtomicU64::new(0),
                 downloading_setup: AtomicBool::new(false),
+                sync_auth: Mutex::new(loaded_auth),
+                sync_status: Mutex::new(initial_sync_status),
+                sync_lock: Mutex::new(()),
+                sync_gen: AtomicU64::new(0),
+                sync_cancel: Arc::new(AtomicBool::new(false)),
                 fix: Mutex::new(None),
+                fix_gen: AtomicU64::new(0),
                 mic_test: Mutex::new(None),
+                mic_test_gen: AtomicU64::new(0),
             });
             app.manage(core.clone());
 
@@ -3065,6 +3851,23 @@ fn tauri_main() {
                 // First launch after the update: index every meeting for search (also heals drift).
                 let c = core.clone();
                 std::thread::spawn(move || c.store.backfill_search());
+            }
+            {
+                // Opt-in background OneDrive sync: gentle initial check + every 5 minutes when enabled.
+                let c = core.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(6));
+                    loop {
+                        let should = c.settings.read().sync_enabled
+                            && c.sync_auth.lock().is_some()
+                            && c.meeting.lock().is_none()
+                            && !matches!(c.sync_status.lock().state.as_str(), "needs_passphrase" | "auth_expired" | "connecting");
+                        if should {
+                            let _ = c.run_sync_now(false);
+                        }
+                        std::thread::sleep(Duration::from_secs(300));
+                    }
+                });
             }
             sync_autostart(app.handle(), settings.autostart);
             if std::env::args().any(|a| a == "--hidden") || win::launched_by_startup_task() {
@@ -3137,7 +3940,7 @@ fn tauri_main() {
                                 }
                             }
                             "meeting-start" => log::log(format!("test meeting start: {:?}", start_meeting(&c))),
-                            "meeting-stop" => log::log(format!("test meeting stop: {:?}", meeting_stop(c.app.state()))),
+                            "meeting-stop" => log::log(format!("test meeting stop: {:?}", stop_meeting(&c))),
                             _ => if let Some(t) = cmd.strip_prefix("paste:") {
                                 log::log(format!("test paste: {:?}", win::paste(t)));
                             } else if let Some((id, q)) = cmd.strip_prefix("ask:").and_then(|r| r.split_once(':')) {
@@ -3195,21 +3998,7 @@ fn tauri_main() {
                     "open" => show_main(app),
                     "log" => open_log_file(),
                     "quit" => {
-                        // Terminate llama-server via its atomic PID without blocking the UI thread
-                        // on `c.llm.lock()` (which may be busy generating meeting notes).
-                        llm::kill_running_server();
-                        if let Some(c) = app.try_state::<Arc<Core>>() {
-                            // Flush an active meeting immediately so nothing said is lost on quit.
-                            if let Some(m) = c.meeting.try_lock().and_then(|mut g| g.take()) {
-                                let id = m.id;
-                                let secs = m.offset as f64 + m.started.elapsed().as_secs_f64();
-                                let segs = meeting::clean_transcript(&m.segments.lock());
-                                let transcript = serde_json::to_string(&segs).unwrap_or_default();
-                                let notepad = m.my_notes.lock().clone();
-                                c.store.update_meeting_recording(id, secs, &transcript, &notepad);
-                                c.store.set_meeting_live(id, false);
-                            }
-                        }
+                        graceful_shutdown_for_exit(app);
                         app.exit(0)
                     }
                     _ => {}
@@ -3332,5 +4121,17 @@ mod tests {
         assert!(cleanup_over_truncated("Please tell me it's working fine", "It's working fine."));
         assert!(!cleanup_over_truncated("Please tell me it's working fine", "Please tell me it's working fine."));
         assert!(!cleanup_over_truncated("Let's meet at the cafe actually no let's just do a call", "Let's just do a call."));
+        // CJK cue with spaces around it must still trigger self-correction detection.
+        assert!(has_correction_cue("我们九点开会 不对 改到十点"));
+    }
+
+    #[test]
+    fn redact_home_paths_masks_all_case_and_consentstore_variants() {
+        let raw = r"model=C:\Users\Alice\Seda\m.bin | low=c:\users\alice\a.wav | reg=c:#users#alice#appdata#seda.exe | fwd=C:/Users/Alice/test";
+        let out = redact_home_paths(raw, r"C:\Users\Alice");
+        assert!(!out.to_lowercase().contains("alice"), "username leaked: {out}");
+        assert!(out.contains(r"~\Seda\m.bin"), "got {out}");
+        assert!(out.contains(r"~\a.wav"), "got {out}");
+        assert!(out.contains("~#appdata#seda.exe"), "got {out}");
     }
 }

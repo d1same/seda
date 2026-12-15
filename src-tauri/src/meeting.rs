@@ -67,9 +67,8 @@ const SINGLE_PASS_CHARS_DENSE: usize = 14_000;
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(15);
 
 pub struct LiveNotes {
-    parts: Arc<Mutex<Vec<String>>>,
-    /// Meeting time (seconds) up to which part notes exist.
-    done_until: Arc<Mutex<f32>>,
+    /// `(parts, done_until_secs)` under a single mutex so checkpoints never pair new parts with an old `until`.
+    state: Arc<Mutex<(Vec<String>, f32)>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -408,7 +407,12 @@ impl Meeting {
                 core.store.set_meeting_live(r.id, true);
                 (r.id, true)
             }
-            None => (core.store.begin_meeting(&stamp.to_rfc3339()), false),
+            None => (
+                core.store
+                    .try_begin_meeting(&stamp.to_rfc3339())
+                    .map_err(|e| anyhow::anyhow!("Could not create meeting row: {e}"))?,
+                false,
+            ),
         };
 
         let segments = Arc::new(Mutex::new(Vec::<Segment>::new()));
@@ -437,6 +441,11 @@ impl Meeting {
                     found = crate::outlook::current(&user_name, &email);
                 }
                 let Some(found) = found else { return };
+                // Re-check after the up-to-12s Outlook lookup so a stopped meeting never emits
+                // `meeting-named` onto a subsequent meeting or mutates metadata after Stop.
+                if !run_ol.load(Ordering::SeqCst) {
+                    return;
+                }
                 *appt.lock() = found.clone();
                 {
                     let mut lines = named.lock();
@@ -530,20 +539,24 @@ impl Meeting {
                 let segs = mic.transcribe(&core, &language, &vocab, &hint_mic, false);
                 add(segs, &core);
             }
-            // The last words: stop each recorder and transcribe whatever is left.
+            // The last words: stop ALL recorders FIRST (mic + every speaker) so the mic-in-use
+            // indicator turns off immediately and speaker/mic AEC tails remain aligned, then transcribe.
             let final_hint = {
                 let subj = appt_for_lines.lock().subject.clone();
                 let all = segs.lock();
                 recent_context_hint(&subj, &all)
             };
             let mut speaker_tails: Vec<Vec<f32>> = Vec::with_capacity(them.len());
-            for mut t in them.into_iter() {
+            for t in them.iter_mut() {
                 if let Some(Ok(rest)) = t.rec.take().map(|r| r.stop()) {
-                    speaker_tails.push(rest.clone());
-                    t.take(rest);
+                    speaker_tails.push(rest);
                 } else {
                     speaker_tails.push(Vec::new());
                 }
+            }
+            let mic_rest = mic.rec.take().map(|r| r.stop()).and_then(Result::ok).unwrap_or_default();
+            for (mut t, rest) in them.into_iter().zip(speaker_tails.iter()) {
+                t.take(rest.clone());
                 let segs = t.transcribe(&core, &language, &vocab, &final_hint, true);
                 add(segs, &core);
                 t.finish();
@@ -552,10 +565,9 @@ impl Meeting {
                 Some(i) if i < speaker_tails.len() => mix_speaker_reference(&speaker_tails, i),
                 _ => Vec::new(),
             };
-            let rest = mic.rec.take().map(|r| r.stop()).and_then(Result::ok).unwrap_or_default();
             let rest = match aec.as_mut() {
-                Some(a) => a.process(&speakers, rest, true),
-                None => rest,
+                Some(a) => a.process(&speakers, mic_rest, true),
+                None => mic_rest,
             };
             mic.take(rest);
             let segs = mic.transcribe(&core, &language, &vocab, &final_hint, true);
@@ -568,10 +580,10 @@ impl Meeting {
             None => (Vec::new(), String::new(), Vec::new(), 0.0),
         };
         let my_notes = Arc::new(Mutex::new(mine));
-        let (parts, done_until) = (Arc::new(Mutex::new(old_parts)), Arc::new(Mutex::new(until0)));
+        let live_state = Arc::new(Mutex::new((old_parts, until0)));
         let checkpoint = {
-            let (core, segs, run, parts, until, prev, mine) =
-                (core_notes.clone(), segments.clone(), running.clone(), parts.clone(), done_until.clone(), prev.clone(), my_notes.clone());
+            let (core, segs, run, live_state, prev, mine) =
+                (core_notes.clone(), segments.clone(), running.clone(), live_state.clone(), prev.clone(), my_notes.clone());
             std::thread::spawn(move || {
                 let mut last = Instant::now();
                 let mut last_seg_count = usize::MAX;
@@ -585,7 +597,10 @@ impl Meeting {
                     last = Instant::now();
                     let secs = offset as f64 + started.elapsed().as_secs_f64();
                     let cur_segs = segs.lock().len();
-                    let cur_parts = parts.lock().len();
+                    let (cur_parts, parts_snapshot) = {
+                        let st = live_state.lock();
+                        (st.0.len(), st.clone())
+                    };
                     let notepad = mine.lock().clone();
                     // Avoid O(N^2) clean_transcript + full JSON serialization on silent/unchanged ticks.
                     if cur_segs == last_seg_count && cur_parts == last_parts_count && notepad == last_notepad {
@@ -597,13 +612,13 @@ impl Meeting {
                     last_notepad = notepad.clone();
                     let all: Vec<Segment> = prev.iter().cloned().chain(segs.lock().iter().cloned()).collect();
                     let transcript = serde_json::to_string(&clean_transcript(&all)).unwrap_or_default();
-                    let parts_json = serde_json::json!({ "parts": *parts.lock(), "until": *until.lock() }).to_string();
+                    let parts_json = serde_json::json!({ "parts": parts_snapshot.0, "until": parts_snapshot.1 }).to_string();
                     core.store.checkpoint_meeting(id, secs, &transcript, &notepad, &parts_json);
                 }
             })
         };
         let handle = {
-            let (segs, run, parts, until, prev) = (segments.clone(), running.clone(), parts.clone(), done_until.clone(), prev.clone());
+            let (segs, run, live_state, prev) = (segments.clone(), running.clone(), live_state.clone(), prev.clone());
             let appt_for_notes = appointment.clone();
             std::thread::spawn(move || {
                 let mut retry_after: Option<Instant> = None;
@@ -613,7 +628,7 @@ impl Meeting {
                     if retry_after.is_some_and(|t| Instant::now() < t) {
                         continue;
                     }
-                    let from = *until.lock();
+                    let from = live_state.lock().1;
                     let elapsed = offset + started.elapsed().as_secs_f32();
                     // A minute of slack so the stretch's last sentences are transcribed first.
                     if elapsed < from + WINDOW_SECS + 60.0 || !run.load(Ordering::SeqCst) {
@@ -640,9 +655,12 @@ impl Meeting {
                         let note = core_notes.llm.lock().as_mut().map(|l| l.meeting_part(&body, main_language(&chunk), &user, &vocab));
                         match note {
                             Some(Ok(n)) => {
-                                log::log(format!("meeting notes: part {} written during the meeting in {:.0}s", parts.lock().len() + 1, t.elapsed().as_secs_f32()));
-                                parts.lock().push(n);
+                                let mut st = live_state.lock();
+                                st.0.push(n);
+                                st.1 = from + WINDOW_SECS;
+                                log::log(format!("meeting notes: part {} written during the meeting in {:.0}s", st.0.len(), t.elapsed().as_secs_f32()));
                                 retry_after = None;
+                                continue;
                             }
                             Some(Err(e)) => {
                                 log::log(format!("meeting notes: part failed ({e}); backing off 30s"));
@@ -655,12 +673,25 @@ impl Meeting {
                             }
                         }
                     }
-                    *until.lock() = from + WINDOW_SECS;
+                    live_state.lock().1 = from + WINDOW_SECS;
                 }
             })
         };
-        let live = LiveNotes { parts, done_until, handle: Some(handle) };
+        let live = LiveNotes { state: live_state, handle: Some(handle) };
         Ok(Self { started, segments, my_notes, running, worker, checkpoint, live, id, resumed, offset, prev, appointment })
+    }
+
+    /// Fast, non-blocking snapshot used on Tray Quit / updater exit: signals worker threads to
+    /// stop and returns `(full_combined_transcript, notepad, elapsed_secs, has_new_segments)` so
+    /// the prior half of a resumed meeting is NEVER wiped on exit.
+    pub fn snapshot_for_quit(&self) -> (Vec<Segment>, String, f64, bool) {
+        self.running.store(false, Ordering::SeqCst);
+        let cur = self.segments.lock().clone();
+        let has_new = !cur.is_empty();
+        let combined: Vec<Segment> = self.prev.iter().cloned().chain(cur).collect();
+        let secs = self.offset as f64 + self.started.elapsed().as_secs_f64();
+        let notepad = self.my_notes.lock().clone();
+        (clean_transcript(&combined), notepad, secs, has_new)
     }
 
     /// Stops recording; returns the full transcript in time order, and the notes written so far.
@@ -720,8 +751,7 @@ pub fn write_notes(
             if let Some(h) = l.handle.take() {
                 let _ = h.join(); // a part may still be in progress
             }
-            let p = l.parts.lock().clone();
-            (p, *l.done_until.lock())
+            l.state.lock().clone()
         }
         None => (Vec::new(), 0.0),
     };
@@ -730,26 +760,35 @@ pub fn write_notes(
     let language = main_language(segs);
     let end = segs.iter().map(|s| s.end.max(s.start)).fold(0.0f32, f32::max);
     let minutes = (end / 60.0).round() as u32;
-    let mut guard = core.llm.lock();
-    let llm = guard.as_mut().ok_or_else(|| anyhow::anyhow!("the writing AI isn't running"))?;
     let full = with_context(&transcript_for_llm(segs), subject, others);
     // One note from the whole call, including a resume. Saved part notes are only for a long call
     // that does not fit in one pass. A short resume must not keep the thin notes from the first half.
     let single = if is_dense_script_str(&full) { SINGLE_PASS_CHARS_DENSE } else { SINGLE_PASS_CHARS };
     if full.chars().count() <= single {
+        let mut guard = core.llm.lock();
+        let llm = guard.as_mut().ok_or_else(|| anyhow::anyhow!("the writing AI isn't running"))?;
         return Ok((llm.meeting_single(&full, language, my_notes, &user, &vocab, minutes, template)?, Vec::new(), 0.0));
     }
+    // Acquire `core.llm` per individual HTTP step so dictations, Fix, Ask, and settings toggles are
+    // not starved for 10-30 minutes across a long multi-part meeting.
     let mut a = from;
     while a <= end {
         let chunk = window(segs, a, a + WINDOW_SECS);
         if !chunk.is_empty() {
             log::log(format!("meeting notes: part {}", parts.len() + 1));
-            parts.push(llm.meeting_part(&with_context(&transcript_for_llm(&chunk), subject, others), language, &user, &vocab)?);
+            let body = with_context(&transcript_for_llm(&chunk), subject, others);
+            let mut guard = core.llm.lock();
+            let llm = guard.as_mut().ok_or_else(|| anyhow::anyhow!("the writing AI isn't running"))?;
+            parts.push(llm.meeting_part(&body, language, &user, &vocab)?);
         }
         a += WINDOW_SECS;
     }
     log::log(format!("meeting notes: merging {} parts", parts.len()));
-    let notes = llm.meeting_merge(&parts, language, my_notes, &user, &vocab, minutes, template)?;
+    let notes = {
+        let mut guard = core.llm.lock();
+        let llm = guard.as_mut().ok_or_else(|| anyhow::anyhow!("the writing AI isn't running"))?;
+        llm.meeting_merge(&parts, language, my_notes, &user, &vocab, minutes, template)?
+    };
     // Covered up to where the talk actually ended, so a resumed meeting's new words start a new stretch.
     Ok((notes, parts, end))
 }
@@ -767,13 +806,13 @@ pub fn simulate_live(core: &Core, segs: &[Segment]) -> LiveNotes {
         }
         from += WINDOW_SECS;
     }
-    LiveNotes { parts: Arc::new(Mutex::new(parts)), done_until: Arc::new(Mutex::new(from)), handle: None }
+    LiveNotes { state: Arc::new(Mutex::new((parts, from))), handle: None }
 }
 
 impl LiveNotes {
     /// Part notes saved with a meeting (a recovered one), so they aren't written again.
     pub fn from_saved(parts: Vec<String>, until: f32) -> Self {
-        Self { parts: Arc::new(Mutex::new(parts)), done_until: Arc::new(Mutex::new(until)), handle: None }
+        Self { state: Arc::new(Mutex::new((parts, until))), handle: None }
     }
 }
 
@@ -962,13 +1001,17 @@ pub fn main_language(segs: &[Segment]) -> Option<&'static str> {
     }
     None
 }
+fn is_cjk_char(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
+
 /// The words of a text that count for matching a question: folded (so Arabic yeh, a missing ZWNJ
-/// or harakat don't matter), longer than two letters.
+/// or harakat don't matter), longer than two letters (or CJK characters, which fold individually).
 pub fn word_set(t: &str) -> HashSet<String> {
     crate::search::fold(t)
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
-        .filter(|w| w.chars().count() > 2)
+        .filter(|w| w.chars().count() > 2 || w.chars().any(is_cjk_char))
         .collect()
 }
 
@@ -1299,5 +1342,11 @@ mod tests {
         assert_eq!(main_language(&[seg(0.0, "我们明天上午十点讨论项目进度")]), Some("Chinese"));
         assert_eq!(main_language(&[seg(0.0, "سلام، فردا درباره‌ی بودجه صحبت می‌کنیم")]), Some("Persian"));
         assert_eq!(main_language(&[seg(0.0, "Vamos a revisar el presupuesto mañana")]), None);
+    }
+
+    #[test]
+    fn word_set_retains_cjk_characters() {
+        let ws = word_set("明日の会議予算について");
+        assert!(ws.contains("会") && ws.contains("議") && ws.contains("予") && ws.contains("算"), "got {ws:?}");
     }
 }

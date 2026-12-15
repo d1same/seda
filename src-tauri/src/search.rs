@@ -331,14 +331,31 @@ pub fn snippet(line: &str, terms: &[String]) -> Option<[String; 3]> {
     if terms.is_empty() || line.trim().is_empty() {
         return None;
     }
-    // CJK queries fold with spaces between characters ("会 議"): match directly against the raw line
-    // so the exact CJK substring is highlighted rather than a whole spaceless sentence.
+    // CJK queries fold with spaces between characters ("会 議"): match case-insensitively against
+    // the raw line so mixed ASCII+CJK queries ("API会议") also highlight accurately.
     for t in terms {
         if t.chars().any(is_cjk) {
-            let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+            let compact: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
             if !compact.is_empty() {
-                if let Some(pos) = line.find(&compact) {
-                    let end = pos + compact.len();
+                let line_chars: Vec<(usize, char)> = line.char_indices().collect();
+                let mut matched_span = None;
+                for start_i in 0..=line_chars.len().saturating_sub(compact.len()) {
+                    if line_chars[start_i..start_i + compact.len()]
+                        .iter()
+                        .zip(compact.iter())
+                        .all(|((_, lc), tc)| lc.to_lowercase().next().unwrap_or(*lc) == *tc)
+                    {
+                        let byte_start = line_chars[start_i].0;
+                        let byte_end = if start_i + compact.len() < line_chars.len() {
+                            line_chars[start_i + compact.len()].0
+                        } else {
+                            line.len()
+                        };
+                        matched_span = Some((byte_start, byte_end));
+                        break;
+                    }
+                }
+                if let Some((pos, end)) = matched_span {
                     let after: String = line[end..].chars().take(90).collect();
                     return Some([tail(&line[..pos], 60), line[pos..end].to_string(), after]);
                 }
@@ -403,7 +420,7 @@ fn local_midnight(now: DateTime<Local>) -> DateTime<Local> {
 /// The time range a question names ("this week", "دیروز"…), both ends inclusive.
 pub fn date_cue(question: &str, now: DateTime<Local>) -> Option<(DateTime<Local>, DateTime<Local>)> {
     let q = format!(" {} ", folded_words(question).join(" "));
-    let has = |cues: &[&str]| cues.iter().any(|c| q.contains(&format!(" {} ", fold(c))));
+    let has = |cues: &[&str]| cues.iter().any(|c| q.contains(&format!(" {} ", folded_words(c).join(" "))));
     let midnight = local_midnight(now);
     let days = Duration::days;
     if has(&["last week", "هفته پیش", "هفته قبل", "هفته گذشته", "semana pasada", "semaine dernière", "letzte woche", "الأسبوع الماضي"]) {
@@ -454,7 +471,7 @@ pub fn intent(question: &str) -> Option<Intent> {
 pub fn content_words(question: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in folded_words(question) {
-        for part in w.split('-').filter(|p| p.chars().count() >= 2) {
+        for part in w.split('-').filter(|p| p.chars().count() >= 2 || p.chars().any(is_cjk)) {
             if !NOT_CONTENT.contains(&w) && !NOT_CONTENT.contains(part) && !out.iter().any(|o| o == part) {
                 out.push(part.to_string());
             }
@@ -669,5 +686,14 @@ mod tests {
         assert_eq!(fold("Reunión de España"), "reunion de espana");
         assert_eq!(intent("Ποιες αποφάσεις πήραμε σήμερα;"), Some(Intent::Decisions));
         assert_eq!(intent("今天有什么决定"), Some(Intent::Decisions));
+    }
+
+    #[test]
+    fn cjk_content_words_mixed_snippet_and_french_date_cue() {
+        let cw = content_words("明天会议预算");
+        assert!(cw.contains(&"会".to_string()) && cw.contains(&"议".to_string()), "got {cw:?}");
+        let snip = snippet("关于API会议的决定", &terms("api会议")).unwrap();
+        assert_eq!(snip[1], "API会议");
+        assert!(date_cue("Quoi de neuf aujourd'hui?", Local::now()).is_some());
     }
 }

@@ -17,6 +17,7 @@ const LIVE_DEMO = [
 /** Browser preview: loop through every pill state with a fake voice level. */
 function runDemo(): () => void {
   const timers: number[] = [];
+  const intervals: number[] = [];
   let t = 0;
   const cycle = () => {
     emitLocal("pill", { state: "listening", app: "Outlook", message: "" });
@@ -27,6 +28,7 @@ function runDemo(): () => void {
       const speech = Math.abs(Math.sin(t / 3)) * (0.4 + Math.random() * 0.6) * (Math.sin(t / 11) > -0.6 ? 1 : 0.1);
       emitLocal("level", { level: speech * 0.5, secs });
     }, 33);
+    intervals.push(meter);
     timers.push(
       // Live words grow past the capsule's width, so the preview shows the tail-anchored caption.
       ...LIVE_DEMO.map((text, i) => window.setTimeout(() => emitLocal("live-text", text), 900 + i * 450)),
@@ -38,7 +40,7 @@ function runDemo(): () => void {
     );
   };
   timers.push(window.setTimeout(cycle, 300));
-  return () => timers.forEach(clearTimeout);
+  return () => { timers.forEach(clearTimeout); intervals.forEach(clearInterval); };
 }
 
 const BARS = 16;
@@ -71,6 +73,8 @@ export default function Pill() {
   const phase = useRef(st.state);
 
   useEffect(() => {
+    let alive = true;
+    let gotPillEvent = false;
     const syncSounds = () => {
       api.getSettings().then((s) => {
         sounds.current = s.sounds;
@@ -78,34 +82,39 @@ export default function Pill() {
       }).catch(() => {});
     };
     syncSounds();
-    // Sync current backend pill state on mount so a slow cold boot or WebView reload never
-    // leaves the idle circle or an active recording stuck in "hidden".
-    if (inTauri) {
-      api.getPillState().then((cur) => {
-        if (cur && cur.state) {
-          phase.current = cur.state;
-          setSt(cur);
-        }
-      }).catch(() => {});
-    }
     const unSettings = on("settings-changed", syncSounds);
     const un1 = on<PillState>("pill", (s) => {
+      gotPillEvent = true;
       const prev = phase.current;
       phase.current = s.state;
       if (s.state === "listening") {
-        levels.current = new Array(BARS).fill(0);
-        setSecs(0);
-        setLive("");
-        if (sounds.current) void playCue("start", volume.current);
-      } else if (s.state === "transcribing" && sounds.current) {
+        if (prev !== "listening") {
+          levels.current = new Array(BARS).fill(0);
+          setSecs(0);
+          setLive("");
+          if (sounds.current) void playCue("start", volume.current);
+        }
+      } else if (s.state === "transcribing" && prev !== "transcribing" && sounds.current) {
         void playCue("stop", volume.current);
-      } else if (s.state === "done" && sounds.current) {
+      } else if (s.state === "done" && prev !== "done" && sounds.current) {
         void playCue("done", volume.current);
       } else if ((s.state === "cancelled" || s.state === "empty" || s.state === "error") && prev !== s.state && sounds.current) {
         void playCue("error", volume.current);
       }
       setSt(s);
     });
+    // Sync current backend pill state on mount so a slow cold boot or WebView reload never
+    // leaves the idle circle or an active recording stuck in "hidden", without clobbering
+    // any live event that already arrived.
+    if (inTauri) {
+      api.getPillState().then((cur) => {
+        if (!alive || gotPillEvent) return;
+        if (cur && cur.state) {
+          phase.current = cur.state;
+          setSt(cur);
+        }
+      }).catch(() => {});
+    }
     const unLive = on<string>("live-text", (text) => {
       if (phase.current === "listening") setLive(text);
     });
@@ -117,7 +126,7 @@ export default function Pill() {
       force((x) => x + 1);
     });
     const stopDemo = !inTauri && new URLSearchParams(location.search).get("demo") === "1" ? runDemo() : () => {};
-    return () => { unSettings(); un1(); unLive(); un2(); stopDemo(); };
+    return () => { alive = false; unSettings(); un1(); unLive(); un2(); stopDemo(); };
   }, []);
 
   // Browser preview has no microphone, so the clock runs on its own after a click.
@@ -276,7 +285,12 @@ function IdleCircle({ listening, secs, onToggle }: { listening: boolean; secs: n
     drag.current = null;
     if (!d) return;
     if (d.moved) {
-      if (!cancelled) swallowClick.current = true;
+      if (!cancelled) {
+        swallowClick.current = true;
+        // If the browser suppresses the trailing click after a drag, clear the flag on the
+        // next tick so a subsequent genuine click is never swallowed.
+        window.setTimeout(() => { swallowClick.current = false; }, 0);
+      }
       if (inTauri) d.chain.then(() => api.dotSave()).catch(() => {});
     }
   }

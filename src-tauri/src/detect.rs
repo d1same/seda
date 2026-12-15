@@ -24,7 +24,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_QWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 
 pub struct CallApp {
@@ -84,18 +84,37 @@ pub const LEGACY_APP_IDS: &[&str] = &[
 
 const STORE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone";
 
-/// Visible browser window title fragments that indicate a live call/meeting rather than voice search
-/// or AI chat (ChatGPT Voice, Duolingo, Loom, etc.).
-const BROWSER_CALL_CUES: &[&str] = &[
-    "meet - ", "meet.", "google meet", "meet.google", "microsoft teams", "| teams", " - teams",
-    "teams.microsoft.com", "teams.live.com", "call |",
-    "zoom", "webex", "huddle", "discord", "whereby", "jitsi", "amazon chime", "chime",
-    "ringcentral", "dialpad", "goto meeting", "gotomeeting", "8x8", "vonage", "aircall",
-    "nextiva", "3cx", "web client", "bluejeans", "riverside", "gather", "around", "tuple",
-    "facetime", "skype", "slack", "whatsapp", "telegram", "messenger",
-    "bigbluebutton", "daily.co", "livestorm", "zoho meeting", "google voice",
-    "openphone", "genesys", "talkdesk", "webinar", "video call", "voice call",
-    "conference", "meeting", "in a call", "on a call", "call with",
+/// Browser window title fragments that indicate a live call/meeting (never bare brand names like
+/// "zoom", "slack", "microsoft teams", or "google meet" that match idle chat/inbox/docs tabs).
+const BROWSER_LIVE_CALL_CUES: &[&str] = &[
+    "meet - ", "meet – ", "meet.google.com/",
+    "zoom meeting", "zoom workplace", "zoom webinar", "zoom web client", "app.zoom.us",
+    "webex meeting", "webex webinar", "web.webex.com", "meet.webex.com",
+    "slack huddle", "huddle |", "huddle -", "huddle –",
+    "whereby.com", " - whereby", "jitsi meet", "meet.jit.si", "amazon chime",
+    "ringcentral", "dialpad", "goto meeting", "gotomeeting", "8x8 meet", "8x8 work",
+    "vonage", "aircall", "nextiva", "3cx web", "bluejeans", "riverside.fm",
+    "gather.town", "around.co", "tuple.app", "bigbluebutton", "daily.co",
+    "livestorm", "zoho meeting", "google voice", "openphone", "genesys cloud", "talkdesk",
+    "video call", "voice call", "teams meeting", "online meeting", "in a call", "on a call",
+    "call with ", "call |",
+];
+
+/// Non-call Microsoft Teams web tab prefixes (chat/calendar/files/etc.) that must NEVER trigger
+/// a browser meeting just because Teams Web is open while another tab uses the mic.
+const TEAMS_WEB_IDLE_PREFIXES: &[&str] = &[
+    "chat |", "activity |", "calendar |", "files |", "teams |", "assignments |",
+    "notifications |", "planner |", "approvals |", "calls |", "apps |", "workflows |",
+];
+
+/// Non-meeting browser tabs that frequently use the microphone (AI voice chats, dictation,
+/// voice recorders, mic tests, language apps). When one of these is the foreground window of
+/// the capturing browser, a background meeting tab in another window must NOT hijack detection.
+const BROWSER_NON_CALL_VETOES: &[&str] = &[
+    "chatgpt", "claude", "gemini", "perplexity", "copilot", "grok",
+    "google docs", "google translate", "duolingo", "youtube", "loom",
+    "voice recorder", "sound recorder", "mic test", "microphone test", "speech to text",
+    "dictation", "notebooklm", "elevenlabs",
 ];
 
 /// Dedicated desktop call/conferencing apps whose sustained active speaker/headset playback
@@ -109,11 +128,14 @@ const MUTED_RENDER_CALL_APPS: &[&str] = &[
 ];
 
 /// Desktop call apps known to host audio inside a WebView2 (`msedgewebview2.exe`) helper process,
-/// used as a last-resort fallback if Windows AppModel/DCOM reparents `msedgewebview2.exe` under `svchost.exe`.
+/// used only when corroborated by active call audio or an active call window title.
 const WEBVIEW_HOST_APPS: &[&str] = &[
     "teams", "ringcentral", "slack", "3cx", "openphone", "dialpad", "aircall", "nextiva", "gotomeeting",
 ];
 
+/// Minimum continuous mic (`eCapture`) duration before announcing a new call: ignores brief
+/// 0.5–2 s mic probes, Bluetooth HFP profile switches, voice search, and accidental mic clicks.
+const CAPTURE_SUSTAIN: Duration = Duration::from_secs(3);
 const RENDER_SUSTAIN: Duration = Duration::from_secs(4);
 /// How long an active `eRender` session stays treated as a live muted call across brief pauses
 /// between speakers before a dead-silent WebView2/Chromium audio sink is treated as call-ended.
@@ -124,6 +146,9 @@ const RENDER_PEAK_THRESHOLD: f32 = 0.0005;
 /// Staying true until the browser actually releases the mic means switching to Gmail/Docs/Jira
 /// tabs mid-call never kills automatic recording after 30 seconds.
 static BROWSER_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Tracks when each app's continuous `eCapture` session was first seen so short mic blips never
+/// start a meeting.
+static CAPTURE_TRACK: Mutex<Option<HashMap<&'static str, Instant>>> = Mutex::new(None);
 /// Tracks `(first_audible, last_audible)` for each dedicated call app with an active WASAPI
 /// `eRender` session: ignores < 4 s notification dings AND ignores dead-silent sinks left open
 /// after hanging up Teams/Zoom.
@@ -277,16 +302,98 @@ fn is_alive(app: &CallApp, key: &str, live: &Option<LiveProcs>) -> bool {
     !pkg_base.is_empty() && paths.iter().any(|p| p.contains(pkg_base))
 }
 
-fn browser_window_in_call(browser_exes: &[&str]) -> bool {
-    struct Ctx<'a> {
-        exes: &'a [&'a str],
-        found: bool,
+/// Strip optional trailing browser name suffix (e.g. " - google chrome", " - microsoft edge").
+fn strip_browser_suffix(title_lower: &str) -> &str {
+    for sep in [" - ", " — ", " – "] {
+        if let Some((head, tail)) = title_lower.rsplit_once(sep) {
+            if matches!(
+                tail.trim(),
+                "google chrome" | "microsoft edge" | "mozilla firefox" | "brave" | "opera"
+                    | "arc" | "vivaldi" | "zen browser" | "waterfox" | "librewolf" | "floorp"
+            ) || tail.contains("microsoft\u{200b} edge")
+            {
+                return head.trim();
+            }
+        }
+    }
+    title_lower.trim()
+}
+
+fn is_browser_non_call_title(title_lower: &str) -> bool {
+    let core = strip_browser_suffix(title_lower);
+    if BROWSER_NON_CALL_VETOES.iter().any(|v| core.contains(v)) {
+        return true;
+    }
+    if (core.contains("microsoft teams") || core.ends_with("| teams") || core.ends_with("- teams"))
+        && TEAMS_WEB_IDLE_PREFIXES.iter().any(|p| core.starts_with(p))
+    {
+        return true;
+    }
+    false
+}
+
+/// Pure check whether a visible browser window title represents an active meeting/call rather than
+/// idle chat, AI voice assistant, docs, or generic web browsing. Respects the user's selected
+/// `enabled_apps` for chat apps (Discord, WhatsApp, Telegram, Viber/Messenger).
+fn is_browser_call_title(title_lower: &str, enabled_apps: &[String]) -> bool {
+    let core = strip_browser_suffix(title_lower);
+    if core.is_empty() || is_browser_non_call_title(core) {
+        return false;
+    }
+    if BROWSER_LIVE_CALL_CUES.iter().any(|cue| core.contains(cue)) {
+        return true;
+    }
+    // Teams Web active meeting/call window (excluding idle Chat/Calendar/Activity/Files tabs).
+    if (core.contains("microsoft teams") || core.contains("teams.microsoft.com") || core.contains("teams.live.com"))
+        && !TEAMS_WEB_IDLE_PREFIXES.iter().any(|p| core.starts_with(p))
+        && core != "microsoft teams"
+    {
+        return true;
+    }
+    // Optional chat apps in browser ONLY when the user explicitly enabled that app in Settings.
+    let has = |id: &str| enabled_apps.iter().any(|e| e == id);
+    if has("discord") && core.contains("discord") && (core.contains("voice") || core.contains("call") || core.contains("stage")) {
+        return true;
+    }
+    if has("whatsapp") && core.contains("whatsapp") && core.contains("call") {
+        return true;
+    }
+    if has("telegram") && core.contains("telegram") && core.contains("call") {
+        return true;
+    }
+    if has("viber") && (core.contains("messenger") || core.contains("viber")) && core.contains("call") {
+        return true;
+    }
+    false
+}
+
+/// Pure evaluator over visible windows `(exe_lower, title_lower, is_foreground)` for the specific
+/// browser exe(s) currently holding an active microphone session.
+fn evaluate_browser_windows(
+    capturing_exes: &HashSet<&str>,
+    windows: &[(String, String, bool)],
+    enabled_apps: &[String],
+) -> bool {
+    // If the user is actively focused on a non-call voice tab in the SAME capturing browser
+    // (e.g. ChatGPT Voice, Gemini, Google Docs, YouTube, Teams Chat), do NOT let a background
+    // meeting window in that browser falsely start a meeting.
+    for (exe, title, is_fg) in windows {
+        if *is_fg && capturing_exes.contains(exe.as_str()) && is_browser_non_call_title(title) {
+            return false;
+        }
+    }
+    windows
+        .iter()
+        .any(|(exe, title, _)| capturing_exes.contains(exe.as_str()) && is_browser_call_title(title, enabled_apps))
+}
+
+/// Snapshot all visible top-level windows as `(exe_lower, title_lower, is_foreground)`.
+fn visible_windows_snapshot() -> Vec<(String, String, bool)> {
+    struct Ctx {
+        fg: HWND,
+        out: Vec<(String, String, bool)>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx<'_>) };
-        if ctx.found {
-            return BOOL(0);
-        }
         if !unsafe { IsWindowVisible(hwnd).as_bool() } {
             return BOOL(1);
         }
@@ -295,31 +402,26 @@ fn browser_window_in_call(browser_exes: &[&str]) -> bool {
         if n <= 0 {
             return BOOL(1);
         }
-        let title = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
-        if !BROWSER_CALL_CUES.iter().any(|cue| title.contains(cue)) {
-            return BOOL(1);
-        }
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
         if let Some(path) = pid_exe_path(pid) {
             if let Some((_, exe)) = path.rsplit_once('\\') {
-                if ctx.exes.contains(&exe) {
-                    ctx.found = true;
-                    return BOOL(0);
-                }
+                let title = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+                let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+                ctx.out.push((exe.to_string(), title, hwnd == ctx.fg));
             }
         }
         BOOL(1)
     }
-    let mut ctx = Ctx { exes: browser_exes, found: false };
+    let mut ctx = Ctx { fg: unsafe { GetForegroundWindow() }, out: Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
     }
-    ctx.found
+    ctx.out
 }
 
 fn is_self(key: &str) -> bool {
-    key.ends_with("#seda.exe") || key.starts_with("disame.seda_")
+    key.ends_with("#seda.exe") || key.contains(".seda_")
 }
 
 fn is_webview_key(key: &str) -> bool {
@@ -395,13 +497,15 @@ fn active_audio_sessions(flow: EDataFlow) -> Option<Vec<AudioSession>> {
                     .to_lowercase();
                 let path = pid_exe_path(pid).unwrap_or_default();
                 let exe = path.rsplit('\\').next().unwrap_or_default().to_string();
-                if exe == "seda.exe" || session_id.contains("disame.seda_") {
+                if exe == "seda.exe" || session_id.contains(".seda_") {
                     continue;
                 }
+                // Default to 0.0 (silent) when the audio meter is unavailable so a dead-silent
+                // session on an unsupported driver never pretends to be loud call playback.
                 let peak = ctrl
                     .cast::<IAudioMeterInformation>()
                     .and_then(|m| m.GetPeakValue())
-                    .unwrap_or(1.0);
+                    .unwrap_or(0.0);
                 if seen.insert((pid, session_id.clone())) {
                     out.push(AudioSession { pid, exe, path, session_id, peak });
                 } else if let Some(existing) = out.iter_mut().find(|x| x.pid == pid && x.session_id == session_id) {
@@ -493,10 +597,27 @@ fn webview_parent_exes_from_map(procs: &HashMap<u32, (u32, String)>, self_pid: u
     parents
 }
 
+/// Check whether a WASAPI `session_id` contains `exe` as a standalone path/token segment
+/// (never matching `online.exe` for `line.exe` or `citizen.exe` for `zen.exe`).
+fn session_id_matches_exe(session_id: &str, exe: &str) -> bool {
+    let mut rest = session_id;
+    while let Some(pos) = rest.find(exe) {
+        let before_ok = pos == 0
+            || matches!(rest.as_bytes()[pos - 1], b'\\' | b'/' | b'|' | b'!' | b'#' | b' ');
+        let after_idx = pos + exe.len();
+        let after_ok = after_idx == rest.len()
+            || matches!(rest.as_bytes()[after_idx], b'%' | b'|' | b'\\' | b'/' | b' ' | b'\0');
+        if before_ok && after_ok {
+            return true;
+        }
+        rest = &rest[pos + 1..];
+    }
+    false
+}
+
 /// Pure matcher for a live WASAPI audio session against a `CallApp`, checking:
 /// 1. Direct process exe name (`ms-teams.exe`, `zoom.exe`, …)
-/// 2. MSIX package family prefix or exe name embedded in `session_id` or `path` (handles New Teams
-///    `MSTeams_8wekyb3d8bbwe` even when `OpenProcess` or parent walk cannot see inside AppContainer)
+/// 2. MSIX package family prefix or delimited exe name embedded in `session_id` or `path`
 /// 3. Non-Seda ancestor exe names (handles `msedgewebview2.exe` audio helpers spawned by Teams/Slack/RC).
 fn match_audio_session(
     app: &CallApp,
@@ -514,48 +635,25 @@ fn match_audio_session(
     if app.packages.iter().any(|p| session_id.contains(p) || path.contains(p)) {
         return true;
     }
-    if app.exes.iter().any(|e| session_id.contains(e)) {
+    if app.exes.iter().any(|e| session_id_matches_exe(session_id, e)) {
         return true;
     }
     false
 }
 
-/// Lowercased exe basenames of all visible top-level windows (used only as a fallback when a
-/// non-Seda `msedgewebview2.exe` is actively capturing microphone audio but Windows DCOM/AppModel
-/// reparented it under `svchost.exe`).
-fn visible_window_exes() -> HashSet<String> {
-    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-            return BOOL(1);
+/// Explicit call-window title check for WebView2-hosted desktop apps (used only when Windows
+/// reparented `msedgewebview2.exe` under `svchost.exe` so idle main windows never false-trigger).
+fn desktop_window_looks_like_call(app_id: &str, title_lower: &str) -> bool {
+    match app_id {
+        "teams" => {
+            !TEAMS_WEB_IDLE_PREFIXES.iter().any(|p| title_lower.starts_with(p))
+                && title_lower != "microsoft teams"
+                && (title_lower.contains("call")
+                    || title_lower.contains("meeting")
+                    || title_lower.contains(" | microsoft teams"))
         }
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
-        if pid != 0 {
-            if let Some(path) = pid_exe_path(pid) {
-                if let Some((_, exe)) = path.rsplit_once('\\') {
-                    let set = unsafe { &mut *(lparam.0 as *mut HashSet<String>) };
-                    set.insert(exe.to_string());
-                }
-            }
-        }
-        BOOL(1)
-    }
-    let mut set = HashSet::new();
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut set as *mut _ as isize));
-    }
-    set
-}
-
-fn log_diag_once(msg: String) {
-    if let Ok(mut last) = LAST_DIAG.lock() {
-        if last.as_deref() == Some(msg.as_str()) {
-            return;
-        }
-        *last = Some(msg.clone());
-    }
-    if !msg.is_empty() {
-        crate::log::log(msg);
+        "slack" => title_lower.contains("huddle"),
+        _ => title_lower.contains("call") || title_lower.contains("meeting") || title_lower.contains("phone"),
     }
 }
 
@@ -573,7 +671,13 @@ fn resolve_sessions<'a>(
             let Some(anc) = ancestors_for_pid(proc_map, s.pid, self_pid) else {
                 continue; // owned by Seda
             };
-            if s.exe == "msedgewebview2.exe" {
+            // Only flag generic-host reparented WebView2 (non-empty ancestors, all OS hosts);
+            // empty ancestors (missing/orphaned parent) or identified non-call apps (Outlook,
+            // Copilot, Widgets) must NEVER trigger the call-app fallback.
+            if s.exe == "msedgewebview2.exe"
+                && !anc.is_empty()
+                && anc.iter().all(|a| matches!(a.as_str(), "svchost.exe" | "runtimebroker.exe" | "sihost.exe" | "explorer.exe" | "msedgewebview2.exe"))
+            {
                 saw_webview = true;
             }
             out.push((s, anc));
@@ -587,6 +691,36 @@ fn resolve_sessions<'a>(
 /// Test mode only: pretend this app (an id from APPS) is on a call.
 pub static TEST_ACTIVE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
+/// Clear cached call-detection state (e.g. when the user changes Call apps or disables detection).
+pub fn reset_tracking() {
+    BROWSER_CALL_ACTIVE.store(false, Ordering::SeqCst);
+    if let Ok(mut g) = CAPTURE_TRACK.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = RENDER_TRACK.lock() {
+        *g = None;
+    }
+}
+
+/// Pure state updater for sustained mic (`eCapture`) call tracking: requires an app's capture
+/// session to remain active continuously for `>= CAPTURE_SUSTAIN` (3 s) before firing, eliminating
+/// brief device probes, Bluetooth HFP switches, and short voice searches.
+fn update_capture_track(
+    map: &mut HashMap<&'static str, Instant>,
+    present: &HashSet<&'static str>,
+    now: Instant,
+) -> HashSet<&'static str> {
+    map.retain(|id, _| present.contains(id));
+    let mut ready = HashSet::new();
+    for &id in present {
+        let first = *map.entry(id).or_insert(now);
+        if now.duration_since(first) >= CAPTURE_SUSTAIN {
+            ready.insert(id);
+        }
+    }
+    ready
+}
+
 /// Pure state updater for sustained audible `eRender` call tracking:
 /// - Drops any app whose `eRender` session closed (instant hang-up detection).
 /// - Starts tracking only when audible (`peak > RENDER_PEAK_THRESHOLD`), ignoring dead-silent sinks.
@@ -598,6 +732,7 @@ fn update_render_track(
     audible: &HashSet<&'static str>,
     now: Instant,
 ) -> HashSet<&'static str> {
+    const PRE_SUSTAIN_SILENCE_MAX: Duration = Duration::from_millis(2500);
     // Session closed -> remove immediately so call-end stops cleanly.
     map.retain(|id, _| present.contains(id));
     let mut ready = HashSet::new();
@@ -610,10 +745,12 @@ fn update_render_track(
             }
         } else if let Some(&(first, last)) = map.get(id) {
             let sustained = last.duration_since(first) >= RENDER_SUSTAIN;
-            let within_hold = now.duration_since(last) <= RENDER_SILENCE_HOLD;
-            if sustained && within_hold {
+            let silent_for = now.duration_since(last);
+            if sustained && silent_for <= RENDER_SILENCE_HOLD {
                 ready.insert(id);
-            } else if !within_hold {
+            } else if (!sustained && silent_for > PRE_SUSTAIN_SILENCE_MAX) || silent_for > RENDER_SILENCE_HOLD {
+                // Drop pre-sustain entries after >2.5 s silence so two spaced notification dings
+                // cannot accumulate wall time past RENDER_SUSTAIN and trigger a false call.
                 map.remove(id);
             }
         }
@@ -621,15 +758,35 @@ fn update_render_track(
     ready
 }
 
-/// Call apps active right now (Seda itself never counts), using live Windows Core Audio WASAPI as
-/// the authoritative source of truth for BOTH call start AND call end:
-/// 1. Live WASAPI capture (`eCapture`) across ALL active mics/headsets (instantly clears on hang-up).
-/// 2. Sustained audible (>= 4 s, peak > 0.0005) WASAPI playback (`eRender`) on dedicated desktop
-///    call apps (Teams, Zoom, Webex, RingCentral, 3CX, Phone Link…) so muted calls start AND dead
-///    silent WebView2 sinks left open after hanging up stop cleanly.
-/// 3. Windows Privacy Registry `ConsentStore\microphone` is used ONLY as a fallback when WASAPI
-///    enumeration fails, so stale `LastUsedTimeStop = 0` entries never block automatic stop.
-pub fn active() -> Vec<&'static CallApp> {
+fn log_diag_once(msg: String) {
+    if let Ok(mut last) = LAST_DIAG.lock() {
+        if last.as_deref() == Some(msg.as_str()) {
+            return;
+        }
+        *last = Some(msg.clone());
+    }
+    if !msg.is_empty() {
+        crate::log::log(msg);
+    }
+}
+
+/// Enabled call apps active right now (Seda itself never counts), using live Windows Core Audio
+/// WASAPI as the authoritative source of truth for BOTH call start AND call end:
+/// 1. Live WASAPI capture (`eCapture`) sustained >= 3 s across active mics/headsets, strictly
+///    limited to `enabled_apps` selected by the user.
+/// 2. For browser calls (`"browser"` enabled), requires an active live-call window in the SAME
+///    browser exe holding the mic (never matching idle chat/AI/docs tabs or another browser).
+/// 3. Sustained audible (>= 4 s, real peak > 0.0005) WASAPI playback (`eRender`) on dedicated
+///    enabled desktop call apps so muted calls start AND silent sinks after hanging up stop.
+/// 4. Windows Privacy Registry `ConsentStore\microphone` is used ONLY as a fallback when WASAPI
+///    enumeration fails.
+pub fn active(enabled_apps: &[String]) -> Vec<&'static CallApp> {
+    let is_enabled = |id: &str| enabled_apps.iter().any(|e| e == id);
+    if enabled_apps.is_empty() && TEST_ACTIVE.lock().is_none() {
+        reset_tracking();
+        return Vec::new();
+    }
+
     let cap_opt = active_audio_sessions(eCapture);
     let wasapi_ok = cap_opt.is_some();
     let capture_sessions = cap_opt.unwrap_or_default();
@@ -661,7 +818,7 @@ pub fn active() -> Vec<&'static CallApp> {
     let (cap_resolved, webview_mic_wasapi) = resolve_sessions(&capture_sessions, &proc_map, self_pid);
     let (ren_resolved, _) = resolve_sessions(&render_sessions, &proc_map, self_pid);
 
-    let any_reg_candidate = !wasapi_ok && (users.iter().any(|k| APPS.iter().any(|a| matches(a, k))) || !wv_parents.is_empty());
+    let any_reg_candidate = !wasapi_ok && (users.iter().any(|k| APPS.iter().any(|a| is_enabled(a.id) && matches(a, k))) || !wv_parents.is_empty());
     let live = if any_reg_candidate {
         running_processes()
     } else {
@@ -671,11 +828,13 @@ pub fn active() -> Vec<&'static CallApp> {
         None
     };
 
-    // Track sustained audible playback on dedicated desktop call apps so muted calls auto-start
-    // AND dead-silent Chromium/WebView2 audio sinks after hanging up auto-stop.
+    let now = Instant::now();
+
+    // Track sustained audible playback on ENABLED dedicated desktop call apps so muted calls
+    // auto-start AND dead-silent sinks after hanging up auto-stop.
     let mut render_present: HashSet<&'static str> = HashSet::new();
     let mut render_audible: HashSet<&'static str> = HashSet::new();
-    for a in APPS.iter().filter(|a| MUTED_RENDER_CALL_APPS.contains(&a.id)) {
+    for a in APPS.iter().filter(|a| is_enabled(a.id) && MUTED_RENDER_CALL_APPS.contains(&a.id)) {
         for (s, anc) in &ren_resolved {
             if match_audio_session(a, &s.exe, &s.path, &s.session_id, anc) {
                 render_present.insert(a.id);
@@ -686,54 +845,99 @@ pub fn active() -> Vec<&'static CallApp> {
         }
     }
     let sustained_render: HashSet<&'static str> = {
-        let now = Instant::now();
         let mut guard = RENDER_TRACK.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
         update_render_track(map, &render_present, &render_audible, now)
     };
 
+    // First pass: collect raw capture candidates among ENABLED apps (so sustained capture tracking
+    // ignores < 3 s mic probes / Bluetooth HFP switches / voice commands).
+    let mut capture_candidates: HashSet<&'static str> = HashSet::new();
     let mut browser_mic = false;
-    let mut out: Vec<&'static CallApp> = APPS
+    let mut browser_capturing_exes: HashSet<&str> = HashSet::new();
+    let mut windows_cache: Option<Vec<(String, String, bool)>> = None;
+
+    for a in APPS.iter().filter(|a| is_enabled(a.id)) {
+        let matched_caps: Vec<&AudioSession> = cap_resolved
+            .iter()
+            .filter(|(s, anc)| match_audio_session(a, &s.exe, &s.path, &s.session_id, anc))
+            .map(|(s, _)| *s)
+            .collect();
+        let via_wasapi_cap = !matched_caps.is_empty();
+        let via_reg = !wasapi_ok && users.iter().any(|k| matches(a, k) && is_alive(a, k, &live));
+        let via_webview = !wasapi_ok && !wv_parents.is_empty() && a.exes.iter().any(|exe| wv_parents.contains(*exe));
+        if !via_wasapi_cap && !via_reg && !via_webview {
+            continue;
+        }
+        if a.id == "browser" {
+            browser_mic = true;
+            for s in &matched_caps {
+                if !s.exe.is_empty() {
+                    browser_capturing_exes.insert(s.exe.as_str());
+                }
+            }
+            if browser_capturing_exes.is_empty() {
+                for k in &users {
+                    if let Some((_, exe)) = k.rsplit_once('#') {
+                        if let Some(&known) = a.exes.iter().find(|&&e| e == exe) {
+                            browser_capturing_exes.insert(known);
+                        }
+                    }
+                }
+            }
+            let wins = windows_cache.get_or_insert_with(visible_windows_snapshot);
+            if evaluate_browser_windows(&browser_capturing_exes, wins, enabled_apps) {
+                capture_candidates.insert(a.id);
+            } else if BROWSER_CALL_ACTIVE.load(Ordering::SeqCst) {
+                // Already confirmed in-call earlier on this continuous mic session (e.g., user
+                // switched to Docs/Jira mid-meeting): keep active until the browser releases mic.
+                capture_candidates.insert(a.id);
+            }
+        } else {
+            capture_candidates.insert(a.id);
+        }
+    }
+
+    // Last-resort corroborated fallback for DCOM/svchost-reparented WebView2 calls: ONLY matches
+    // an ENABLED WebView2 host app that ALSO has either audible speaker playback OR a visible
+    // call-specific window title (never an idle Teams/Slack main window).
+    if capture_candidates.is_empty() && (webview_mic_wasapi || (!wasapi_ok && webview_mic_reg)) {
+        let wins = windows_cache.get_or_insert_with(visible_windows_snapshot);
+        for a in APPS.iter().filter(|a| is_enabled(a.id) && WEBVIEW_HOST_APPS.contains(&a.id)) {
+            let corroborated_audio = render_audible.contains(a.id);
+            let corroborated_window = wins.iter().any(|(exe, title, _)| {
+                a.exes.contains(&exe.as_str()) && desktop_window_looks_like_call(a.id, title)
+            });
+            if corroborated_audio || corroborated_window {
+                capture_candidates.insert(a.id);
+            }
+        }
+    }
+
+    let sustained_capture: HashSet<&'static str> = {
+        let mut guard = CAPTURE_TRACK.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        update_capture_track(map, &capture_candidates, now)
+    };
+
+    if sustained_capture.contains("browser") {
+        BROWSER_CALL_ACTIVE.store(true, Ordering::SeqCst);
+    } else if !browser_mic {
+        BROWSER_CALL_ACTIVE.store(false, Ordering::SeqCst);
+    }
+
+    let out: Vec<&'static CallApp> = APPS
         .iter()
         .filter(|a| {
             if test.as_deref() == Some(a.id) {
                 return true;
             }
-            let via_wasapi_cap = cap_resolved
-                .iter()
-                .any(|(s, anc)| match_audio_session(a, &s.exe, &s.path, &s.session_id, anc));
-            let via_reg = !wasapi_ok && users.iter().any(|k| matches(a, k) && is_alive(a, k, &live));
-            let via_webview = !wasapi_ok && !wv_parents.is_empty() && a.exes.iter().any(|exe| wv_parents.contains(*exe));
-            let via_muted_render = sustained_render.contains(a.id);
-            if !via_wasapi_cap && !via_reg && !via_webview && !via_muted_render {
+            if !is_enabled(a.id) {
                 return false;
             }
-            if a.id == "browser" && (via_wasapi_cap || via_reg) {
-                browser_mic = true;
-                if browser_window_in_call(a.exes) {
-                    BROWSER_CALL_ACTIVE.store(true, Ordering::SeqCst);
-                    return true;
-                }
-                return BROWSER_CALL_ACTIVE.load(Ordering::SeqCst);
-            }
-            true
+            sustained_capture.contains(a.id) || sustained_render.contains(a.id)
         })
         .collect();
-
-    // Last-resort fallback for MSIX/DCOM WebView2 calls: only triggered by an active WASAPI
-    // capture session (or ConsentStore if WASAPI is unavailable), never a stale registry entry.
-    if out.is_empty() && (webview_mic_wasapi || (!wasapi_ok && webview_mic_reg)) {
-        let vis = visible_window_exes();
-        for a in APPS.iter().filter(|a| WEBVIEW_HOST_APPS.contains(&a.id)) {
-            if a.exes.iter().any(|e| vis.contains(*e)) {
-                out.push(a);
-            }
-        }
-    }
-
-    if !browser_mic {
-        BROWSER_CALL_ACTIVE.store(false, Ordering::SeqCst);
-    }
 
     // Emit one deduped diagnostic line whenever active mic/capture sessions appear without matching
     // any call app, so `seda.log` immediately reveals unknown exes/package IDs on user PCs.
@@ -758,8 +962,20 @@ pub fn active() -> Vec<&'static CallApp> {
         items.dedup();
         log_diag_once(format!("mic active (no call app matched): {}", items.join(", ")));
     } else if !out.is_empty() {
-        let names: Vec<&str> = out.iter().map(|a| a.id).collect();
-        log_diag_once(format!("call audio active: {}", names.join(", ")));
+        let reasons: Vec<String> = out
+            .iter()
+            .map(|a| {
+                let via = if test.as_deref() == Some(a.id) {
+                    "test"
+                } else if sustained_capture.contains(a.id) {
+                    "mic"
+                } else {
+                    "speaker"
+                };
+                format!("{}:{via}", a.id)
+            })
+            .collect();
+        log_diag_once(format!("call audio active: {}", reasons.join(", ")));
     } else {
         log_diag_once(String::new());
     }
@@ -897,5 +1113,119 @@ mod tests {
         let _ = update_render_track(&mut map, &present, &audible, t0 + Duration::from_secs(20));
         assert!(update_render_track(&mut map, &present, &audible, t0 + Duration::from_secs(25)).contains("teams"));
         assert!(update_render_track(&mut map, &empty, &empty, t0 + Duration::from_secs(26)).is_empty());
+    }
+
+    #[test]
+    fn render_track_rejects_spaced_notification_dings() {
+        let mut map = HashMap::new();
+        let present = HashSet::from(["teams"]);
+        let audible = HashSet::from(["teams"]);
+        let empty = HashSet::new();
+        let t0 = Instant::now();
+        // Ding #1 at t=0
+        assert!(update_render_track(&mut map, &present, &audible, t0).is_empty());
+        // Silence for 3s (> 2.5s pre-sustain timeout) drops the entry.
+        assert!(update_render_track(&mut map, &present, &empty, t0 + Duration::from_secs(3)).is_empty());
+        // Ding #2 at t=6s starts fresh and must NOT falsely trigger a call.
+        assert!(update_render_track(&mut map, &present, &audible, t0 + Duration::from_secs(6)).is_empty());
+    }
+
+    #[test]
+    fn resolve_sessions_only_flags_unattributed_webview2() {
+        let mut procs = HashMap::new();
+        procs.insert(100, (1, "outlook.exe".into()));
+        procs.insert(101, (100, "msedgewebview2.exe".into()));
+        procs.insert(200, (1, "svchost.exe".into()));
+        procs.insert(201, (200, "msedgewebview2.exe".into()));
+
+        let outlook_sess = vec![AudioSession { pid: 101, exe: "msedgewebview2.exe".into(), path: String::new(), session_id: String::new(), peak: 0.2 }];
+        let (_, saw_wv_outlook) = resolve_sessions(&outlook_sess, &procs, 999);
+        assert!(!saw_wv_outlook, "Outlook-owned WebView2 must not trigger generic call fallback");
+
+        let svchost_sess = vec![AudioSession { pid: 201, exe: "msedgewebview2.exe".into(), path: String::new(), session_id: String::new(), peak: 0.2 }];
+        let (_, saw_wv_svchost) = resolve_sessions(&svchost_sess, &procs, 999);
+        assert!(saw_wv_svchost, "svchost-parented WebView2 should allow fallback");
+
+        // Orphan/unresolvable WebView2 (empty ancestors) must NOT vacuously trigger fallback.
+        let orphan_sess = vec![AudioSession { pid: 555, exe: "msedgewebview2.exe".into(), path: String::new(), session_id: String::new(), peak: 0.2 }];
+        let (_, saw_wv_orphan) = resolve_sessions(&orphan_sess, &procs, 999);
+        assert!(!saw_wv_orphan, "empty ancestor set must not trigger WebView2 fallback");
+    }
+
+    #[test]
+    fn browser_call_detection_blocks_non_calls_cross_browser_bleed_and_disabled_chat_apps() {
+        let enabled_default: Vec<String> = vec!["teams".into(), "zoom".into(), "browser".into(), "slack".into()];
+        let chrome: HashSet<&str> = HashSet::from(["chrome.exe"]);
+
+        // Non-call pages, idle chat tabs, bare brand words, and landing pages must NOT trigger.
+        for title in [
+            "chatgpt - google chrome",
+            "gemini - google chrome",
+            "chat | microsoft teams - google chrome",
+            "calendar | microsoft teams - google chrome",
+            "activity | microsoft teams - google chrome",
+            "general - acme - slack - google chrome",
+            "whatsapp - google chrome",
+            "zoom support - google chrome",
+            "css zoom property - mdn - google chrome",
+            "google meet - google chrome",
+            "conference schedule 2026 - google chrome",
+            "my email web client - google chrome",
+        ] {
+            assert!(!is_browser_call_title(title, &enabled_default), "false positive on title: {title}");
+        }
+
+        // Real active browser meetings MUST match.
+        for title in [
+            "meet - abc-defg-hij - google chrome",
+            "sprint sync | microsoft teams - google chrome",
+            "zoom meeting - google chrome",
+            "slack huddle - engineering - google chrome",
+            "jitsi meet - google chrome",
+        ] {
+            assert!(is_browser_call_title(title, &enabled_default), "missed live meeting title: {title}");
+        }
+
+        // Cross-browser isolation: Chrome using mic must NOT match a meeting open in Edge.
+        let edge_meet = vec![("msedge.exe".into(), "meet - abc-defg-hij - microsoft edge".into(), false)];
+        assert!(!evaluate_browser_windows(&chrome, &edge_meet, &enabled_default));
+
+        // Foreground non-call veto: ChatGPT in foreground Chrome blocks a stale background Meet window.
+        let fg_chatgpt_bg_meet = vec![
+            ("chrome.exe".into(), "chatgpt - google chrome".into(), true),
+            ("chrome.exe".into(), "meet - abc-defg-hij - google chrome".into(), false),
+        ];
+        assert!(!evaluate_browser_windows(&chrome, &fg_chatgpt_bg_meet, &enabled_default));
+
+        // Discord/WhatsApp in browser respect Settings toggles.
+        assert!(!is_browser_call_title("discord | voice connected - google chrome", &enabled_default));
+        let mut with_discord = enabled_default.clone();
+        with_discord.push("discord".into());
+        assert!(is_browser_call_title("discord | voice connected - google chrome", &with_discord));
+    }
+
+    #[test]
+    fn capture_track_sustains_3s_and_boundaries_block_substring_exes() {
+        let mut map = HashMap::new();
+        let present = HashSet::from(["teams"]);
+        let empty = HashSet::new();
+        let t0 = Instant::now();
+        assert!(update_capture_track(&mut map, &present, t0).is_empty());
+        assert!(update_capture_track(&mut map, &present, t0 + Duration::from_secs(2)).is_empty());
+        assert!(update_capture_track(&mut map, &present, t0 + Duration::from_secs(3)).contains("teams"));
+        assert!(update_capture_track(&mut map, &empty, t0 + Duration::from_secs(4)).is_empty());
+        assert!(update_capture_track(&mut map, &present, t0 + Duration::from_secs(5)).is_empty());
+
+        // Delimited exe matching in WASAPI session IDs
+        assert!(!session_id_matches_exe(r"{0.0.1}|\device\online.exe%b123", "line.exe"));
+        assert!(!session_id_matches_exe(r"{0.0.1}|\device\citizen.exe%b123", "zen.exe"));
+        assert!(session_id_matches_exe(r"{0.0.1}|\device\line.exe%b123", "line.exe"));
+
+        // Desktop WebView2 call window check rejects idle main windows
+        assert!(!desktop_window_looks_like_call("teams", "chat | microsoft teams"));
+        assert!(!desktop_window_looks_like_call("teams", "microsoft teams"));
+        assert!(desktop_window_looks_like_call("teams", "weekly sync | microsoft teams"));
+        assert!(!desktop_window_looks_like_call("slack", "general - acme - slack"));
+        assert!(desktop_window_looks_like_call("slack", "huddle - general - slack"));
     }
 }

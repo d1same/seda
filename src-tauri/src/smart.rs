@@ -34,22 +34,44 @@ pub fn email_phrases(email: &str) -> Vec<(&'static str, String)> {
 
 fn replace_phrase(text: &str, phrase: &str, paste: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = text.to_lowercase().chars().collect();
+    // Map each lowercased char back to its original char index so multi-char lowercase expansions
+    // (such as Turkish 'İ' -> 'i' + '\u{0307}') never desync slice offsets.
+    let mut lower: Vec<char> = Vec::with_capacity(chars.len());
+    let mut lower_to_orig: Vec<usize> = Vec::with_capacity(chars.len());
+    let mut orig_to_lower: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+    for (idx, &c) in chars.iter().enumerate() {
+        orig_to_lower.push(lower.len());
+        for lc in c.to_lowercase() {
+            lower.push(lc);
+            lower_to_orig.push(idx);
+        }
+    }
+    orig_to_lower.push(lower.len());
     let needle: Vec<char> = phrase.to_lowercase().chars().collect();
     if needle.is_empty() {
         return text.to_string();
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        let end = i + needle.len();
-        if end <= lower.len() && lower[i..end] == needle[..] && bounded(&chars, i, end) {
-            out.push_str(paste);
-            i = end;
-        } else {
-            out.push(chars[i]);
-            i += 1;
+        let li = orig_to_lower[i];
+        let lend = li + needle.len();
+        if lend <= lower.len() && lower[li..lend] == needle[..] {
+            // Ensure match ends on a full original character boundary.
+            let orig_end = if lend == lower.len() {
+                chars.len()
+            } else {
+                let next_orig = lower_to_orig[lend];
+                if orig_to_lower[next_orig] == lend { next_orig } else { usize::MAX }
+            };
+            if orig_end != usize::MAX && bounded(&chars, i, orig_end) {
+                out.push_str(paste);
+                i = orig_end;
+                continue;
+            }
         }
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }
@@ -94,6 +116,7 @@ pub fn display_name(full: &str) -> String {
 /// Drop the user, and drop repeated names.
 pub fn other_people(names: &[String], user_name: &str, email: &str) -> Vec<String> {
     let user = user_name.trim().to_lowercase();
+    let user_words: Vec<&str> = user.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let email = email.trim().to_lowercase();
     let mut out = Vec::new();
     for name in names {
@@ -102,7 +125,10 @@ pub fn other_people(names: &[String], user_name: &str, email: &str) -> Vec<Strin
             continue;
         }
         let low = trimmed.to_lowercase();
-        if !user.is_empty() && (low == user || low.contains(&user)) {
+        let name_words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let is_user = !user.is_empty()
+            && (low == user || (!user_words.is_empty() && user_words.iter().all(|uw| name_words.contains(uw))));
+        if is_user {
             continue;
         }
         if !email.is_empty() && low.contains(&email) {
@@ -141,102 +167,40 @@ pub fn people_header(people: &[String]) -> String {
     }
 }
 
-/// Outlook's JSON: {"subject":"...","people":["A","B"]}.
+fn sanitize_meta(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max_chars).collect()
+}
+
+/// Outlook's JSON: {"subject":"...","people":["A","B"]} (PowerShell collapses a 1-item list into a string).
 pub fn parse_appointment(json: &str) -> Option<Appointment> {
-    let json = json.trim();
+    let json = json.trim().trim_start_matches('\u{feff}');
     if json.is_empty() {
         return None;
     }
-    let subject = json_string(json, "subject").unwrap_or_default();
-    let people = json_array(json, "people");
-    if subject.trim().is_empty() && people.is_empty() {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let subject = val.get("subject").and_then(|v| v.as_str()).map(|s| sanitize_meta(s, 160)).unwrap_or_default();
+    let people: Vec<String> = match val.get("people") {
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| sanitize_meta(s, 80))
+            .filter(|s| !s.is_empty())
+            .take(40)
+            .collect(),
+        Some(serde_json::Value::String(s)) => {
+            let clean = sanitize_meta(s, 80);
+            if clean.is_empty() { Vec::new() } else { vec![clean] }
+        }
+        _ => Vec::new(),
+    };
+    if subject.is_empty() && people.is_empty() {
         return None;
     }
-    Some(Appointment { subject: subject.trim().to_string(), people })
-}
-
-fn json_string(json: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{key}\"");
-    let at = json.find(&pattern)?;
-    let rest = json[at + pattern.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    Some(unescape(rest))
-}
-
-fn json_array(json: &str, key: &str) -> Vec<String> {
-    let pattern = format!("\"{key}\"");
-    let Some(at) = json.find(&pattern) else { return Vec::new() };
-    let rest = json[at + pattern.len()..].trim_start();
-    let Some(rest) = rest.strip_prefix(':').map(str::trim_start) else { return Vec::new() };
-    // PowerShell collapses a one-person list into a string: "people":"Bob".
-    if !rest.starts_with('[') {
-        let Some(body) = rest.strip_prefix('"') else { return Vec::new() };
-        let value = unescape(body);
-        return if value.is_empty() { Vec::new() } else { vec![value] };
-    }
-    let Some(rest) = rest.strip_prefix('[').map(str::trim_start) else { return Vec::new() };
-    let mut out = Vec::new();
-    let mut left = rest;
-    while let Some(start) = left.find('"') {
-        let body = &left[start + 1..];
-        let value = unescape(body);
-        let used = scan_string_len(body).max(1);
-        if !value.is_empty() {
-            out.push(value);
-        }
-        left = body.get(used..).unwrap_or("");
-        if left.trim_start().starts_with(']') {
-            break;
-        }
-    }
-    out
-}
-
-/// Bytes consumed inside a JSON string body, not counting the opening quote. Stops at the closing quote.
-fn scan_string_len(body: &str) -> usize {
-    let mut escaped = false;
-    for (i, c) in body.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if c == '"' {
-            return i + c.len_utf8();
-        }
-    }
-    body.len()
-}
-
-fn unescape(body: &str) -> String {
-    let mut out = String::new();
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            break;
-        }
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(ch);
-                }
-            }
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
+    Some(Appointment { subject, people })
 }
 
 /// Parsed spoken translation command (e.g. "Translate to Greek: good morning").
@@ -251,7 +215,8 @@ pub struct TranslateCmd {
 const TRANSLATE_LANGS: &[(&str, &str, &str, &[&str])] = &[
     ("en", "English", "English", &["english", "αγγλικά", "αγγλικα", "انگلیسی", "inglés", "ingles", "英文", "英语"]),
     ("el", "Greek", "Greek", &["greek", "ελληνικά", "ελληνικα", "یونانی", "griego", "希腊语", "希腊文"]),
-    ("zh", "Chinese (Simplified)", "Chinese", &["simplified chinese", "traditional chinese", "mandarin chinese", "chinese", "mandarin", "中文", "汉语", "普通话", "چینی", "chino", "κινεζικά", "κινεζικα"]),
+    ("zh-TW", "Chinese (Traditional)", "Traditional Chinese", &["traditional chinese", "繁體中文", "繁体中文"]),
+    ("zh", "Chinese (Simplified)", "Chinese", &["simplified chinese", "mandarin chinese", "chinese", "mandarin", "中文", "汉语", "普通话", "چینی", "chino", "κινεζικά", "κινεζικα"]),
     ("fa", "Persian (Farsi)", "Persian", &["persian", "farsi", "فارسی", "پارسی", "persa", "περσικά", "περσικα", "波斯语"]),
     ("es", "Spanish", "Spanish", &["spanish", "español", "espanol", "اسپانیایی", "ισπανικά", "ισπανικα", "西班牙语"]),
     ("fr", "French", "French", &["french", "français", "francais", "فرانسوی", "فرانسه", "francés", "frances", "γαλλικά", "γαλλικα", "法语"]),
@@ -505,5 +470,23 @@ mod tests {
         assert!(parse_translate_command("Please translate this document to Chinese.").is_none());
         assert!(parse_translate_command("Translate to Spanish.").is_none());
         assert!(parse_translate_command("Translate to Klingon, hello world").is_none());
+
+        let zhtw = parse_translate_command("Translate to Traditional Chinese: Hello team").unwrap();
+        assert_eq!(zhtw.lang_code, "zh-TW");
+        assert_eq!(zhtw.body, "Hello team");
+    }
+
+    #[test]
+    fn parse_appointment_and_name_matching_edge_cases() {
+        // Subject containing literal `"people"` and surrogate-pair emoji must parse cleanly via serde_json.
+        let appt = parse_appointment(r#"{"subject":"Hiring \"people\" \uD83D\uDE80","people":["Samantha Lee","Sam Smith"]}"#).unwrap();
+        assert_eq!(appt.subject, "Hiring \"people\" 🚀");
+        assert_eq!(appt.people, vec!["Samantha Lee".to_string(), "Sam Smith".to_string()]);
+        // Whole-word user filtering: user "Sam" drops "Sam Smith" but keeps "Samantha Lee".
+        let filtered = other_people(&appt.people, "Sam", "");
+        assert_eq!(filtered, vec!["Samantha Lee".to_string()]);
+        // Unicode case-folding ('İ' -> 'i' + combining dot) must not panic or misalign replace_phrase.
+        let expanded = expand_snippets("İstanbul my email here", &[("my email", "sam@example.com")]);
+        assert_eq!(expanded, "İstanbul sam@example.com here");
     }
 }
