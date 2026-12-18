@@ -61,7 +61,15 @@ pub fn hardware() -> Hardware {
     // Integrated GPUs report little dedicated memory and borrow system RAM instead.
     // AMD/Intel integrated GPUs reserve a few GB of RAM as "dedicated" but mostly borrow shared memory.
     let integrated = vram < 4_500_000_000 && shared > vram * 2;
-    let recommended = if ram_gb >= 15.0 { "full" } else if ram_gb >= 7.5 { "light" } else { "speech" };
+    // Recommend Gemma 4 E4B ("full", ~5.8 GB active RAM) only on 24 GB+ RAM PCs or discrete GPUs
+    // with >= 8 GB VRAM; 16 GB laptops stay snappy and avoid swap thrashing with Gemma 4 E2B ("light").
+    let recommended = if ram_gb >= 23.0 || (!integrated && vram >= 7_500_000_000) {
+        "full"
+    } else if ram_gb >= 7.5 {
+        "light"
+    } else {
+        "speech"
+    };
     Hardware { gpu, vram_gb: vram as f32 / 1e9, ram_gb, integrated, recommended }
 }
 

@@ -2,22 +2,22 @@
 //! language fixed (auto-detect breaks with a trimmed window), audio_ctx = clip length + 5 s.
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
+use std::time::{Duration, Instant};
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext, WhisperVadContextParams,
     WhisperVadParams,
 };
 
 pub struct Asr {
-    #[allow(dead_code)] // Owns the whisper.cpp context backing `state`.
     ctx: WhisperContext,
     /// Running on the graphics card. On CPU we use greedy decoding; on GPU we also retry low-confidence
     /// accented or noisy clips with beam search.
     pub gpu: bool,
     /// Silero voice-activity detector, if its model sits next to the speech model.
     vad: Option<Mutex<WhisperVadContext>>,
-    /// Single reusable whisper.cpp decode state (also serializes GPU/CPU decodes so live meetings
-    /// and dictations never race and Vulkan never allocates/frees ~900 MB compute graphs per clip).
-    state: Mutex<WhisperState>,
+    /// Reusable greedy decode state kept warm while actively dictating/in a meeting (0 ms per-clip
+    /// alloc overhead) and evicted after idle (`evict_idle_state`) to free ~900 MB of RAM/VRAM.
+    state: Mutex<Option<(WhisperState, Instant)>>,
 }
 
 /// Less real speech than this (after the detector) is treated as "nothing said".
@@ -45,17 +45,17 @@ const SOFT_HALLUCINATIONS: &[&str] = &[
     "ευχαριστώ", "αντίο", "γεια", "谢谢", "再见", "拜拜", "嗯",
 ];
 
-/// Below this Farsi-decode confidence, also try English. Tuned on the bake-off clips:
-/// Farsi/mixed speech scored 0.94–0.99, pure English decoded as Farsi scored 0.72–0.80.
-const FALLBACK_BELOW: f32 = 0.90;
+/// Below this Farsi-decode confidence, also try English. Real Persian text already passes
+/// `looks_like_persian()`, so 0.82 avoids redundant 2nd English passes on normal accented Farsi
+/// while pure English spoken into the Persian model still falls back via `!looks_like_persian()`.
+const FALLBACK_BELOW: f32 = 0.82;
 /// Below this confidence on other non-English languages, also check English for code-switching.
-const OTHER_FALLBACK_BELOW: f32 = 0.74;
-/// Below this confidence on GPU, run a beam-search rescue pass (beam_size = 4). Accented speech
-/// and compressed remote meeting voices that greedy mishears typically score below 0.80, while
-/// clean speech stays on the single fast greedy pass.
-const BEAM_RESCUE_BELOW: f32 = 0.80;
+const OTHER_FALLBACK_BELOW: f32 = 0.72;
+/// Below this confidence on GPU, run a fast beam-search rescue pass (`beam_size = 2`).
+/// Keeps normal accented speech on the single fast greedy pass while still rescuing garbled clips.
+const BEAM_RESCUE_BELOW: f32 = 0.70;
 /// On CPU-only machines, still rescue very uncertain clips with a lightweight beam_size = 2 pass.
-const CPU_BEAM_RESCUE_BELOW: f32 = 0.68;
+const CPU_BEAM_RESCUE_BELOW: f32 = 0.65;
 /// Coupled noise filter: allows heavily accented speech (low no_speech + moderate conf) while
 /// still rejecting background noise and silence hallucinations.
 const NO_SPEECH_HARD: f32 = 0.78;
@@ -75,7 +75,6 @@ impl Asr {
         // Flash attention stays off: on an AMD Radeon 680M it was slower and less accurate.
         p.flash_attn(false);
         let ctx = WhisperContext::new_with_params(path, p).map_err(|e| anyhow!("Could not load speech model: {e:?}"))?;
-        let state = ctx.create_state().map_err(|e| anyhow!("Could not initialize speech state: {e:?}"))?;
         let vad_path = crate::setup::vad_path(path);
         let vad = WhisperVadContext::new(&vad_path.to_string_lossy(), WhisperVadContextParams::default()).ok().map(Mutex::new);
         crate::log::log(format!(
@@ -83,15 +82,32 @@ impl Asr {
             if gpu { "GPU" } else { "CPU" },
             if vad.is_some() { "on" } else { "missing, noise filter weaker" }
         ));
-        Ok(Self { ctx, gpu, vad, state: Mutex::new(state) })
+        Ok(Self { ctx, gpu, vad, state: Mutex::new(None) })
+    }
+
+    /// Release the cached `WhisperState` (~900 MB of Vulkan/CPU buffers) once Seda has been idle
+    /// for at least `max_idle`. Next dictation recreates it transparently.
+    pub fn evict_idle_state(&self, max_idle: Duration) -> bool {
+        let Some(mut guard) = self.state.try_lock() else {
+            return false;
+        };
+        if let Some((_, last_used)) = guard.as_ref() {
+            if last_used.elapsed() >= max_idle {
+                *guard = None;
+                return true;
+            }
+        }
+        false
     }
 
     /// Runs a real 1-second silent decode bypassing VAD so Vulkan compiles its shaders on startup
-    /// (and any GPU driver crash triggers CPU fallback right away instead of on the first dictation).
+    /// (and any GPU driver crash triggers CPU fallback right away instead of on the first dictation),
+    /// then drops the temporary state so idle RAM stays minimal until the user starts talking.
     pub fn warmup(&self, language: &str) -> Result<()> {
         let lang = if language.is_empty() { "auto" } else { language };
         let silence = vec![0.0f32; crate::audio::RATE as usize];
         let _ = self.decode(&silence, lang, &[], "", 0)?;
+        *self.state.lock() = None;
         Ok(())
     }
 
@@ -102,6 +118,12 @@ impl Asr {
         let vad = self.vad.as_ref()?;
         let rate = crate::audio::RATE as f32;
         if (audio.len() as f32) < rate * 2.5 {
+            return None;
+        }
+        // Fast tail-energy skip: if the speaker is clearly talking in the last 0.6 s, a 0.7 s
+        // trailing pause cannot exist yet — skip normalizing & running Silero VAD on the full buffer.
+        let tail_samples = (crate::audio::RATE as usize * 6) / 10;
+        if audio.len() > tail_samples && crate::audio::rms(&audio[audio.len() - tail_samples..]) > 0.025 {
             return None;
         }
         let norm = crate::audio::normalize_for_asr(audio);
@@ -182,10 +204,10 @@ impl Asr {
             }
         };
 
-        // Accent & meeting-speaker rescue: when greedy decode is uncertain, empty on real speech,
-        // or looped, retry with beam search (beam_size = 4 on GPU, 2 on CPU).
+        // Accent & meeting-speaker rescue: when greedy decode is genuinely uncertain, empty on real
+        // speech, or looped, retry with fast beam_size = 2 (keeps latency tight & avoids 4x KV bloat).
         let rescue_threshold = if self.gpu { BEAM_RESCUE_BELOW } else { CPU_BEAM_RESCUE_BELOW };
-        let rescue_beams = if self.gpu { 4 } else { 2 };
+        let rescue_beams = 2;
         if best.conf < rescue_threshold
             || looping(&best.text)
             || (best.text.trim().is_empty() && best.no_speech < 0.65)
@@ -225,7 +247,7 @@ impl Asr {
     /// One decode: the text, its confidence (mean token probability, 0–1) and Whisper's
     /// probability that the clip holds no speech at all. `beam_size == 0` uses fast greedy decoding.
     fn decode(&self, audio: &[f32], language: &str, vocab: &[String], context_hint: &str, beam_size: i32) -> Result<Decoded> {
-        let mut state = self.state.lock();
+        let mut guard = self.state.lock();
         let secs = audio.len() as f32 / crate::audio::RATE as f32;
         let strategy = if beam_size > 1 {
             SamplingStrategy::BeamSearch { beam_size, patience: -1.0 }
@@ -269,6 +291,21 @@ impl Asr {
             &padded
         } else {
             audio
+        };
+        // Beam-search rescue uses a temporary state so its larger beam KV buffers are freed right
+        // away instead of permanently inflating the reusable greedy state.
+        let mut temp_beam_state;
+        let state: &mut WhisperState = if beam_size > 1 {
+            temp_beam_state = self.ctx.create_state().map_err(|e| anyhow!("Could not initialize speech state: {e:?}"))?;
+            &mut temp_beam_state
+        } else {
+            if guard.is_none() {
+                let s = self.ctx.create_state().map_err(|e| anyhow!("Could not initialize speech state: {e:?}"))?;
+                *guard = Some((s, Instant::now()));
+            }
+            let (s, last_used) = guard.as_mut().expect("state initialized above");
+            *last_used = Instant::now();
+            s
         };
         state.full(params, input).map_err(|e| anyhow!("Transcription failed: {e:?}"))?;
         let (mut sum, mut n) = (0.0f32, 0u32);

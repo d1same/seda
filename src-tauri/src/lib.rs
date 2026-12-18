@@ -1238,8 +1238,9 @@ const CORRECTION_CUES: &[&str] = &[
 const AI_BUSY: &str = "Seda is writing meeting notes right now. Try again in a minute.";
 
 /// Below this Whisper confidence, "smart" polish automatically invokes the writing AI so
-/// accented words or phonetic ASR mishearings get repaired from sentence context.
-const SMART_POLISH_CONF_BELOW: f32 = 0.88;
+/// genuinely uncertain or garbled speech gets repaired from sentence context, without slowing down
+/// or waking the 5 GB writing AI on clean/lightly accented sentences (typically 0.76–0.98 conf).
+const SMART_POLISH_CONF_BELOW: f32 = 0.74;
 
 /// "Smart" polish: the writing AI runs when it changes something that matters — a
 /// self-correction or filler words, a long email/ticket that needs layout, or lower Whisper
@@ -2116,18 +2117,37 @@ impl Core {
     }
 }
 
-/// How often to look at who is using the microphone. Responsive enough for instant call banners
-/// while keeping background CPU and registry polling minimal. A call still has to be gone 12 s before stopping.
+/// Poll every 1.5 s during an active call or meeting (for crisp hang-up stop), and 2.5 s when idle
+/// to cut background Windows Core Audio polling overhead by 40%.
 const CALL_POLL: Duration = Duration::from_millis(1500);
+const CALL_POLL_IDLE: Duration = Duration::from_millis(2500);
+const ASR_STATE_IDLE_EVICT: Duration = Duration::from_secs(60);
 
 /// Is a call app using the microphone? Then ask (or just start), and stop a meeting
-/// that was started for a call once that call has ended.
+/// that was started for a call once that call has ended. Also evicts Whisper's ~900 MB
+/// decode state after 60 s idle so background RAM stays lean.
 fn watch_calls(core: Arc<Core>) {
+    // Keep one multithreaded COM apartment alive for this polling thread instead of tearing down
+    // and recreating COM state thousands of times per hour inside WASAPI enumeration.
+    let _com = detect::init_thread_com();
     // The call window needs a moment to subscribe. After that, look often.
     std::thread::sleep(Duration::from_millis(500));
     loop {
         watch_calls_once(&core);
-        std::thread::sleep(CALL_POLL);
+        let busy = core.recording.load(Ordering::SeqCst)
+            || core.meeting.lock().is_some()
+            || {
+                let c = core.call.lock();
+                c.asking.is_some() || c.linked.is_some() || c.starting
+            };
+        if !busy {
+            if let Some(asr) = core.asr.read().as_ref() {
+                if asr.evict_idle_state(ASR_STATE_IDLE_EVICT) {
+                    log::log("released idle speech decode buffers to save RAM");
+                }
+            }
+        }
+        std::thread::sleep(if busy { CALL_POLL } else { CALL_POLL_IDLE });
     }
 }
 
@@ -4371,5 +4391,12 @@ mod tests {
         assert!(question_requests_note_edit("Update the notes to add Alex's deadline"));
         assert!(question_requests_note_edit("Rewrite the summary in Spanish"));
         assert!(question_requests_note_edit("Rename the title to Q4 Launch"));
+    }
+
+    #[test]
+    fn smart_polish_skips_clean_accented_speech_and_catches_uncertain_or_corrections() {
+        assert!(!needs_polish("Please tell me it's working fine.", "", 0.80));
+        assert!(needs_polish("Please tell me it's working fine.", "", 0.70));
+        assert!(needs_polish("Let's meet at five no wait six", "", 0.96));
     }
 }

@@ -469,13 +469,19 @@ struct AudioSession {
 }
 
 /// RAII COM apartment guard: pairs every successful `CoInitializeEx` (`S_OK` / `S_FALSE`) with `CoUninitialize`.
-struct ComGuard(bool);
+pub struct ComGuard(bool);
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
             unsafe { CoUninitialize(); }
         }
     }
+}
+
+/// Initialize a multithreaded COM apartment once for a long-lived background thread (such as
+/// `watch_calls`), avoiding repeated COM init/teardown churn on every poll tick.
+pub fn init_thread_com() -> ComGuard {
+    ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
 }
 
 fn pwstr_to_string_and_free(p: PWSTR) -> String {
@@ -862,7 +868,12 @@ pub fn active(enabled_apps: &[String]) -> Vec<&'static CallApp> {
     let cap_opt = active_audio_sessions(eCapture);
     let wasapi_ok = cap_opt.is_some();
     let capture_sessions = cap_opt.unwrap_or_default();
-    let render_sessions = active_audio_sessions(eRender).unwrap_or_default();
+    let any_muted_render_enabled = enabled_apps.iter().any(|e| MUTED_RENDER_CALL_APPS.contains(&e.as_str()));
+    let render_sessions = if any_muted_render_enabled {
+        active_audio_sessions(eRender).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let users: Vec<String> = if wasapi_ok {
         Vec::new()
     } else {
@@ -875,9 +886,11 @@ pub fn active(enabled_apps: &[String]) -> Vec<&'static CallApp> {
     let test = TEST_ACTIVE.lock().clone();
 
     let self_pid = std::process::id();
+    // Only take a full ToolHelp32 process-tree snapshot when a WebView2 helper process is actually
+    // active (not whenever an unrelated protected/system audio process hides its exe path).
     let need_proc_map = users.iter().any(|k| is_webview_key(k))
-        || capture_sessions.iter().any(|s| s.exe == "msedgewebview2.exe" || s.exe.is_empty())
-        || render_sessions.iter().any(|s| s.exe == "msedgewebview2.exe" || s.exe.is_empty());
+        || capture_sessions.iter().any(|s| s.exe == "msedgewebview2.exe")
+        || render_sessions.iter().any(|s| s.exe == "msedgewebview2.exe");
     let proc_map = if need_proc_map { process_parent_map() } else { HashMap::new() };
 
     let webview_mic_reg = users.iter().any(|k| is_webview_key(k));

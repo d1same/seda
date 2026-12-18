@@ -650,8 +650,10 @@ impl Llm {
         let key = random_key()?;
         let port = free_port()?;
         let mut cmd = Command::new(server);
-        // Single slot (-np 1), Flash Attention + Q8_0 KV cache cut active memory and speed startup;
-        // --sleep-idle-seconds 300 automatically frees ~5.5 GB of VRAM/RAM after 5 min idle and wakes transparently.
+        // Single slot (-np 1), Flash Attention + Q8_0 KV cache keep active memory tight;
+        // -cram 128 caps llama-server's prompt-checkpoint cache at 128 MiB instead of the 8 GiB
+        // default (keeps Dictation <-> Translate switching ~1 s while preventing multi-GB RAM creep);
+        // --sleep-idle-seconds 90 unloads ~5.7 GB of model RAM/VRAM to ~150 MB after 90 s idle.
         cmd.args([
             "-m", model,
             "--port", &port.to_string(),
@@ -662,7 +664,8 @@ impl Llm {
             "-fa", "on",
             "-ctk", "q8_0",
             "-ctv", "q8_0",
-            "--sleep-idle-seconds", "300",
+            "-cram", "128",
+            "--sleep-idle-seconds", "90",
             "--jinja",
             "--reasoning", "off",
             "--no-slots",
