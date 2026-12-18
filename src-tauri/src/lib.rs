@@ -2519,6 +2519,17 @@ fn meeting_set_my_notes(core: CoreState, window: tauri::WebviewWindow, text: Str
     Ok(())
 }
 
+/// Rename a remote speaker during an active live meeting (click-to-rename in the live chat).
+#[tauri::command]
+fn meeting_rename_speaker(core: CoreState, window: tauri::WebviewWindow, name: String, from: Option<String>) -> Result<String, String> {
+    only(&window, "main")?;
+    let guard = core.meeting.lock();
+    let Some(m) = guard.as_ref() else {
+        return Err("No meeting is running.".into());
+    };
+    m.rename_speaker(&core, &name, from.as_deref())
+}
+
 /// "My notes" edited after the meeting (then "Rebuild notes" rewrites the notes around them).
 #[tauri::command]
 fn meeting_update_my_notes(core: CoreState, window: tauri::WebviewWindow, id: i64, text: String) -> Result<(), String> {
@@ -3982,7 +3993,7 @@ fn tauri_main() {
             open_data_folder, test_file, fix_rewrite, fix_accept, fix_cancel, setup_info, setup_download, setup_cancel,
             mic_test_start, mic_test_stop, list_mics, open_mic_privacy, test_pill, finish_onboarding, diagnostics, open_log,
             meeting_start, meeting_stop, meeting_status, meetings_list, meeting_get, meeting_delete, meeting_renotes, meeting_split,
-            meeting_set_my_notes, meeting_update_my_notes, meeting_save_notes, meeting_ask, meeting_clear_chat,
+            meeting_set_my_notes, meeting_rename_speaker, meeting_update_my_notes, meeting_save_notes, meeting_ask, meeting_clear_chat,
             meetings_search, meeting_templates, meeting_set_template, meeting_rebuild, meetings_ask, meetings_ask_log,
             meetings_ask_clear, meeting_copy, meeting_export, meetings_export_all, exports_info, open_exports_folder,
             call_start, call_dismiss, call_hide, call_open, call_apps, get_call_state, local_hotkey, dot_click, dot_nudge, dot_save,

@@ -93,6 +93,8 @@ const meetings: Meeting[] = [
  *  recording never touches them). */
 const LIVE_ID = 4;
 let liveTemplate = "";
+let livePeople = "";
+let liveSegs: { who: string; start: number; text: string }[] = [];
 let meetingOn = false;
 let meetingStarted = 0;
 let askLog: ChatTurn[] = [];
@@ -148,10 +150,20 @@ function mockSearch(query: string): SearchHit[] {
 
 export function mockInvoke(cmd: string, args: any): any {
   switch (cmd) {
-    case "meeting_start": meetingOn = true; meetingStarted = Date.now(); liveTemplate = ""; setTimeout(() => emitLocal("meeting-state", true), 50); return;
-    case "meeting_resume": meetingOn = true; meetingStarted = Date.now() - 1860_000; setTimeout(() => emitLocal("meeting-state", true), 50); return;
+    case "meeting_start": meetingOn = true; meetingStarted = Date.now(); liveTemplate = ""; livePeople = ""; liveSegs = meetingSegs.map((s) => ({ ...s })); setTimeout(() => emitLocal("meeting-state", true), 50); return;
+    case "meeting_resume": meetingOn = true; meetingStarted = Date.now() - 1860_000; liveSegs = meetingSegs.map((s) => ({ ...s })); setTimeout(() => emitLocal("meeting-state", true), 50); return;
     case "meeting_stop": meetingOn = false; return 2;
-    case "meeting_status": return { running: meetingOn, secs: (Date.now() - meetingStarted) / 1000, segments: meetingOn ? meetingSegs : [], my_notes: "", title: "", people: "", id: meetingOn ? LIVE_ID : 0, template: meetingOn ? liveTemplate : "" };
+    case "meeting_status": return { running: meetingOn, secs: (Date.now() - meetingStarted) / 1000, segments: meetingOn ? liveSegs : [], my_notes: "", title: "", people: meetingOn ? livePeople : "", id: meetingOn ? LIVE_ID : 0, template: meetingOn ? liveTemplate : "" };
+    case "meeting_rename_speaker": {
+      const clean = String(args?.name || "").trim();
+      if (!clean) return Promise.reject("Speaker name cannot be empty.");
+      const short = clean.split(/\s+/)[0] || clean;
+      const from = args?.from || "*";
+      livePeople = clean;
+      liveSegs = liveSegs.map((s) => (s.who !== "You" && (from === "*" || s.who === from) ? { ...s, who: short } : s));
+      emitLocal("meeting-named", { title: "", people: clean, who: short, replace_from: from, template: "" });
+      return short;
+    }
     // Like the core, every turn carries `sources` (empty for a single meeting); the answer here also edited the notes.
     case "meeting_ask": return later(700, () => [...JSON.parse(meetings[0].chat), { role: "you", text: args.question }, { role: "ai", text: "Mock answer: Sam sends the proposal by Friday.", edited: true }]
       .map((t: ChatTurn) => ({ ...t, sources: t.sources ?? [] })));

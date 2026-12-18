@@ -365,6 +365,454 @@ pub fn parse_translate_command(text: &str) -> Option<TranslateCmd> {
     None
 }
 
+/// A speaker name discovered from live conversation speech.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpokenName {
+    pub name: String,
+    /// True when the remote speaker introduced themselves ("Hi, this is Nikos"); false when "You"
+    /// addressed them ("Hey Nikos, how are you?").
+    pub self_intro: bool,
+}
+
+const NAME_STOPWORDS: &[&str] = &[
+    // Pronouns, greetings, fillers, common English words after "I'm / it's / hi / hey / thanks"
+    "a", "an", "the", "i", "me", "my", "mine", "you", "your", "yours", "we", "us", "our", "they", "them", "their",
+    "he", "him", "his", "she", "her", "hers", "it", "its", "this", "that", "these", "those", "here", "there",
+    "hi", "hey", "hello", "bye", "goodbye", "welcome", "please", "thanks", "thank", "sorry", "excuse",
+    "yes", "yeah", "yep", "yup", "no", "nope", "nah", "ok", "okay", "sure", "fine", "good", "great", "well",
+    "nice", "cool", "awesome", "perfect", "right", "wrong", "true", "false", "maybe", "probably", "actually",
+    "basically", "honestly", "seriously", "really", "very", "pretty", "quite", "just", "only", "still", "already",
+    "almost", "always", "never", "often", "sometimes", "today", "tomorrow", "yesterday", "tonight", "now", "then",
+    "later", "soon", "again", "back", "away", "out", "in", "on", "off", "up", "down", "over", "under", "about",
+    "into", "from", "with", "without", "for", "to", "at", "by", "of", "as", "if", "so", "but", "and", "or", "not",
+    "all", "both", "each", "every", "some", "any", "most", "much", "many", "more", "less", "few", "lot", "lots",
+    "everyone", "everybody", "someone", "somebody", "anyone", "anybody", "nobody", "nothing", "everything", "something",
+    "guys", "folks", "team", "people", "friends", "friend", "buddy", "bro", "mate", "man", "men", "woman", "sir",
+    "madam", "ma'am", "boss", "chief", "doctor", "prof", "professor", "mr", "mrs", "ms", "miss", "dr",
+    "calling", "speaking", "talking", "listening", "working", "waiting", "looking", "trying", "going", "coming",
+    "doing", "having", "getting", "making", "taking", "giving", "saying", "telling", "asking", "thinking", "feeling",
+    "seeing", "hearing", "watching", "reading", "writing", "sending", "sharing", "showing", "checking", "testing",
+    "running", "starting", "stopping", "finishing", "leaving", "staying", "sitting", "standing", "driving", "walking",
+    "eating", "drinking", "sleeping", "moving", "helping", "hoping", "wondering", "guessing", "assuming", "expecting",
+    "ready", "busy", "free", "late", "early", "done", "finished", "tired", "sick", "happy", "glad", "excited",
+    "worried", "afraid", "scared", "confused", "lost", "stuck", "broken", "open", "closed", "full", "empty", "new",
+    "old", "big", "small", "long", "short", "fast", "slow", "hard", "easy", "clear", "loud", "quiet", "muted",
+    "unmuted", "online", "offline", "available", "unavailable", "interested", "curious", "surprised", "impressed",
+    "able", "unable", "willing", "supposed", "allowed", "welcome", "home", "office", "meeting", "call", "phone",
+    "morning", "afternoon", "evening", "night", "day", "week", "month", "year", "time", "minute", "second", "hour",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+    "how", "what", "when", "where", "why", "who", "whom", "which", "whose",
+    "can", "could", "will", "would", "shall", "should", "might", "must", "do", "does", "did", "have", "has", "had",
+    "am", "is", "are", "was", "were", "be", "been", "being", "let", "lets", "let's", "gonna", "wanna", "gotta",
+    "um", "uh", "ah", "oh", "hmm", "hm", "wow", "oops", "hey", "yo",
+    // Greek common words / non-names
+    "όλους", "ολους", "παιδιά", "παιδια", "φίλε", "φιλε", "κύριε", "κυριε", "κυρία", "κυρια", "μου", "σου", "του",
+    "της", "μας", "σας", "τους", "εδώ", "εδω", "εκεί", "εκει", "καλά", "καλα", "έτοιμος", "ετοιμος", "έτοιμη", "ετοιμη",
+    "πολύ", "πολυ", "πάρα", "παρα", "τώρα", "τωρα", "σήμερα", "σημερα", "αύριο", "αυριο", "εντάξει", "ενταξει", "ναι", "όχι", "οχι",
+    // Spanish common words / non-names
+    "todos", "todas", "chicos", "chicas", "equipo", "amigo", "amigos", "señor", "senor", "señora", "senora",
+    "bien", "mal", "aquí", "aqui", "listo", "lista", "nuevo", "nueva", "ocupado", "ocupada", "feliz", "seguro", "segura",
+    "de", "del", "la", "el", "un", "una", "los", "las", "por", "para", "con", "sin", "que", "qué", "como", "cómo", "muchas", "mucho",
+    // Persian common words / non-names
+    "خوب", "خوبم", "خوبی", "خوبین", "خوبید", "عالی", "آماده", "اینجا", "اونجا", "موافق", "مطمئن", "شرمنده", "ببخشید",
+    "مشغول", "خوشحال", "نگران", "راستش", "همگی", "بچه‌ها", "بچه", "دوستان", "عزیز", "عزیزم", "جان", "آقا", "آقای", "خانم",
+    "عرض", "علیکم", "حالت", "حالتون", "وقت", "صبح", "عصر", "شب", "بله", "آره", "نه", "مرسی", "ممنون", "تشکر", "خیلی", "همه",
+    // Chinese common words / non-names
+    "好的", "真的", "不是", "觉得", "这样", "那样", "这个", "那个", "大家", "我们", "你们", "他们", "她们", "自己",
+    "老板", "同事", "朋友", "老师", "各位", "今天", "明天", "现在", "已经", "可以", "应该", "非常", "有点", "比较",
+];
+
+const WINDOW_NON_PERSON_WORDS: &[&str] = &[
+    "meeting", "call", "calls", "chat", "chats", "teams", "zoom", "webex", "slack", "huddle", "calendar",
+    "activity", "files", "assignments", "planner", "approvals", "workflows", "apps", "notifications",
+    "sync", "standup", "stand-up", "review", "planning", "sprint", "weekly", "daily", "monthly", "quarterly",
+    "annual", "project", "budget", "launch", "release", "status", "update", "updates", "demo", "interview",
+    "onboarding", "training", "workshop", "webinar", "townhall", "all-hands", "check-in", "checkin",
+    "catchup", "catch-up", "retro", "retrospective", "kickoff", "grooming", "triage", "support", "ticket",
+    "sales", "marketing", "engineering", "product", "design", "finance", "legal", "hr", "operations", "ops",
+    "general", "lobby", "waiting", "room", "screen", "sharing", "recording", "audio", "video", "phone",
+    "link", "settings", "home", "inbox", "microsoft", "google", "meet", "now", "new", "untitled", "personal",
+    "work", "office", "company", "team", "group", "everyone", "channel", "voice", "stage", "direct",
+    "message", "messages", "search", "help", "about", "client", "workplace", "desktop", "app", "window",
+    "ringcentral", "dialpad", "discord", "whatsapp", "telegram", "skype", "chime", "gotomeeting", "vonage",
+    "aircall", "nextiva", "openphone", "genesys", "talkdesk", "bluejeans", "jitsi", "whereby", "seda",
+    "q1", "q2", "q3", "q4", "fy", "roadmap", "architecture", "discussion", "session", "briefing", "debrief",
+    "one-on-one", "1on1", "1-on-1", "1:1", "all", "hands", "staff", "board", "exec", "executive", "client",
+    "customer", "partner", "vendor", "account", "billing", "invoice", "contract", "proposal", "pitch",
+];
+
+fn matches_user_name(candidate: &str, my_name: &str) -> bool {
+    let my = my_name.trim().to_lowercase();
+    if my.is_empty() {
+        return false;
+    }
+    let cand = candidate.trim().to_lowercase();
+    if cand == my {
+        return true;
+    }
+    let my_words: Vec<&str> = my.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let cand_words: Vec<&str> = cand.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    !cand_words.is_empty() && cand_words.iter().all(|w| my_words.contains(w))
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+fn clean_name_token(raw: &str) -> &str {
+    raw.trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'')
+}
+
+fn is_valid_single_name(token: &str, require_capitalized_latin: bool, my_name: &str) -> bool {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.is_empty() || chars.len() > 24 {
+        return false;
+    }
+    let has_cjk = chars.iter().any(|&c| is_cjk(c));
+    if has_cjk {
+        if chars.len() < 2 || chars.len() > 4 || !chars.iter().all(|&c| is_cjk(c)) {
+            return false;
+        }
+    } else {
+        if chars.len() < 2 {
+            return false;
+        }
+        if !chars.iter().all(|&c| c.is_alphabetic() || c == '-' || c == '\'' || c == '\u{200c}') {
+            return false;
+        }
+        // For Latin names, require Title Case (first letter uppercase, not ALL-CAPS acronym like "FYI"/"CEO").
+        let is_latin = chars[0].is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&chars[0]);
+        if is_latin {
+            if require_capitalized_latin && !chars[0].is_uppercase() {
+                return false;
+            }
+            if chars.len() >= 2 && chars.iter().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase()) {
+                return false;
+            }
+        }
+    }
+    let low = token.to_lowercase();
+    if NAME_STOPWORDS.contains(&low.as_str()) || WINDOW_NON_PERSON_WORDS.contains(&low.as_str()) {
+        return false;
+    }
+    if matches_user_name(token, my_name) {
+        return false;
+    }
+    true
+}
+
+fn normalize_name_case(token: &str) -> String {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else { return String::new() };
+    let rest: String = chars.collect();
+    let is_latin = first.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&first);
+    let is_greek = ('\u{0370}'..='\u{03FF}').contains(&first);
+    if is_latin || is_greek {
+        format!("{}{}", first.to_uppercase(), rest)
+    } else {
+        token.to_string()
+    }
+}
+
+/// Extract a leading first-name token from `rest` (right after an intro/greeting cue).
+fn take_leading_name(rest: &str, require_cap: bool, my_name: &str) -> Option<String> {
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '-' | '—' | '–' | '،'));
+    if rest.is_empty() {
+        return None;
+    }
+    // Chinese names have no spaces after 我是 / 我叫.
+    let first_ch = rest.chars().next()?;
+    if is_cjk(first_ch) {
+        let taken: String = rest.chars().take_while(|&c| is_cjk(c)).take(3).collect();
+        // Prefer 2-3 char Chinese name if cleanly bounded by punctuation or end of utterance.
+        let after = &rest[taken.len()..];
+        let bounded_end = after.is_empty()
+            || after.starts_with(|c: char| c.is_whitespace() || matches!(c, '，' | '。' | ',' | '.' | '!' | '！' | '?' | '？' | '：' | ':'));
+        if bounded_end && is_valid_single_name(&taken, false, my_name) {
+            return Some(taken);
+        }
+        return None;
+    }
+    let raw_word = rest.split_whitespace().next()?;
+    let word = clean_name_token(raw_word);
+    // Reject possessives like "Alex's" (talking *about* someone, not addressing/introducing).
+    if word.ends_with("'s") || word.ends_with("’s") {
+        return None;
+    }
+    if is_valid_single_name(word, require_cap, my_name) {
+        Some(normalize_name_case(word))
+    } else {
+        None
+    }
+}
+
+fn find_cue_after<'a>(text: &'a str, cue: &str) -> Option<&'a str> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let lower: Vec<char> = chars.iter().map(|(_, c)| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let needle: Vec<char> = cue.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+    if needle.is_empty() || needle.len() > lower.len() {
+        return None;
+    }
+    for i in 0..=lower.len() - needle.len() {
+        if lower[i..i + needle.len()] == needle[..] {
+            let before_ok = i == 0 || !chars[i - 1].1.is_alphanumeric();
+            if before_ok {
+                let end_char_idx = i + needle.len();
+                let byte_end = if end_char_idx < chars.len() { chars[end_char_idx].0 } else { text.len() };
+                return Some(&text[byte_end..]);
+            }
+        }
+    }
+    None
+}
+
+/// Discover the other speaker's real name from a live transcript line (zero LLM, microsecond cost).
+/// - On `"Them"` turns: catches self-introductions ("Hi, this is Nikos", "My name is Maria",
+///   "Alex speaking", "Με λένε Νίκο", "Soy Sofía", "من رضا هستم", "我是张伟").
+/// - On `"You"` turns: catches direct greetings/address ("Hey Nikos, how are you?",
+///   "Good morning Maria", "Thanks Alex", "Καλημέρα Νίκο", "Hola Sofía", "سلام رضا").
+pub fn discover_spoken_name(who: &str, text: &str, my_name: &str) -> Option<SpokenName> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if who != "You" {
+        // 1. Explicit self-introductions (highest confidence, work anywhere in the utterance)
+        for cue in [
+            "my name is ",
+            "my name's ",
+            "this is ",
+            "με λένε ",
+            "με λενε ",
+            "το όνομά μου είναι ",
+            "το ονομα μου ειναι ",
+            "είμαι ο ",
+            "είμαι η ",
+            "ειμαι ο ",
+            "ειμαι η ",
+            "εδώ ο ",
+            "εδώ η ",
+            "me llamo ",
+            "mi nombre es ",
+            "habla ",
+            "اسم من ",
+            "اسمم ",
+            "我叫",
+        ] {
+            if let Some(rest) = find_cue_after(trimmed, cue) {
+                // In "this is <Name>", require capitalized Latin so "this is great/ready/broken" never matches.
+                let req_cap = cue == "this is ";
+                if let Some(name) = take_leading_name(rest, req_cap, my_name) {
+                    return Some(SpokenName { name, self_intro: true });
+                }
+            }
+        }
+        // 2. Greeting-gated self-introductions ("Hi, I'm Alex", "Hello, it's Maria", "Hola, soy Diego", "我是张伟")
+        let starts_greeting = [
+            "hi", "hey", "hello", "good morning", "good afternoon", "good evening",
+            "hola", "buenos días", "buenos dias", "buenas tardes", "buenas",
+            "γεια", "καλημέρα", "καλημερα", "καλησπέρα", "καλησπερα",
+            "سلام", "你好", "您好", "嗨",
+        ]
+        .iter()
+        .any(|g| strip_ci_prefix(trimmed, g).is_some_and(|r| is_sep_or_end(r, g.chars().any(is_cjk))));
+
+        for cue in ["i'm ", "i am ", "it's ", "soy ", "我是"] {
+            if let Some(rest) = find_cue_after(trimmed, cue) {
+                let has_call_tail = {
+                    let low = rest.to_lowercase();
+                    low.contains(" calling") || low.contains(" speaking") || low.contains(" from ") || low.contains(" here")
+                };
+                if starts_greeting || has_call_tail {
+                    if let Some(name) = take_leading_name(rest, true, my_name) {
+                        return Some(SpokenName { name, self_intro: true });
+                    }
+                }
+            }
+        }
+        // 3. "<Name> speaking" / "<Name> here" (e.g. "Nikos speaking", "Hi, Alex here")
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        for w_idx in 1..words.len() {
+            let cur = clean_name_token(words[w_idx]).to_lowercase();
+            if cur == "speaking" || (cur == "here" && w_idx <= 3) {
+                let prev = clean_name_token(words[w_idx - 1]);
+                if is_valid_single_name(prev, true, my_name) {
+                    return Some(SpokenName { name: normalize_name_case(prev), self_intro: true });
+                }
+            }
+        }
+        // 4. Persian: "من <Name> هستم" or "سلام، <Name> هستم"
+        if let Some(rest) = find_cue_after(trimmed, "من ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2 && matches!(clean_name_token(parts[1]), "هستم" | "صحبت") {
+                let cand = clean_name_token(parts[0]);
+                if is_valid_single_name(cand, false, my_name) {
+                    return Some(SpokenName { name: cand.to_string(), self_intro: true });
+                }
+            }
+        }
+        if starts_greeting {
+            for w_idx in 1..words.len().min(4) {
+                if clean_name_token(words[w_idx]) == "هستم" {
+                    let prev = clean_name_token(words[w_idx - 1]);
+                    if is_valid_single_name(prev, false, my_name) {
+                        return Some(SpokenName { name: prev.to_string(), self_intro: true });
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // "You" speaking: direct greetings / thank-yous addressing the other person
+    for cue in [
+        "good morning ",
+        "good afternoon ",
+        "good evening ",
+        "nice to meet you ",
+        "thank you ",
+        "thanks ",
+        "hello ",
+        "hey ",
+        "hi ",
+        "bye ",
+        "goodbye ",
+        "see you ",
+        "γεια σου ",
+        "καλημέρα ",
+        "καλημερα ",
+        "καλησπέρα ",
+        "καλησπερα ",
+        "ευχαριστώ ",
+        "ευχαριστω ",
+        "buenos días ",
+        "buenos dias ",
+        "buenas tardes ",
+        "hola ",
+        "gracias ",
+        "سلام آقای ",
+        "سلام خانم ",
+        "سلام ",
+        "ممنون ",
+        "مرسی ",
+    ] {
+        if let Some(rest) = find_cue_after(trimmed, cue) {
+            // Require capitalization on Latin greetings so "hi there", "thanks for", "hey man" never match
+            // (and stopwords also filter them even if capitalized).
+            let req_cap = cue.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+            if let Some(name) = take_leading_name(rest, req_cap, my_name) {
+                return Some(SpokenName { name, self_intro: false });
+            }
+        }
+    }
+    None
+}
+
+/// Extract a person's name from a 1-on-1 call window title (e.g. `"Nikos Papadopoulos | Microsoft Teams"`,
+/// `"Call with Maria | Microsoft Teams"`), rejecting generic app/meeting titles.
+pub fn extract_call_window_person(title: &str, my_name: &str) -> Option<String> {
+    let mut s = title.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.to_lowercase();
+    // Never extract from idle Teams/Slack tabs like "Chat | Nikos | Microsoft Teams" or "Calendar | ..."
+    for idle in [
+        "chat |", "chat -", "activity |", "calendar |", "files |", "teams |",
+        "assignments |", "notifications |", "planner |", "approvals |", "calls |", "apps |",
+    ] {
+        if low.starts_with(idle) {
+            return None;
+        }
+    }
+    // Strip known trailing app suffixes
+    for suffix in [
+        " | microsoft teams", " - microsoft teams", " | teams", " - teams",
+        " - zoom workplace", " - zoom", " | zoom", " - phone link", " | slack", " - slack",
+        " - whatsapp", " - skype", " - webex", " - ringcentral", " - google chrome", " - microsoft edge",
+    ] {
+        if s.to_lowercase().ends_with(suffix) {
+            s = s[..s.len() - suffix.len()].trim();
+            break;
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    // Strip explicit 1-on-1 call prefixes (allow 1-word name when explicitly "Call with <Name>")
+    let mut explicit_call_prefix = false;
+    for pfx in [
+        "voice call with ", "video call with ", "phone call with ", "call with ",
+        "calling ", "huddle with ", "meeting with ", "1:1 with ", "1-1 with ",
+    ] {
+        if let Some(rest) = strip_ci_prefix(s, pfx) {
+            s = rest.trim();
+            explicit_call_prefix = true;
+            break;
+        }
+    }
+    // Strip trailing "(Guest)" / "(External)" tags
+    if let Some(idx) = s.find(" (") {
+        let tail = s[idx..].to_lowercase();
+        if tail.contains("guest") || tail.contains("external") || tail.contains("unverified") {
+            s = s[..idx].trim();
+        }
+    }
+    if s.is_empty() || s.chars().count() > 40 || s.chars().any(|c| c.is_ascii_digit() || matches!(c, ':' | '/' | '?' | '#' | '|' | '[' | ']')) {
+        return None;
+    }
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return None;
+    }
+    // Without an explicit "Call with ..." prefix, require 2–3 words (First Last) so single-word
+    // meeting subjects like "Roadmap" or "Budget" are never mistaken for a person's name.
+    if !explicit_call_prefix && words.len() < 2 {
+        return None;
+    }
+    for &w in &words {
+        let cleaned = clean_name_token(w);
+        if cleaned != w || !is_valid_single_name(cleaned, true, my_name) {
+            return None;
+        }
+    }
+    let joined = words.join(" ");
+    if matches_user_name(&joined, my_name) {
+        return None;
+    }
+    Some(joined)
+}
+
+/// In a multi-speaker call (2+ known attendees), check if `"You"` directly addressed one of them
+/// by first name (e.g. `"Nikos, what do you think?"` or `"Thanks Maria"`).
+pub fn addressed_attendee(text: &str, people: &[String]) -> Option<String> {
+    if people.len() < 2 {
+        return None;
+    }
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| clean_name_token(w).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut matched: Option<String> = None;
+    for person in people {
+        let short = display_name(person);
+        if short.is_empty() {
+            continue;
+        }
+        let target = short.to_lowercase();
+        if words.iter().any(|w| w == &target) {
+            if matched.is_some() {
+                // Mentioned 2+ different attendees in the same line — ambiguous who replies.
+                return None;
+            }
+            matched = Some(short);
+        }
+    }
+    matched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +936,100 @@ mod tests {
         // Unicode case-folding ('İ' -> 'i' + combining dot) must not panic or misalign replace_phrase.
         let expanded = expand_snippets("İstanbul my email here", &[("my email", "sam@example.com")]);
         assert_eq!(expanded, "İstanbul sam@example.com here");
+    }
+
+    #[test]
+    fn discovers_spoken_names_across_languages_and_rejects_false_positives() {
+        // Self-introductions on "Them" track
+        assert_eq!(
+            discover_spoken_name("Them", "Hi, this is Nikos calling about the quote.", "Moe"),
+            Some(SpokenName { name: "Nikos".into(), self_intro: true })
+        );
+        assert_eq!(
+            discover_spoken_name("Them", "Hello, my name is Sarah and I'm with support.", "Moe"),
+            Some(SpokenName { name: "Sarah".into(), self_intro: true })
+        );
+        assert_eq!(
+            discover_spoken_name("Them", "Hey, I'm Alex from engineering.", "Moe"),
+            Some(SpokenName { name: "Alex".into(), self_intro: true })
+        );
+        assert_eq!(
+            discover_spoken_name("Them", "Kostas speaking, how can I help?", "Moe"),
+            Some(SpokenName { name: "Kostas".into(), self_intro: true })
+        );
+        // Greek, Spanish, Persian, Chinese self-introductions
+        assert_eq!(
+            discover_spoken_name("Them", "Καλημέρα, είμαι ο Γιώργος.", "Moe"),
+            Some(SpokenName { name: "Γιώργος".into(), self_intro: true })
+        );
+        assert_eq!(
+            discover_spoken_name("Them", "Hola, soy Sofía del equipo de ventas.", "Moe"),
+            Some(SpokenName { name: "Sofía".into(), self_intro: true })
+        );
+        assert_eq!(
+            discover_spoken_name("Them", "سلام، من رضا هستم.", "Moe"),
+            Some(SpokenName { name: "رضا".into(), self_intro: true })
+        );
+        assert_eq!(
+            discover_spoken_name("Them", "你好，我是张伟。", "Moe"),
+            Some(SpokenName { name: "张伟".into(), self_intro: true })
+        );
+        // Direct greetings from "You" track
+        assert_eq!(
+            discover_spoken_name("You", "Hey Maria, thanks for joining!", "Moe"),
+            Some(SpokenName { name: "Maria".into(), self_intro: false })
+        );
+        assert_eq!(
+            discover_spoken_name("You", "Good morning Nikos, can you hear me?", "Moe"),
+            Some(SpokenName { name: "Nikos".into(), self_intro: false })
+        );
+        assert_eq!(
+            discover_spoken_name("You", "Καλημέρα Ελένη, τι κάνεις;", "Moe"),
+            Some(SpokenName { name: "Ελένη".into(), self_intro: false })
+        );
+        // Must NEVER match stopwords, status phrases, possessives, or the user's own name
+        assert!(discover_spoken_name("Them", "I'm sorry I'm late, I'm muted.", "Moe").is_none());
+        assert!(discover_spoken_name("Them", "Hi, I'm good, thanks for asking.", "Moe").is_none());
+        assert!(discover_spoken_name("Them", "This is great, let's ship it.", "Moe").is_none());
+        assert!(discover_spoken_name("Them", "It's Friday and I'm ready.", "Moe").is_none());
+        assert!(discover_spoken_name("You", "Hi everyone, thanks for joining.", "Moe").is_none());
+        assert!(discover_spoken_name("You", "Hey guys, can you see my screen?", "Moe").is_none());
+        assert!(discover_spoken_name("You", "Hey Moe, testing mic.", "Moe Mobasheri").is_none());
+        assert!(discover_spoken_name("Them", "Hi, this is Moe.", "Moe").is_none());
+        assert!(discover_spoken_name("You", "Thanks Alex's team for the update.", "Moe").is_none());
+    }
+
+    #[test]
+    fn extracts_call_window_person_and_rejects_generic_titles() {
+        assert_eq!(
+            extract_call_window_person("Nikos Papadopoulos | Microsoft Teams", "Moe"),
+            Some("Nikos Papadopoulos".into())
+        );
+        assert_eq!(
+            extract_call_window_person("Call with Maria | Microsoft Teams", "Moe"),
+            Some("Maria".into())
+        );
+        assert_eq!(
+            extract_call_window_person("Alex Rivera (External) - Microsoft Teams", "Moe"),
+            Some("Alex Rivera".into())
+        );
+        // Must reject idle tabs, generic meetings, single-word non-call titles, and user's own name
+        assert!(extract_call_window_person("Chat | Nikos Papadopoulos | Microsoft Teams", "Moe").is_none());
+        assert!(extract_call_window_person("Calendar | Microsoft Teams", "Moe").is_none());
+        assert!(extract_call_window_person("Weekly Standup | Microsoft Teams", "Moe").is_none());
+        assert!(extract_call_window_person("Q4 Budget Review - Zoom", "Moe").is_none());
+        assert!(extract_call_window_person("Microsoft Teams", "Moe").is_none());
+        assert!(extract_call_window_person("Roadmap | Microsoft Teams", "Moe").is_none());
+        assert!(extract_call_window_person("Moe Mobasheri | Microsoft Teams", "Moe").is_none());
+    }
+
+    #[test]
+    fn addressed_attendee_picks_single_named_participant() {
+        let people = vec!["Nikos Papadopoulos".into(), "Maria Lopez".into()];
+        assert_eq!(addressed_attendee("Nikos, what do you think about the timeline?", &people), Some("Nikos".into()));
+        assert_eq!(addressed_attendee("Thanks Maria!", &people), Some("Maria".into()));
+        // Both named in one turn -> ambiguous -> None
+        assert_eq!(addressed_attendee("Nikos and Maria, can you check this?", &people), None);
+        assert_eq!(addressed_attendee("Let's review the slides.", &people), None);
     }
 }

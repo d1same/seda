@@ -41,6 +41,9 @@ pub struct Meeting {
     prev: Vec<Segment>,
     /// Outlook appointment that covers this call, filled in shortly after the mics open.
     pub appointment: Arc<Mutex<crate::smart::Appointment>>,
+    /// True once the user manually renamed a speaker live; prevents delayed Outlook / speech
+    /// auto-discovery from overwriting their chosen name.
+    manual_speaker: Arc<AtomicBool>,
 }
 
 /// What a resumed meeting continues from.
@@ -79,8 +82,9 @@ fn window(segs: &[Segment], from: f32, to: f32) -> Vec<Segment> {
     w
 }
 
-/// Longest piece transcribed at once when nobody pauses (Whisper works on up to 30 s).
-const MAX_CHUNK_SECS: f32 = 25.0;
+/// Longest piece transcribed at once when nobody pauses (short chunks keep live chat streaming
+/// responsive and Whisper's encoder ~3x faster with lower audio_ctx).
+const MAX_CHUNK_SECS: f32 = 8.0;
 
 /// One audio source and the part of it that hasn't been transcribed yet.
 struct Track {
@@ -92,11 +96,11 @@ struct Track {
     wav: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
 }
 
-/// When someone talks continuously past MAX_CHUNK_SECS without a 0.7 s pause, split at the
-/// quietest 100 ms valley in the last 5 seconds so we avoid slicing a word in half.
+/// When someone talks continuously past MAX_CHUNK_SECS without a pause, split at the
+/// quietest 100 ms valley in the last 3 seconds so we avoid slicing a word in half.
 fn quietest_cut(samples: &[f32], rate: usize) -> usize {
     let win = (rate / 10).max(1); // 100 ms
-    let search_from = samples.len().saturating_sub(rate * 5);
+    let search_from = samples.len().saturating_sub(rate * 3);
     if samples.len() <= search_from + win {
         return samples.len();
     }
@@ -157,10 +161,10 @@ impl Track {
                 core.asr
                     .read()
                     .as_ref()
-                    .and_then(|a| a.pause_cut(&self.pending[..max]))
+                    .and_then(|a| a.pause_cut_meeting(&self.pending[..max]))
                     .unwrap_or_else(|| quietest_cut(&self.pending[..max], audio::RATE as usize))
             } else {
-                match core.asr.read().as_ref().and_then(|a| a.pause_cut(&self.pending)) {
+                match core.asr.read().as_ref().and_then(|a| a.pause_cut_meeting(&self.pending)) {
                     Some(c) => c,
                     None => break,
                 }
@@ -184,9 +188,9 @@ impl Track {
                 }
             }
             if self.pending.is_empty() {
-                let max_cap = audio::RATE as usize * 35;
+                let max_cap = audio::RATE as usize * 20;
                 if self.pending.capacity() > max_cap {
-                    self.pending.shrink_to(audio::RATE as usize * 15);
+                    self.pending.shrink_to(audio::RATE as usize * 10);
                 }
                 break;
             }
@@ -418,19 +422,46 @@ impl Meeting {
         let segments = Arc::new(Mutex::new(Vec::<Segment>::new()));
         let running = Arc::new(AtomicBool::new(true));
         let appointment = Arc::new(Mutex::new(crate::smart::Appointment::default()));
+        let manual_speaker = Arc::new(AtomicBool::new(false));
         let (segs, run) = (segments.clone(), running.clone());
         let core_notes = core.clone();
         log::log(format!("meeting started ({} tracks)", them.len() + 1));
         {
-            let (appt, named, core_ol, run_ol) = (appointment.clone(), segments.clone(), core.clone(), running.clone());
+            let (appt, named, core_ol, run_ol, manual_ol) =
+                (appointment.clone(), segments.clone(), core.clone(), running.clone(), manual_speaker.clone());
             let (user_name, email) = {
                 let s = core.settings.read();
                 (s.user_name.clone(), s.email.clone())
             };
             std::thread::spawn(move || {
                 // Calls often start a minute or two before the scheduled calendar time, or Outlook
-                // COM is slow on cold start: try immediately, then once more after 60 s if needed.
+                // COM is slow on cold start: try immediately, fall back to a 1-on-1 call window
+                // title right away if Outlook is empty, then retry Outlook once after 60 s.
                 let mut found = crate::outlook::current(&user_name, &email);
+                if found.is_none() && run_ol.load(Ordering::SeqCst) && !manual_ol.load(Ordering::SeqCst) {
+                    if let Some(person) = crate::detect::active_call_window_person(&user_name) {
+                        let mut a = appt.lock();
+                        if a.people.is_empty() {
+                            a.people.push(person.clone());
+                            let subj = a.subject.clone();
+                            let people_joined = a.people.join(", ");
+                            let people_meta = a.people.join(" | ");
+                            let people_clone = a.people.clone();
+                            drop(a);
+                            {
+                                let mut lines = named.lock();
+                                label_segments(&mut lines, &people_clone);
+                            }
+                            core_ol.store.set_meeting_meta(id, &people_meta, &subj);
+                            let who = crate::smart::display_name(&person);
+                            log::log("meeting speaker discovered from call window");
+                            let _ = core_ol.app.emit(
+                                "meeting-named",
+                                serde_json::json!({ "title": subj, "people": people_joined, "who": who, "template": "" }),
+                            );
+                        }
+                    }
+                }
                 if found.is_none() {
                     for _ in 0..60 {
                         if !run_ol.load(Ordering::SeqCst) {
@@ -440,14 +471,21 @@ impl Meeting {
                     }
                     found = crate::outlook::current(&user_name, &email);
                 }
-                let Some(found) = found else { return };
+                let Some(mut found) = found else { return };
                 // Re-check after the up-to-12s Outlook lookup so a stopped meeting never emits
                 // `meeting-named` onto a subsequent meeting or mutates metadata after Stop.
                 if !run_ol.load(Ordering::SeqCst) {
                     return;
                 }
-                *appt.lock() = found.clone();
+                let keep_manual = manual_ol.load(Ordering::SeqCst);
                 {
+                    let mut a = appt.lock();
+                    if keep_manual && !a.people.is_empty() {
+                        found.people = a.people.clone();
+                    }
+                    *a = found.clone();
+                }
+                if !keep_manual {
                     let mut lines = named.lock();
                     label_segments(&mut lines, &found.people);
                 }
@@ -462,7 +500,11 @@ impl Meeting {
                         template = t;
                     }
                 }
-                let who = if found.people.len() == 1 { crate::smart::display_name(&found.people[0]) } else { String::new() };
+                let who = if !keep_manual && found.people.len() == 1 {
+                    crate::smart::display_name(&found.people[0])
+                } else {
+                    String::new()
+                };
                 log::log(format!("meeting named from Outlook ({} other people)", found.people.len()));
                 let _ = core_ol.app.emit(
                     "meeting-named",
@@ -471,31 +513,53 @@ impl Meeting {
             });
         }
         let appt_for_lines = appointment.clone();
+        let manual_for_lines = manual_speaker.clone();
         let worker = std::thread::spawn(move || {
-            let language = core.settings.read().language.clone();
+            let (language, user_name) = {
+                let s = core.settings.read();
+                (s.language.clone(), s.user_name.clone())
+            };
             let base_vocab = core.vocab();
             let mut vocab = base_vocab.clone();
             let mut vocab_people: Vec<String> = Vec::new();
+            let mut speaker_state = LiveSpeakerState::default();
             let (mut mic, them) = (mic, them);
             let mut aec = reference.map(|_| Aec::new(skip_render + AEC_LEAD));
             if let Some(dev) = &reference_name {
                 log::log(format!("meeting: echo cancellation on (reference: {dev})"));
             }
-            let add = |new: Vec<Segment>, core: &Core| {
-                let people = appt_for_lines.lock().people.clone();
+            let mut add = |new: Vec<Segment>, core: &Core| {
+                let manual_locked = manual_for_lines.load(Ordering::SeqCst);
                 let mut all = segs.lock();
                 for mut s in new {
                     if s.who == "You" && is_echo(&s, &all) {
                         continue;
                     }
-                    s.who = crate::smart::label_who(&s.who, &people);
+                    let event = {
+                        let mut appt = appt_for_lines.lock();
+                        speaker_state.apply_segment(&mut s, &mut all, &mut appt, &user_name, manual_locked)
+                    };
+                    if let Some(ev) = event {
+                        let subj = appt_for_lines.lock().subject.clone();
+                        core.store.set_meeting_meta(id, &ev.people.join(" | "), &subj);
+                        log::log(format!("meeting speaker discovered from speech ({} other people)", ev.people.len()));
+                        let _ = core.app.emit(
+                            "meeting-named",
+                            serde_json::json!({
+                                "title": subj,
+                                "people": ev.people.join(", "),
+                                "who": ev.retroactive_who.unwrap_or_default(),
+                                "template": ""
+                            }),
+                        );
+                    }
                     let _ = core.app.emit("meeting-segment", &s);
                     all.push(s);
                 }
             };
             let mut them = them;
             while run.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(500));
                 // Refresh Whisper's vocab once Outlook resolves meeting attendees so their names
                 // are spelled accurately from that moment onward.
                 let people = appt_for_lines.lock().people.clone();
@@ -678,7 +742,74 @@ impl Meeting {
             })
         };
         let live = LiveNotes { state: live_state, handle: Some(handle) };
-        Ok(Self { started, segments, my_notes, running, worker, checkpoint, live, id, resumed, offset, prev, appointment })
+        Ok(Self { started, segments, my_notes, running, worker, checkpoint, live, id, resumed, offset, prev, appointment, manual_speaker })
+    }
+
+    /// Manually rename a remote speaker during a live meeting (e.g. clicking "Other person" or a
+    /// guessed name in the live chat). Locks auto-discovery from overwriting the user's choice,
+    /// retroactively updates existing segments, persists metadata, and notifies the UI.
+    pub fn rename_speaker(&self, core: &Core, name: &str, from: Option<&str>) -> Result<String, String> {
+        let clean: String = name
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(60)
+            .collect();
+        if clean.is_empty() {
+            return Err("Speaker name cannot be empty.".into());
+        }
+        let short = crate::smart::display_name(&clean);
+        if short.is_empty() {
+            return Err("Speaker name cannot be empty.".into());
+        }
+        self.manual_speaker.store(true, Ordering::SeqCst);
+        let (subj, people_joined, people_meta, replace_from) = {
+            let mut appt = self.appointment.lock();
+            let mut segs = self.segments.lock();
+            let replace_from = if appt.people.len() <= 1 {
+                appt.people = vec![clean.clone()];
+                for s in segs.iter_mut() {
+                    if s.who != "You" {
+                        s.who = short.clone();
+                    }
+                }
+                "*".to_string()
+            } else {
+                let target = from.map(str::trim).filter(|f| !f.is_empty()).unwrap_or("Them");
+                for s in segs.iter_mut() {
+                    if s.who == target {
+                        s.who = short.clone();
+                    }
+                }
+                if target != "Them" {
+                    if let Some(slot) = appt.people.iter_mut().find(|p| crate::smart::display_name(p).eq_ignore_ascii_case(target)) {
+                        *slot = clean.clone();
+                    } else if !appt.people.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+                        appt.people.push(clean.clone());
+                    }
+                } else if !appt.people.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+                    appt.people.push(clean.clone());
+                }
+                target.to_string()
+            };
+            (appt.subject.clone(), appt.people.join(", "), appt.people.join(" | "), replace_from)
+        };
+        core.store.set_meeting_meta(self.id, &people_meta, &subj);
+        let _ = core.app.emit(
+            "meeting-named",
+            serde_json::json!({
+                "title": subj,
+                "people": people_joined,
+                "who": short,
+                "replace_from": replace_from,
+                "template": ""
+            }),
+        );
+        Ok(short)
     }
 
     /// Fast, non-blocking snapshot used on Tray Quit / updater exit: signals worker threads to
@@ -713,6 +844,135 @@ fn label_segments(segments: &mut [Segment], people: &[String]) {
     }
     for seg in segments {
         seg.who = crate::smart::label_who(&seg.who, people);
+    }
+}
+
+/// Live speaker attribution state machine: upgrades `"Them"` to real names as soon as someone
+/// introduces themselves or is greeted, and attributes turns in multi-speaker calls.
+#[derive(Default)]
+struct LiveSpeakerState {
+    active_remote: Option<(String, f32)>,
+    addressed_remote: Option<(String, f32)>,
+}
+
+struct SpeakerEvent {
+    people: Vec<String>,
+    retroactive_who: Option<String>,
+}
+
+impl LiveSpeakerState {
+    fn canonical_in(name: &str, people: &[String]) -> Option<String> {
+        people.iter().find_map(|p| {
+            let short = crate::smart::display_name(p);
+            short.eq_ignore_ascii_case(name).then_some(short)
+        })
+    }
+
+    fn apply_segment(
+        &mut self,
+        seg: &mut Segment,
+        prior: &mut [Segment],
+        appt: &mut crate::smart::Appointment,
+        my_name: &str,
+        manual_locked: bool,
+    ) -> Option<SpeakerEvent> {
+        let raw_who = seg.who.clone();
+        let seg_end = seg.end.max(seg.start);
+        let discovered = crate::smart::discover_spoken_name(&raw_who, &seg.text, my_name);
+
+        if appt.people.is_empty() {
+            if !manual_locked {
+                if let Some(sn) = discovered {
+                    appt.people.push(sn.name.clone());
+                    for p in prior.iter_mut() {
+                        if p.who == "Them" {
+                            p.who = sn.name.clone();
+                        }
+                    }
+                    if raw_who == "Them" {
+                        seg.who = sn.name.clone();
+                        self.active_remote = Some((sn.name.clone(), seg_end));
+                    }
+                    return Some(SpeakerEvent {
+                        people: appt.people.clone(),
+                        retroactive_who: Some(sn.name),
+                    });
+                }
+            }
+            return None;
+        }
+
+        if appt.people.len() == 1 {
+            let single = crate::smart::display_name(&appt.people[0]);
+            if raw_who == "Them" {
+                if !manual_locked {
+                    if let Some(sn) = discovered {
+                        if sn.self_intro && !sn.name.eq_ignore_ascii_case(&single) {
+                            appt.people.push(sn.name.clone());
+                            seg.who = sn.name.clone();
+                            self.active_remote = Some((sn.name, seg_end));
+                            return Some(SpeakerEvent {
+                                people: appt.people.clone(),
+                                retroactive_who: None,
+                            });
+                        }
+                    }
+                }
+                if !single.is_empty() {
+                    seg.who = single.clone();
+                    self.active_remote = Some((single, seg_end));
+                }
+            }
+            return None;
+        }
+
+        // Multi-speaker call (2+ known people)
+        if raw_who == "You" {
+            if let Some(target) = crate::smart::addressed_attendee(&seg.text, &appt.people) {
+                self.addressed_remote = Some((target, seg_end));
+            }
+            return None;
+        }
+
+        // Remote turn on a multi-speaker call
+        if let Some(sn) = discovered {
+            if sn.self_intro {
+                if let Some(canon) = Self::canonical_in(&sn.name, &appt.people) {
+                    seg.who = canon.clone();
+                    self.active_remote = Some((canon, seg_end));
+                    self.addressed_remote = None;
+                    return None;
+                }
+                if !manual_locked {
+                    appt.people.push(sn.name.clone());
+                    seg.who = sn.name.clone();
+                    self.active_remote = Some((sn.name, seg_end));
+                    self.addressed_remote = None;
+                    return Some(SpeakerEvent {
+                        people: appt.people.clone(),
+                        retroactive_who: None,
+                    });
+                }
+            }
+        }
+        if let Some((target, at)) = &self.addressed_remote {
+            if seg.start >= *at - 1.0 && seg.start - *at <= 6.0 {
+                let who = target.clone();
+                seg.who = who.clone();
+                self.active_remote = Some((who, seg_end));
+                self.addressed_remote = None;
+                return None;
+            }
+        }
+        if let Some((active, at)) = &self.active_remote {
+            if seg.start >= *at - 1.0 && seg.start - *at <= 12.0 {
+                seg.who = active.clone();
+                self.active_remote = Some((active.clone(), seg_end));
+                return None;
+            }
+        }
+        // Ambiguous remote speaker in a group call: stays "Them".
+        None
     }
 }
 
@@ -1361,5 +1621,49 @@ mod tests {
     fn word_set_retains_cjk_characters() {
         let ws = word_set("明日の会議予算について");
         assert!(ws.contains("会") && ws.contains("議") && ws.contains("予") && ws.contains("算"), "got {ws:?}");
+    }
+
+    #[test]
+    fn live_speaker_state_upgrades_1on1_retroactively_and_handles_group_calls() {
+        let mut st = LiveSpeakerState::default();
+        let mut appt = crate::smart::Appointment::default();
+        let mut history = vec![
+            Segment { who: "Them".into(), start: 1.0, end: 3.0, text: "Can you hear me?".into() },
+            Segment { who: "You".into(), start: 3.5, end: 5.0, text: "Yes loud and clear.".into() },
+        ];
+        // Remote speaker introduces themselves -> retroactively relabels earlier "Them" bubble too!
+        let mut s3 = Segment { who: "Them".into(), start: 6.0, end: 8.5, text: "Great, this is Nikos calling about the quote.".into() };
+        let ev = st.apply_segment(&mut s3, &mut history, &mut appt, "Moe", false).expect("should emit event");
+        assert_eq!(s3.who, "Nikos");
+        assert_eq!(history[0].who, "Nikos");
+        assert_eq!(history[1].who, "You");
+        assert_eq!(ev.retroactive_who.as_deref(), Some("Nikos"));
+        assert_eq!(appt.people, vec!["Nikos".to_string()]);
+        history.push(s3);
+
+        // Second remote speaker introduces themselves -> transitions cleanly to multi-speaker without wiping Nikos
+        let mut s4 = Segment { who: "Them".into(), start: 12.0, end: 14.0, text: "Hi, my name is Maria, I just joined.".into() };
+        let ev2 = st.apply_segment(&mut s4, &mut history, &mut appt, "Moe", false).expect("should add Maria");
+        assert_eq!(s4.who, "Maria");
+        assert_eq!(history[0].who, "Nikos");
+        assert_eq!(ev2.retroactive_who, None);
+        assert_eq!(appt.people, vec!["Nikos".to_string(), "Maria".to_string()]);
+        history.push(s4);
+
+        // "You" directly address Nikos -> immediate remote reply within 6 s is attributed to Nikos
+        let mut s5 = Segment { who: "You".into(), start: 20.0, end: 22.0, text: "Nikos, is the invoice ready?".into() };
+        assert!(st.apply_segment(&mut s5, &mut history, &mut appt, "Moe", false).is_none());
+        assert_eq!(s5.who, "You");
+        history.push(s5);
+
+        let mut s6 = Segment { who: "Them".into(), start: 23.0, end: 25.0, text: "Yes, sending it today.".into() };
+        assert!(st.apply_segment(&mut s6, &mut history, &mut appt, "Moe", false).is_none());
+        assert_eq!(s6.who, "Nikos");
+        history.push(s6);
+
+        // After a long gap (> 12 s) with no cue on a group call -> ambiguous stays "Them"
+        let mut s7 = Segment { who: "Them".into(), start: 50.0, end: 52.0, text: "Sounds good to me.".into() };
+        assert!(st.apply_segment(&mut s7, &mut history, &mut appt, "Moe", false).is_none());
+        assert_eq!(s7.who, "Them");
     }
 }

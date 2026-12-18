@@ -18,9 +18,30 @@ const clock = (s: number) => {
 const mins = (s: number) => (s < 60 ? "<1 min" : `${Math.round(s / 60)} min`);
 const hhmm = (ts: string | number) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const IDLE: MeetingStatus = { running: false, secs: 0, segments: [], my_notes: "" };
-const peopleLabel = (people?: string) => (people || "").split(" | ").map((s) => s.trim()).filter(Boolean).join(", ");
+const peopleList = (people?: string) => (people || "").split(/\s*\|\s*|\s*,\s*/).map((s) => s.trim()).filter(Boolean);
+const peopleLabel = (people?: string) => peopleList(people).join(", ");
 const meetingName = (m: { title: string; cal?: string }) => m.title.trim() || m.cal?.trim() || "Writing notes…";
-const speaker = (who: string, me: string) => (who === "You" ? me || "You" : who);
+const speaker = (who: string, me: string, multiOther = false) =>
+  who === "You" ? me || "You" : who === "Them" ? (multiOther ? "Others" : "Other person") : who;
+
+/** Merge consecutive same-speaker live/saved chunks separated by brief pauses into readable chat bubbles. */
+function coalesceSegments(segs: Segment[]): Segment[] {
+  const out: Segment[] = [];
+  for (const s of segs) {
+    const text = s.text.trim();
+    if (!text) continue;
+    const end = s.end ?? s.start;
+    const prev = out[out.length - 1];
+    const prevEnd = prev ? (prev.end ?? prev.start) : 0;
+    if (prev && prev.who === s.who && s.start - prevEnd <= 6 && prev.text.length + text.length + 1 <= 420) {
+      prev.end = Math.max(prevEnd, end);
+      prev.text = `${prev.text} ${text}`;
+    } else {
+      out.push({ who: s.who, start: s.start, end, text });
+    }
+  }
+  return out;
+}
 const SUGGESTIONS: AskSuggestion[] = [
   {
     label: "Ticket note",
@@ -155,23 +176,108 @@ function MyNotes({ id, initial, onSaved, onRebuilt, flushRef }: { id: number; in
 
 /** Left/right bubbles per speaker. Direction is set on the text only, so a Persian line stays on
  *  its speaker's side and reads right-to-left inside its bubble. */
-function Transcript({ segs, me, live }: { segs: Segment[]; me: string; live?: boolean }) {
-  if (!segs.length) {
-    return live
-      ? <div className="faint pad">Listening… lines appear after each pause.</div>
-      : <div className="empty"><div className="big">Nothing was transcribed.</div></div>;
+function Transcript({
+  segs,
+  me,
+  live,
+  multiOther,
+  onRenameSpeaker,
+}: {
+  segs: Segment[];
+  me: string;
+  live?: boolean;
+  multiOther?: boolean;
+  onRenameSpeaker?: (name: string, from: string) => Promise<void>;
+}) {
+  const [editingIdx, setEditingIdx] = useState<number | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const turns = coalesceSegments(segs);
+
+  useEffect(() => {
+    if (editingIdx !== null) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [editingIdx]);
+
+  const startEdit = (idx: number, rawWho: string) => {
+    setEditingIdx(idx);
+    setDraftName(rawWho === "Them" ? "" : rawWho);
+  };
+  const cancelEdit = () => {
+    setEditingIdx(null);
+    setDraftName("");
+  };
+  const commitEdit = async (rawWho: string) => {
+    const next = draftName.trim();
+    setEditingIdx(null);
+    if (!next || next === rawWho || !onRenameSpeaker) return;
+    try {
+      await onRenameSpeaker(next, rawWho);
+    } catch { /* ignore invalid rename */ }
+  };
+
+  if (!turns.length) {
+    return live ? (
+      <div className="live-empty">
+        <span className="wave on" aria-hidden><i /><i /><i /></span>
+        <div className="live-empty-title">Listening to you and the call…</div>
+        <p className="faint">Your words appear on the right, the other person on the left. Speaker names update automatically when mentioned.</p>
+      </div>
+    ) : (
+      <div className="empty"><div className="big">Nothing was transcribed.</div></div>
+    );
   }
   return (
     <div className="transcript">
-      {segs.map((s, i) => (
-        <div key={i} className={`line ${s.who === "You" ? "you" : "them"}`}>
-          <span className="line-head">
-            <span className="who" dir="auto">{speaker(s.who, me)}</span>
-            <span className="t">{clock(s.start)}</span>
-          </span>
-          <span className="say" dir="auto">{s.text}</span>
+      {turns.map((s, i) => {
+        const isYou = s.who === "You";
+        const canRename = !!onRenameSpeaker && !isYou;
+        const label = speaker(s.who, me, multiOther);
+        return (
+          <div key={`${s.start}-${i}`} className={`line ${isYou ? "you" : "them"}`}>
+            <span className="line-head">
+              {canRename && editingIdx === i ? (
+                <input
+                  ref={inputRef}
+                  className="who-edit"
+                  dir="auto"
+                  aria-label="Speaker name"
+                  placeholder="Speaker name"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onBlur={() => void commitEdit(s.who)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") { e.preventDefault(); void commitEdit(s.who); }
+                    if (e.key === "Escape") { e.preventDefault(); cancelEdit(); }
+                  }}
+                />
+              ) : canRename ? (
+                <button
+                  type="button"
+                  className={`who who-btn ${s.who === "Them" ? "unnamed" : ""}`}
+                  dir="auto"
+                  title="Click to name this speaker"
+                  onClick={() => startEdit(i, s.who)}
+                >
+                  {label}
+                </button>
+              ) : (
+                <span className="who" dir="auto">{label}</span>
+              )}
+              <span className="t">{clock(s.start)}</span>
+            </span>
+            <span className="say" dir="auto">{s.text}</span>
+          </div>
+        );
+      })}
+      {live && (
+        <div className="live-listening" aria-live="polite">
+          <span className="wave on" aria-hidden><i /><i /><i /></span>
+          <span>Listening…</span>
         </div>
-      ))}
+      )}
     </div>
   );
 }
@@ -438,7 +544,7 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
           )
           : <Notes md={m.notes} mine={m.my_notes} onToggleTask={toggleTask} />)}
         {tab === "mine" && <MyNotes id={id} initial={m.my_notes} flushRef={flushMine} onRebuilt={() => setTab("notes")} onSaved={(v) => setM((p) => p && { ...p, my_notes: v })} />}
-        {tab === "transcript" && <Transcript segs={segs} me={me} />}
+        {tab === "transcript" && <Transcript segs={segs} me={me} multiOther={peopleList(m.people).length > 1} />}
       </div>
 
       {!writing && !editing && (
@@ -449,20 +555,25 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   );
 }
 
-/** While recording: a notepad as the page, a small recording chip, the live transcript docked below. */
+/** While recording: live chat transcript open by default (with auto-detected & clickable speaker names),
+ *  plus one-click switch to the "My notes" notepad with "/" templates. */
 function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; stop: () => Promise<void>; busy: boolean; me: string; setTemplate: (t: string) => void; go: Go }) {
+  const [liveTab, setLiveTab] = useState<"transcript" | "notes">("transcript");
   const [mine, setMine] = useState(st.my_notes);
   const mineDirty = useRef(false);
   const mineRef = useRef(st.my_notes);
   const finishingRef = useRef(false);
   const [showAll, setShowAll] = useState(false);
+  const [pinnedBottom, setPinnedBottom] = useState(true);
   // When this session started (a resumed meeting's clock includes the earlier part).
   const [startedAt] = useState(() => (st.resuming ? Date.now() : Date.now() - st.secs * 1000));
   const timer = useRef<number | undefined>(undefined);
   const scroller = useRef<HTMLDivElement>(null);
+  const chatScroller = useRef<HTMLDivElement>(null);
   const pad = useRef<HTMLTextAreaElement>(null);
   const templates = useTemplates();
   const chip = usePopover();
+  const multiOther = peopleList(st.people).length > 1;
   // Sync notepad if status arrives after mount (e.g. Resume) before the user types.
   useEffect(() => {
     if (!mineDirty.current && st.my_notes && st.my_notes !== mineRef.current) {
@@ -492,11 +603,31 @@ function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; s
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => api.meetingSetMyNotes(v), 400);
   };
-  // Keep the newest line in view inside the panel (never scroll the page itself).
+  // Keep the newest line in view inside the live transcript pane unless the user scrolled up.
+  useEffect(() => {
+    const el = chatScroller.current;
+    if (liveTab === "transcript" && pinnedBottom && el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [st.segments.length, liveTab, pinnedBottom]);
   useEffect(() => {
     const el = scroller.current;
-    if (showAll && el) el.scrollTop = el.scrollHeight;
-  }, [st.segments.length, showAll]);
+    if (liveTab === "notes" && showAll && el) el.scrollTop = el.scrollHeight;
+  }, [st.segments.length, showAll, liveTab]);
+  const onChatScroll = () => {
+    const el = chatScroller.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    setPinnedBottom(nearBottom);
+  };
+  const jumpToLatest = () => {
+    const el = chatScroller.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    setPinnedBottom(true);
+  };
+  const renameSpeaker = async (name: string, from: string) => {
+    await api.meetingRenameSpeaker(name, from);
+  };
   // Save the last keystrokes before stopping, so the notes are written with them.
   const finish = async () => {
     if (finishingRef.current || busy) return;
@@ -547,34 +678,62 @@ function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; s
       <div className="kicker mdoc-meta">{st.resuming ? "Continuing" : "Today"} · {hhmm(startedAt)} · You and the call</div>
       <h1 className="mdoc-title" dir="auto">{st.title || st.resuming || "New meeting"}</h1>
       {peopleLabel(st.people) && <div className="mdoc-people" dir="auto">{peopleLabel(st.people)}</div>}
-      <div className={`live-help ${mine.trim() ? "gone" : ""}`} aria-hidden={!!mine.trim()}>
-        # for a heading, - for a bullet, / for a template. Seda keeps your words and fills in the rest.
-      </div>
-      <textarea ref={pad} className="live-pad" dir="auto" autoFocus value={mine} onChange={(e) => change(e.target.value)} onKeyDown={padKey} placeholder="Write notes…" aria-label="Your notes" />
 
-      <div className="live-dock">
-        <div className="menu-wrap slash-wrap" ref={slash.wrap}>
-          {slash.open && (
-            <TemplateList className="up start" templates={templates} value={st.template}
-              onPick={(tid) => { slash.setOpen(false); pickTemplate(tid); focusPad(at.current); }}
-              onEdit={() => go("settings")} />
+      <div className="mtabs live-tabs" role="tablist">
+        <button role="tab" aria-selected={liveTab === "transcript"} className={liveTab === "transcript" ? "on" : ""} onClick={() => setLiveTab("transcript")}>
+          Live transcript{n > 0 && <span className="tab-count">{n}</span>}
+        </button>
+        <button role="tab" aria-selected={liveTab === "notes"} className={liveTab === "notes" ? "on" : ""} onClick={() => setLiveTab("notes")}>
+          My notes{mine.trim() ? <span className="tab-dot" aria-hidden /> : null}
+        </button>
+        {liveTab === "transcript" && n > 0 && (
+          <span className="live-tab-hint">Click any speaker name to rename</span>
+        )}
+      </div>
+
+      {liveTab === "transcript" ? (
+        <div className="live-chat-wrap">
+          <div className="live-chat-scroll scroll" ref={chatScroller} onScroll={onChatScroll}>
+            <Transcript segs={st.segments} me={me} live multiOther={multiOther} onRenameSpeaker={renameSpeaker} />
+          </div>
+          {!pinnedBottom && n > 0 && (
+            <button type="button" className="jump-latest" onClick={jumpToLatest}>Jump to latest ↓</button>
           )}
         </div>
-        <div className={`live-panel ${showAll ? "open" : ""}`} aria-hidden={!showAll}>
-          <div className="live-panel-in">
-            <div className="live-scroll scroll" ref={scroller}><Transcript segs={st.segments} me={me} live /></div>
+      ) : (
+        <>
+          <div className={`live-help ${mine.trim() ? "gone" : ""}`} aria-hidden={!!mine.trim()}>
+            # for a heading, - for a bullet, / for a template. Seda keeps your words and fills in the rest.
           </div>
-        </div>
-        <div className="live-bar">
-          <span className={`wave ${st.running ? "on" : ""}`} aria-hidden><i /><i /><i /></span>
-          <div className="live-last" dir="auto">
-            {last
-              ? <><b>{speaker(last.who, me)}</b> {last.text}</>
-              : <span className="faint">Listening… lines appear after each pause.</span>}
+          <textarea ref={pad} className="live-pad" dir="auto" autoFocus value={mine} onChange={(e) => change(e.target.value)} onKeyDown={padKey} placeholder="Write notes…" aria-label="Your notes" />
+
+          <div className="live-dock">
+            <div className="menu-wrap slash-wrap" ref={slash.wrap}>
+              {slash.open && (
+                <TemplateList className="up start" templates={templates} value={st.template}
+                  onPick={(tid) => { slash.setOpen(false); pickTemplate(tid); focusPad(at.current); }}
+                  onEdit={() => go("settings")} />
+              )}
+            </div>
+            <div className={`live-panel ${showAll ? "open" : ""}`} aria-hidden={!showAll}>
+              <div className="live-panel-in">
+                <div className="live-scroll scroll" ref={scroller}>
+                  <Transcript segs={st.segments} me={me} live multiOther={multiOther} onRenameSpeaker={renameSpeaker} />
+                </div>
+              </div>
+            </div>
+            <div className="live-bar">
+              <span className={`wave ${st.running ? "on" : ""}`} aria-hidden><i /><i /><i /></span>
+              <div className="live-last" dir="auto">
+                {last
+                  ? <><b>{speaker(last.who, me, multiOther)}</b> {last.text}</>
+                  : <span className="faint">Listening… lines appear live as you speak.</span>}
+              </div>
+              <button className="link" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? "Hide transcript" : `Transcript · ${n}`}</button>
+            </div>
           </div>
-          <button className="link" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? "Hide transcript" : `Transcript · ${n}`}</button>
-        </div>
-      </div>
+        </>
+      )}
     </div>
   );
 }
@@ -616,12 +775,18 @@ export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { m
     const un = [
       on("meetings-changed", loadList),
       on<Segment>("meeting-segment", (s) => setSt((p) => ({ ...p, segments: [...p.segments, s] }))),
-      on<{ title: string; people: string; who: string; template?: string }>("meeting-named", (n) => setSt((p) => ({
+      on<{ title: string; people: string; who: string; replace_from?: string; template?: string }>("meeting-named", (n) => setSt((p) => ({
         ...p,
         title: n.title || p.title,
         people: n.people || p.people,
         template: n.template || p.template,
-        segments: n.who ? p.segments.map((s) => (s.who === "Them" ? { ...s, who: n.who } : s)) : p.segments,
+        segments: n.who
+          ? p.segments.map((s) => {
+              if (n.replace_from === "*") return s.who !== "You" ? { ...s, who: n.who } : s;
+              if (n.replace_from) return s.who === n.replace_from ? { ...s, who: n.who } : s;
+              return s.who === "Them" ? { ...s, who: n.who } : s;
+            })
+          : p.segments,
       }))),
       on<boolean>("meeting-state", () => api.meetingStatus().then(setSt)),
     ];

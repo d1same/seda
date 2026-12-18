@@ -448,6 +448,59 @@ fn visible_windows_snapshot() -> Vec<(String, String, bool)> {
     ctx.out
 }
 
+/// Inspect visible non-minimized call-app windows for a 1-on-1 person's name (e.g.
+/// `"Nikos Papadopoulos | Microsoft Teams"` or `"Call with Maria"`). Preserves original title case.
+pub fn active_call_window_person(my_name: &str) -> Option<String> {
+    struct Ctx {
+        fg: HWND,
+        out: Vec<(String, String, bool)>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if n <= 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+        if let Some(path) = pid_exe_path(pid) {
+            if let Some((_, exe)) = path.rsplit_once('\\') {
+                let title = String::from_utf16_lossy(&buf[..n as usize]);
+                let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+                ctx.out.push((exe.to_string(), title, hwnd == ctx.fg));
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { fg: unsafe { GetForegroundWindow() }, out: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    // Check foreground call window first, then any other visible dedicated call app window.
+    let mut best: Option<String> = None;
+    for (exe, title, is_fg) in ctx.out {
+        let is_call_app = APPS
+            .iter()
+            .filter(|a| a.id != "browser")
+            .any(|a| a.exes.contains(&exe.as_str()));
+        if !is_call_app {
+            continue;
+        }
+        if let Some(person) = crate::smart::extract_call_window_person(&title, my_name) {
+            if is_fg {
+                return Some(person);
+            }
+            if best.is_none() {
+                best = Some(person);
+            }
+        }
+    }
+    best
+}
+
 fn is_self(key: &str) -> bool {
     key.ends_with("#seda.exe") || key.contains(".seda_")
 }

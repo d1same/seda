@@ -115,28 +115,46 @@ impl Asr {
     /// at least 0.7 s, return the sample index just after that pause, so everything before it can
     /// be transcribed now. None while you're mid-sentence (or there's too little audio yet).
     pub fn pause_cut(&self, audio: &[f32]) -> Option<usize> {
+        self.pause_cut_tuned(audio, 2.5, 0.7, 0.35, 1.5, 500)
+    }
+
+    /// Low-latency pause cut for live meetings: cuts as soon as a 0.45 s pause follows >= 1.2 s
+    /// of speech so live chat bubbles appear within ~1–2 s instead of waiting 3–25 s.
+    pub fn pause_cut_meeting(&self, audio: &[f32]) -> Option<usize> {
+        self.pause_cut_tuned(audio, 1.2, 0.45, 0.22, 0.9, 320)
+    }
+
+    fn pause_cut_tuned(
+        &self,
+        audio: &[f32],
+        min_audio_s: f32,
+        min_tail_pause_s: f32,
+        pad_after_s: f32,
+        min_cut_s: f32,
+        min_silence_ms: i32,
+    ) -> Option<usize> {
         let vad = self.vad.as_ref()?;
         let rate = crate::audio::RATE as f32;
-        if (audio.len() as f32) < rate * 2.5 {
+        if (audio.len() as f32) < rate * min_audio_s {
             return None;
         }
-        // Fast tail-energy skip: if the speaker is clearly talking in the last 0.6 s, a 0.7 s
-        // trailing pause cannot exist yet — skip normalizing & running Silero VAD on the full buffer.
-        let tail_samples = (crate::audio::RATE as usize * 6) / 10;
+        // Fast tail-energy skip: if the speaker is clearly talking in the trailing window, a pause
+        // cannot exist yet — skip normalizing & running Silero VAD on the full buffer.
+        let tail_samples = ((min_tail_pause_s - 0.1).max(0.3) * rate) as usize;
         if audio.len() > tail_samples && crate::audio::rms(&audio[audio.len() - tail_samples..]) > 0.025 {
             return None;
         }
         let norm = crate::audio::normalize_for_asr(audio);
         let mut params = WhisperVadParams::new();
         params.set_threshold(0.38);
-        params.set_min_speech_duration(130);
-        params.set_min_silence_duration(500);
+        params.set_min_speech_duration(120);
+        params.set_min_silence_duration(min_silence_ms);
         let segments: Vec<_> = vad.lock().segments_from_samples(params, &norm).ok()?.collect();
         let len_s = audio.len() as f32 / rate;
-        // Last segment that ended well before "now" (the user paused after it).
-        let done = segments.iter().rev().find(|s| len_s - s.end / 100.0 >= 0.7)?;
-        let cut = ((done.end / 100.0 + 0.35) * rate) as usize;
-        (cut as f32 >= rate * 1.5 && cut < audio.len()).then_some(cut)
+        // Last segment that ended well before "now" (the speaker paused after it).
+        let done = segments.iter().rev().find(|s| len_s - s.end / 100.0 >= min_tail_pause_s)?;
+        let cut = ((done.end / 100.0 + pad_after_s) * rate) as usize;
+        (cut as f32 >= rate * min_cut_s && cut < audio.len()).then_some(cut)
     }
 
     /// Cut the clip down to where someone is actually talking (keeping pauses in between).
