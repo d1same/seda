@@ -153,6 +153,7 @@ pub fn label_who(who: &str, people: &[String]) -> String {
     who.to_string()
 }
 
+#[cfg(test)]
 pub fn people_header(people: &[String]) -> String {
     match people {
         [] => String::new(),
@@ -388,7 +389,11 @@ const NAME_STOPWORDS: &[&str] = &[
     "all", "both", "each", "every", "some", "any", "most", "much", "many", "more", "less", "few", "lot", "lots",
     "everyone", "everybody", "someone", "somebody", "anyone", "anybody", "nobody", "nothing", "everything", "something",
     "guys", "folks", "team", "people", "friends", "friend", "buddy", "bro", "mate", "man", "men", "woman", "sir",
+    "kid", "kids", "guy", "girl", "dude", "pal", "son", "honey", "dear", "folks",
     "madam", "ma'am", "boss", "chief", "doctor", "prof", "professor", "mr", "mrs", "ms", "miss", "dr",
+    "admin", "support", "helpdesk", "sales", "billing", "service", "front", "desk", "client", "customer", "user",
+    "caller", "manager", "owner", "company", "server", "system", "computer", "laptop", "email", "account", "login",
+    "microsoft", "google", "outlook", "excel", "teams", "zoom", "mon", "tue", "wed", "thu", "fri", "sat", "sun",
     "calling", "speaking", "talking", "listening", "working", "waiting", "looking", "trying", "going", "coming",
     "doing", "having", "getting", "making", "taking", "giving", "saying", "telling", "asking", "thinking", "feeling",
     "seeing", "hearing", "watching", "reading", "writing", "sending", "sharing", "showing", "checking", "testing",
@@ -567,105 +572,104 @@ fn find_cue_after<'a>(text: &'a str, cue: &str) -> Option<&'a str> {
     None
 }
 
-/// Discover the other speaker's real name from a live transcript line (zero LLM, microsecond cost).
-/// - On `"Them"` turns: catches self-introductions ("Hi, this is Nikos", "My name is Maria",
-///   "Alex speaking", "Με λένε Νίκο", "Soy Sofía", "من رضا هستم", "我是张伟").
-/// - On `"You"` turns: catches direct greetings/address ("Hey Nikos, how are you?",
-///   "Good morning Maria", "Thanks Alex", "Καλημέρα Νίκο", "Hola Sofía", "سلام رضا").
-pub fn discover_spoken_name(who: &str, text: &str, my_name: &str) -> Option<SpokenName> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Extract a self-introduction name from `trimmed` ("Hi, this is Nikos", "My name is Maria",
+/// "Alex speaking", "Καλημέρα, είμαι ο Γιώργος", "Hola, soy Sofía", "من رضا هستم", "我是张伟").
+fn extract_self_intro_name(trimmed: &str, exclude: &[String]) -> Option<String> {
+    let excluded = |cand: &str| exclude.iter().any(|e| matches_user_name(cand, e));
+    let take_clean = |rest: &str, req_cap: bool| -> Option<String> {
+        let name = take_leading_name(rest, req_cap, "")?;
+        if excluded(&name) { None } else { Some(name) }
+    };
+    // 1. Explicit self-introductions (highest confidence, work anywhere in the utterance)
+    for cue in [
+        "my name is ",
+        "my name's ",
+        "this is ",
+        "με λένε ",
+        "με λενε ",
+        "το όνομά μου είναι ",
+        "το ονομα μου ειναι ",
+        "είμαι ο ",
+        "είμαι η ",
+        "ειμαι ο ",
+        "ειμαι η ",
+        "εδώ ο ",
+        "εδώ η ",
+        "me llamo ",
+        "mi nombre es ",
+        "habla ",
+        "اسم من ",
+        "اسمم ",
+        "我叫",
+    ] {
+        if let Some(rest) = find_cue_after(trimmed, cue) {
+            let req_cap = cue == "this is ";
+            if let Some(name) = take_clean(rest, req_cap) {
+                return Some(name);
+            }
+        }
     }
-    if who != "You" {
-        // 1. Explicit self-introductions (highest confidence, work anywhere in the utterance)
-        for cue in [
-            "my name is ",
-            "my name's ",
-            "this is ",
-            "με λένε ",
-            "με λενε ",
-            "το όνομά μου είναι ",
-            "το ονομα μου ειναι ",
-            "είμαι ο ",
-            "είμαι η ",
-            "ειμαι ο ",
-            "ειμαι η ",
-            "εδώ ο ",
-            "εδώ η ",
-            "me llamo ",
-            "mi nombre es ",
-            "habla ",
-            "اسم من ",
-            "اسمم ",
-            "我叫",
-        ] {
-            if let Some(rest) = find_cue_after(trimmed, cue) {
-                // In "this is <Name>", require capitalized Latin so "this is great/ready/broken" never matches.
-                let req_cap = cue == "this is ";
-                if let Some(name) = take_leading_name(rest, req_cap, my_name) {
-                    return Some(SpokenName { name, self_intro: true });
-                }
-            }
-        }
-        // 2. Greeting-gated self-introductions ("Hi, I'm Alex", "Hello, it's Maria", "Hola, soy Diego", "我是张伟")
-        let starts_greeting = [
-            "hi", "hey", "hello", "good morning", "good afternoon", "good evening",
-            "hola", "buenos días", "buenos dias", "buenas tardes", "buenas",
-            "γεια", "καλημέρα", "καλημερα", "καλησπέρα", "καλησπερα",
-            "سلام", "你好", "您好", "嗨",
-        ]
-        .iter()
-        .any(|g| strip_ci_prefix(trimmed, g).is_some_and(|r| is_sep_or_end(r, g.chars().any(is_cjk))));
+    // 2. Greeting-gated self-introductions ("Hi, I'm Alex", "Hello, it's Maria", "Hola, soy Diego", "我是张伟")
+    let starts_greeting = [
+        "hi", "hey", "hello", "good morning", "good afternoon", "good evening",
+        "hola", "buenos días", "buenos dias", "buenas tardes", "buenas",
+        "γεια", "καλημέρα", "καλημερα", "καλησπέρα", "καλησπερα",
+        "سلام", "你好", "您好", "嗨",
+    ]
+    .iter()
+    .any(|g| strip_ci_prefix(trimmed, g).is_some_and(|r| is_sep_or_end(r, g.chars().any(is_cjk))));
 
-        for cue in ["i'm ", "i am ", "it's ", "soy ", "我是"] {
-            if let Some(rest) = find_cue_after(trimmed, cue) {
-                let has_call_tail = {
-                    let low = rest.to_lowercase();
-                    low.contains(" calling") || low.contains(" speaking") || low.contains(" from ") || low.contains(" here")
-                };
-                if starts_greeting || has_call_tail {
-                    if let Some(name) = take_leading_name(rest, true, my_name) {
-                        return Some(SpokenName { name, self_intro: true });
-                    }
+    for cue in ["i'm ", "i am ", "it's ", "soy ", "我是"] {
+        if let Some(rest) = find_cue_after(trimmed, cue) {
+            let has_call_tail = {
+                let low = rest.to_lowercase();
+                low.contains(" calling") || low.contains(" speaking") || low.contains(" from ") || low.contains(" here")
+            };
+            if starts_greeting || has_call_tail {
+                if let Some(name) = take_clean(rest, true) {
+                    return Some(name);
                 }
             }
         }
-        // 3. "<Name> speaking" / "<Name> here" (e.g. "Nikos speaking", "Hi, Alex here")
-        let words: Vec<&str> = trimmed.split_whitespace().collect();
-        for w_idx in 1..words.len() {
-            let cur = clean_name_token(words[w_idx]).to_lowercase();
-            if cur == "speaking" || (cur == "here" && w_idx <= 3) {
+    }
+    // 3. "<Name> speaking" / "<Name> here" (e.g. "Nikos speaking", "Hi, Alex here")
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    for w_idx in 1..words.len() {
+        let cur = clean_name_token(words[w_idx]).to_lowercase();
+        if cur == "speaking" || (cur == "here" && w_idx <= 3) {
+            let prev = clean_name_token(words[w_idx - 1]);
+            if is_valid_single_name(prev, true, "") && !excluded(prev) {
+                return Some(normalize_name_case(prev));
+            }
+        }
+    }
+    // 4. Persian: "من <Name> هستم" or "سلام، <Name> هستم"
+    if let Some(rest) = find_cue_after(trimmed, "من ") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() >= 2 && matches!(clean_name_token(parts[1]), "هستم" | "صحبت") {
+            let cand = clean_name_token(parts[0]);
+            if is_valid_single_name(cand, false, "") && !excluded(cand) {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    if starts_greeting {
+        for w_idx in 1..words.len().min(4) {
+            if clean_name_token(words[w_idx]) == "هستم" {
                 let prev = clean_name_token(words[w_idx - 1]);
-                if is_valid_single_name(prev, true, my_name) {
-                    return Some(SpokenName { name: normalize_name_case(prev), self_intro: true });
+                if is_valid_single_name(prev, false, "") && !excluded(prev) {
+                    return Some(prev.to_string());
                 }
             }
         }
-        // 4. Persian: "من <Name> هستم" or "سلام، <Name> هستم"
-        if let Some(rest) = find_cue_after(trimmed, "من ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 && matches!(clean_name_token(parts[1]), "هستم" | "صحبت") {
-                let cand = clean_name_token(parts[0]);
-                if is_valid_single_name(cand, false, my_name) {
-                    return Some(SpokenName { name: cand.to_string(), self_intro: true });
-                }
-            }
-        }
-        if starts_greeting {
-            for w_idx in 1..words.len().min(4) {
-                if clean_name_token(words[w_idx]) == "هستم" {
-                    let prev = clean_name_token(words[w_idx - 1]);
-                    if is_valid_single_name(prev, false, my_name) {
-                        return Some(SpokenName { name: prev.to_string(), self_intro: true });
-                    }
-                }
-            }
-        }
-        return None;
     }
+    None
+}
 
-    // "You" speaking: direct greetings / thank-yous addressing the other person
+/// Extract a name directly greeted in `trimmed` ("Hey Maria", "Good morning Nikos", "Thanks Alex"),
+/// strictly rejecting self-introductions like "Hello, Moe speaking" or "Hi, John from Acme".
+fn extract_greeted_name(trimmed: &str, exclude: &[String]) -> Option<String> {
+    let excluded = |cand: &str| exclude.iter().any(|e| matches_user_name(cand, e));
     for cue in [
         "good morning ",
         "good afternoon ",
@@ -698,15 +702,68 @@ pub fn discover_spoken_name(who: &str, text: &str, my_name: &str) -> Option<Spok
         "مرسی ",
     ] {
         if let Some(rest) = find_cue_after(trimmed, cue) {
-            // Require capitalization on Latin greetings so "hi there", "thanks for", "hey man" never match
-            // (and stopwords also filter them even if capitalized).
+            let rest_clean = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '-' | '—' | '–' | '،'));
+            // Guard: if the speaker is introducing THEMSELVES right after a greeting
+            // ("Hello, Moe speaking", "Hi, John here", "Good morning, Alex calling from..."),
+            // that name is the SPEAKER's own name, NOT the person they are greeting!
+            let words: Vec<&str> = rest_clean.split_whitespace().collect();
+            if words.len() >= 2 {
+                let next_w = clean_name_token(words[1]).to_lowercase();
+                if matches!(next_w.as_str(), "speaking" | "here" | "calling" | "from" | "with" | "هستم" | "صحبت") {
+                    continue;
+                }
+            }
             let req_cap = cue.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
-            if let Some(name) = take_leading_name(rest, req_cap, my_name) {
-                return Some(SpokenName { name, self_intro: false });
+            if let Some(name) = take_leading_name(rest_clean, req_cap, "") {
+                if !excluded(&name) {
+                    return Some(name);
+                }
             }
         }
     }
     None
+}
+
+/// Discover the USER's own spoken name/nickname from a live transcript line so Seda NEVER
+/// accidentally assigns the user's own name to the client/other speaker (even when
+/// `settings.user_name` is blank or uses a formal full name while they go by a nickname):
+/// - On `"You"` turns: self-introductions ("Hi, this is Moe", "Hello, Moe speaking").
+/// - On `"Them"` turns: direct greetings aimed at the user ("Hey Moe, thanks for calling").
+pub fn discover_my_name(who: &str, text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if who == "You" {
+        extract_self_intro_name(trimmed, &[])
+    } else {
+        extract_greeted_name(trimmed, &[])
+    }
+}
+
+/// Discover the other speaker's real name from a live transcript line (zero LLM, microsecond cost),
+/// excluding every known alias of the user (`my_aliases`).
+pub fn discover_spoken_name_excluding(who: &str, text: &str, my_aliases: &[String]) -> Option<SpokenName> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if who != "You" {
+        extract_self_intro_name(trimmed, my_aliases).map(|name| SpokenName { name, self_intro: true })
+    } else {
+        extract_greeted_name(trimmed, my_aliases).map(|name| SpokenName { name, self_intro: false })
+    }
+}
+
+/// Discover the other speaker's real name from a live transcript line (zero LLM, microsecond cost).
+/// - On `"Them"` turns: catches self-introductions ("Hi, this is Nikos", "My name is Maria",
+///   "Alex speaking", "Με λένε Νίκο", "Soy Sofía", "من رضا هستم", "我是张伟").
+/// - On `"You"` turns: catches direct greetings/address ("Hey Nikos, how are you?",
+///   "Good morning Maria", "Thanks Alex", "Καλημέρα Νίκο", "Hola Sofía", "سلام رضا").
+#[cfg(test)]
+pub fn discover_spoken_name(who: &str, text: &str, my_name: &str) -> Option<SpokenName> {
+    let aliases: Vec<String> = if my_name.trim().is_empty() { Vec::new() } else { vec![my_name.to_string()] };
+    discover_spoken_name_excluding(who, text, &aliases)
 }
 
 /// Extract a person's name from a 1-on-1 call window title (e.g. `"Nikos Papadopoulos | Microsoft Teams"`,
@@ -997,6 +1054,16 @@ mod tests {
         assert!(discover_spoken_name("You", "Hey Moe, testing mic.", "Moe Mobasheri").is_none());
         assert!(discover_spoken_name("Them", "Hi, this is Moe.", "Moe").is_none());
         assert!(discover_spoken_name("You", "Thanks Alex's team for the update.", "Moe").is_none());
+        // Real bug regression: "You" introducing themselves must NEVER name the client as You!
+        assert!(discover_spoken_name("You", "Hello, Moe speaking.", "").is_none());
+        assert!(discover_spoken_name("You", "Good morning, Alex calling from Support.", "").is_none());
+        assert!(discover_spoken_name("You", "Hi, John here.", "").is_none());
+        assert_eq!(discover_my_name("You", "Hello, Moe speaking."), Some("Moe".into()));
+        assert_eq!(discover_my_name("Them", "Hey Moe, thanks for calling back."), Some("Moe".into()));
+        // Real bug regression: ASR garbles like "I'm a kid, man" or "This is Mon" must never become names
+        assert!(discover_spoken_name("Them", "I'm a kid, man.", "Moe").is_none());
+        assert!(discover_spoken_name("Them", "Hi, this is Kid.", "Moe").is_none());
+        assert!(discover_spoken_name("Them", "Good morning. This is Mon calling.", "Moe").is_none());
     }
 
     #[test]

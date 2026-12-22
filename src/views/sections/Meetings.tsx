@@ -307,8 +307,32 @@ function MoreMenu({ items }: { items: MenuItem[] }) {
   );
 }
 
+/** Persistent banner shown when the user browses past meetings while a live recording continues. */
+function LiveBanner({ st, me, busy, onReturn, onStop }: { st: MeetingStatus; me: string; busy: boolean; onReturn: () => void; onStop: () => Promise<void> }) {
+  const last = st.segments[st.segments.length - 1];
+  const multiOther = peopleList(st.people).length > 1;
+  return (
+    <div className="live-banner" role="region" aria-label="Live recording in progress">
+      <button type="button" className="live-banner-main" onClick={onReturn}>
+        <span className="rec-dot" aria-hidden />
+        <span className="rec-time">{clock(st.secs)}</span>
+        <span className="live-banner-label">Recording live</span>
+        {last && (
+          <span className="live-banner-preview" dir="auto">
+            <b>{speaker(last.who, me, multiOther)}:</b> {last.text}
+          </span>
+        )}
+      </button>
+      <div className="live-banner-actions">
+        <button type="button" className="btn ghost" onClick={onReturn}>Return to live</button>
+        <button type="button" className="btn primary" disabled={busy} onClick={() => void onStop()}>{busy ? "Finishing…" : "Stop"}</button>
+      </div>
+    </div>
+  );
+}
+
 /** One finished meeting, full page. */
-function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: string; go: Go }) {
+function MeetingDoc({ id, back, me, go, isRecording }: { id: number; back: () => void; me: string; go: Go; isRecording?: boolean }) {
   const [m, setM] = useState<Meeting | null>(null);
   const [missing, setMissing] = useState(false);
   const [loadErr, setLoadErr] = useState("");
@@ -316,6 +340,9 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [title, setTitle] = useState("");
+  const [editingPeople, setEditingPeople] = useState(false);
+  const [peopleDraft, setPeopleDraft] = useState("");
+  const [peopleUpdated, setPeopleUpdated] = useState(false);
   const [copied, setCopied] = useState(false);
   // The template being applied (its name), shown in the writing state until the new notes arrive.
   const [rewriting, setRewriting] = useState("");
@@ -323,6 +350,7 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   const templates = useTemplates();
   const caret = usePopover();
   const titleRef = useRef<HTMLInputElement>(null);
+  const peopleRef = useRef<HTMLInputElement>(null);
   const revert = useRef(false);
   const flushMine = useRef<(() => Promise<void>) | null>(null);
   const copyTimer = useRef<number | undefined>(undefined);
@@ -340,6 +368,7 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
   useEffect(() => { load(); return on("meetings-changed", load); }, [load]);
   // Follow the stored title, but never under the user's cursor.
   useEffect(() => { if (m && document.activeElement !== titleRef.current) setTitle(m.title); }, [m?.title]);
+  useEffect(() => { if (editingPeople) { peopleRef.current?.focus(); peopleRef.current?.select(); } }, [editingPeople]);
   useEffect(() => { if (m?.notes) setRewriting(""); }, [m?.notes]);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
   if (!m) {
@@ -463,7 +492,7 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
           ) : (
             <>
               <IconButton icon={copied ? "check" : "copy"} label={copied ? "Copied" : "Copy"} onClick={() => copy(tab === "transcript" ? "transcript" : tab === "mine" ? "mine" : "notes")} />
-              {!writing && <IconButton icon="record" label="Resume" onClick={async () => { try { await api.meetingResume(id); } catch (e) { alert(String(e)); } }} />}
+              {!writing && !isRecording && <IconButton icon="record" label="Resume" onClick={async () => { try { await api.meetingResume(id); } catch (e) { alert(String(e)); } }} />}
               <MoreMenu items={writing
                 ? [
                     { icon: "rewrite", label: "Retry writing notes", run: () => api.meetingRenotes(id) },
@@ -503,7 +532,50 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
           if (e.key === "Escape") { revert.current = true; e.currentTarget.blur(); }
         }}
       />
-      {peopleLabel(m.people) && <div className="mdoc-people" dir="auto">{peopleLabel(m.people)}</div>}
+      <div className="mdoc-people-row">
+        {editingPeople ? (
+          <input
+            ref={peopleRef}
+            className="people-edit"
+            dir="auto"
+            aria-label="Client or attendees"
+            placeholder="Client or attendees (e.g. Nikos, Maria)"
+            value={peopleDraft}
+            onChange={(e) => setPeopleDraft(e.target.value)}
+            onBlur={async () => {
+              const next = peopleDraft.trim();
+              setEditingPeople(false);
+              if (next === peopleLabel(m.people)) return;
+              try {
+                const saved = await api.meetingSetPeople(id, next);
+                setM((p) => (p ? { ...p, people: saved } : p));
+                setPeopleUpdated(true);
+                load();
+              } catch (e) { alert(String(e)); }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+              if (e.key === "Escape") { setPeopleDraft(peopleLabel(m.people)); setEditingPeople(false); }
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            className={`mdoc-people mdoc-people-btn ${peopleLabel(m.people) ? "" : "empty-people"}`}
+            dir="auto"
+            disabled={writing}
+            title="Click to edit client or attendee names"
+            onClick={() => { setPeopleDraft(peopleLabel(m.people)); setEditingPeople(true); }}
+          >
+            {peopleLabel(m.people) || "+ Add client or attendees"}
+          </button>
+        )}
+        {peopleUpdated && !writing && !editingPeople && (
+          <button type="button" className="link rewrite-people-btn" onClick={() => { setPeopleUpdated(false); void api.meetingRenotes(id); }}>
+            Rewrite notes with updated name
+          </button>
+        )}
+      </div>
 
       <div className="mtabs" role="tablist">
         <button role="tab" aria-selected={tab === "notes"} className={tab === "notes" ? "on" : ""} onClick={() => pick("notes")}>Notes</button>
@@ -556,8 +628,8 @@ function MeetingDoc({ id, back, me, go }: { id: number; back: () => void; me: st
 }
 
 /** While recording: live chat transcript open by default (with auto-detected & clickable speaker names),
- *  plus one-click switch to the "My notes" notepad with "/" templates. */
-function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; stop: () => Promise<void>; busy: boolean; me: string; setTemplate: (t: string) => void; go: Go }) {
+ *  one-click back to browse other meetings without stopping, and quick switch to "My notes". */
+function LiveDoc({ st, stop, busy, me, setTemplate, go, onBack }: { st: MeetingStatus; stop: () => Promise<void>; busy: boolean; me: string; setTemplate: (t: string) => void; go: Go; onBack: () => void }) {
   const [liveTab, setLiveTab] = useState<"transcript" | "notes">("transcript");
   const [mine, setMine] = useState(st.my_notes);
   const mineDirty = useRef(false);
@@ -663,7 +735,10 @@ function LiveDoc({ st, stop, busy, me, setTemplate, go }: { st: MeetingStatus; s
   return (
     <div className="mdoc live">
       <div className="mdoc-top">
-        <span className="rec-chip"><span className="rec-dot" aria-hidden /><span className="rec-time">{clock(st.secs)}</span><span className="rec-word">Recording</span></span>
+        <div className="live-top-left">
+          <IconButton icon="back" label="All meetings" onClick={onBack} />
+          <span className="rec-chip"><span className="rec-dot" aria-hidden /><span className="rec-time">{clock(st.secs)}</span><span className="rec-word">Recording</span></span>
+        </div>
         <div className="mdoc-tools">
           <div className="menu-wrap" ref={chip.wrap}>
             <button ref={chip.trigger} type="button" className="btn ghost tpl-chip" disabled={!liveId} aria-haspopup="menu" aria-expanded={chip.open} onClick={() => chip.setOpen(!chip.open)}>
@@ -756,6 +831,8 @@ export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { m
     }
   }, [initialOpenId]); // eslint-disable-line react-hooks/exhaustive-deps
   const [st, setSt] = useState<MeetingStatus>(IDLE);
+  const [viewingLive, setViewingLive] = useState(true);
+  const wasRunning = useRef(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [q, setQ] = useState("");
@@ -793,6 +870,12 @@ export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { m
     return () => un.forEach((f) => f());
   }, [loadList]);
   useEffect(() => {
+    if (st.running && !wasRunning.current) {
+      setViewingLive(true);
+    }
+    wasRunning.current = st.running;
+  }, [st.running]);
+  useEffect(() => {
     if (!st.running) return;
     const t = setInterval(() => setSt((p) => ({ ...p, secs: p.secs + 1 })), 1000);
     return () => clearInterval(t);
@@ -812,6 +895,7 @@ export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { m
   const start = async () => {
     setErr("");
     // Opening the mic takes a second or two. Show the live meeting on this click.
+    setViewingLive(true);
     setSt({ ...IDLE, running: true });
     try { await api.meetingStart(); } catch (e) { setSt(IDLE); setErr(String(e)); }
   };
@@ -820,6 +904,7 @@ export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { m
     try {
       const id = await api.meetingStop();
       setSt(IDLE);
+      setViewingLive(false);
       loadList();
       if (id) { setAskReopen(false); setOpenId(id); }
     } catch (e) {
@@ -828,11 +913,32 @@ export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { m
       setBusy(false);
     }
   };
-  const open = (id: number) => { setAskReopen(false); setOpenId(id); };
-  const openCited = (id: number) => { setAskReopen(true); setOpenId(id); };
+  const open = (id: number) => { setAskReopen(false); setViewingLive(false); setOpenId(id); };
+  const openCited = (id: number) => { setAskReopen(true); setViewingLive(false); setOpenId(id); };
 
-  if (st.running) return <div className="meetings-page"><LiveDoc st={st} stop={stop} busy={busy} me={me} go={go} setTemplate={(t) => setSt((p) => ({ ...p, template: t }))} /></div>;
-  if (openId !== null) return <div className="meetings-page"><MeetingDoc key={openId} id={openId} me={me} go={go} back={() => { setOpenId(null); loadList(); }} /></div>;
+  if (st.running && viewingLive) {
+    return (
+      <div className="meetings-page">
+        <LiveDoc
+          st={st}
+          stop={stop}
+          busy={busy}
+          me={me}
+          go={go}
+          onBack={() => { setOpenId(null); setViewingLive(false); loadList(); }}
+          setTemplate={(t) => setSt((p) => ({ ...p, template: t }))}
+        />
+      </div>
+    );
+  }
+  if (openId !== null) {
+    return (
+      <div className="meetings-page">
+        {st.running && <LiveBanner st={st} me={me} busy={busy} onReturn={() => setViewingLive(true)} onStop={stop} />}
+        <MeetingDoc key={openId} id={openId} me={me} go={go} isRecording={st.running} back={() => { setOpenId(null); loadList(); }} />
+      </div>
+    );
+  }
 
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const shown = words.length ? list.filter((m) => localMatch(m, words) || hits?.has(m.id)) : list;
@@ -856,12 +962,15 @@ export default function Meetings({ me, go, initialOpenId, onOpenedHandled }: { m
 
   return (
     <div className="meetings-page">
+      {st.running && <LiveBanner st={st} me={me} busy={busy} onReturn={() => setViewingLive(true)} onStop={stop} />}
       <div className="mlist">
         <div className="mlist-body">
           <Head n="Meetings" title="Meetings" right={
             <div className="head-actions">
               {list.length > 0 && <SelectBar sel={sel} all={shown.map((m) => m.id)} what="meeting" onDelete={async (ids) => { for (const id of ids) await api.meetingDelete(id); loadList(); }} />}
-              {!sel.on && list.length > 0 && <button className="btn accent" onClick={start}>Start meeting</button>}
+              {!sel.on && list.length > 0 && (st.running
+                ? <button className="btn accent" onClick={() => setViewingLive(true)}>Return to live</button>
+                : <button className="btn accent" onClick={start}>Start meeting</button>)}
             </div>
           }>
             Seda records you and the call, transcribes as it goes, and writes the notes when it ends.

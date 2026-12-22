@@ -448,9 +448,19 @@ fn visible_windows_snapshot() -> Vec<(String, String, bool)> {
     ctx.out
 }
 
-/// Inspect visible non-minimized call-app windows for a 1-on-1 person's name (e.g.
-/// `"Nikos Papadopoulos | Microsoft Teams"` or `"Call with Maria"`). Preserves original title case.
-pub fn active_call_window_person(my_name: &str) -> Option<String> {
+/// Inspect visible non-minimized windows of CURRENTLY ACTIVE call app(s) for a 1-on-1 person's
+/// name (e.g. `"Nikos Papadopoulos | Microsoft Teams"` or `"Call with Maria"`). Ignores idle
+/// background call apps so a background Teams/Slack window never mislabels a Phone Link / 3CX call.
+pub fn active_call_window_person(my_name: &str, enabled_apps: &[String]) -> Option<String> {
+    let live_apps = active(enabled_apps);
+    let active_exes: HashSet<&str> = live_apps
+        .iter()
+        .filter(|a| a.id != "browser")
+        .flat_map(|a| a.exes.iter().copied())
+        .collect();
+    if active_exes.is_empty() {
+        return None;
+    }
     struct Ctx {
         fg: HWND,
         out: Vec<(String, String, bool)>,
@@ -479,14 +489,10 @@ pub fn active_call_window_person(my_name: &str) -> Option<String> {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
     }
-    // Check foreground call window first, then any other visible dedicated call app window.
+    // Check foreground active-call window first, then any other visible window of the active call app.
     let mut best: Option<String> = None;
     for (exe, title, is_fg) in ctx.out {
-        let is_call_app = APPS
-            .iter()
-            .filter(|a| a.id != "browser")
-            .any(|a| a.exes.contains(&exe.as_str()));
-        if !is_call_app {
+        if !active_exes.contains(exe.as_str()) {
             continue;
         }
         if let Some(person) = crate::smart::extract_call_window_person(&title, my_name) {

@@ -82,9 +82,9 @@ fn window(segs: &[Segment], from: f32, to: f32) -> Vec<Segment> {
     w
 }
 
-/// Longest piece transcribed at once when nobody pauses (short chunks keep live chat streaming
-/// responsive and Whisper's encoder ~3x faster with lower audio_ctx).
-const MAX_CHUNK_SECS: f32 = 8.0;
+/// Longest piece transcribed at once when nobody pauses (12 s keeps live chat streaming fast while
+/// giving Whisper enough sentence context on compressed phone/VoIP audio).
+const MAX_CHUNK_SECS: f32 = 12.0;
 
 /// One audio source and the part of it that hasn't been transcribed yet.
 struct Track {
@@ -97,10 +97,10 @@ struct Track {
 }
 
 /// When someone talks continuously past MAX_CHUNK_SECS without a pause, split at the
-/// quietest 100 ms valley in the last 3 seconds so we avoid slicing a word in half.
+/// quietest 100 ms valley in the last 4 seconds so we avoid slicing a word in half.
 fn quietest_cut(samples: &[f32], rate: usize) -> usize {
     let win = (rate / 10).max(1); // 100 ms
-    let search_from = samples.len().saturating_sub(rate * 3);
+    let search_from = samples.len().saturating_sub(rate * 4);
     if samples.len() <= search_from + win {
         return samples.len();
     }
@@ -137,9 +137,9 @@ impl Track {
     }
 
     /// Transcribe finished sentences (up to the last pause), or everything when `all`.
-    /// `context_hint` supplies the meeting topic and recent lines so Whisper resolves accents,
-    /// names, and jargon continuously across speakers.
-    fn transcribe(&mut self, core: &Core, language: &str, vocab: &[String], context_hint: &str, all: bool) -> Vec<Segment> {
+    /// Returns `(Segment, asr_confidence)` pairs so low-confidence VoIP garbles can be excluded
+    /// from Whisper's rolling `initial_prompt` (preventing hallucination cascades).
+    fn transcribe(&mut self, core: &Core, language: &str, vocab: &[String], context_hint: &str, all: bool) -> Vec<(Segment, f32)> {
         let rate = audio::RATE as f32;
         let lead_in = (audio::RATE as usize * 6) / 10; // keep 0.6 s quiet lead-in if speech starts next tick
         // Fast-path for silent tracks (e.g. idle HDMI/DisplayPort monitor outputs during a call):
@@ -180,10 +180,14 @@ impl Track {
             if audio::peak_window_rms(&chunk) > 0.0015 {
                 let text = core.asr.read().as_ref().map(|a| a.transcribe_with_context(&chunk, language, vocab, context_hint));
                 if let Some(Ok(res)) = text {
-                    if !res.text.trim().is_empty() {
+                    let trimmed = res.text.trim();
+                    let word_count = trimmed.split_whitespace().count();
+                    // Drop tiny 1-2 word low-confidence VoIP noise blips ("Dek.", "Ezzo.", "swap swap")
+                    // while keeping real accented sentences and confident short replies ("Yes", "OK").
+                    if !trimmed.is_empty() && !(word_count <= 2 && res.conf < 0.45) {
                         // Corrections you taught Seda while dictating apply here too.
-                        let text = core.store.apply_fixes(&res.text);
-                        out.push(Segment { who: self.who.to_string(), start, end: self.pending_start, text });
+                        let text = core.store.apply_fixes(trimmed);
+                        out.push((Segment { who: self.who.to_string(), start, end: self.pending_start, text }, res.conf));
                     }
                 }
             }
@@ -429,17 +433,17 @@ impl Meeting {
         {
             let (appt, named, core_ol, run_ol, manual_ol) =
                 (appointment.clone(), segments.clone(), core.clone(), running.clone(), manual_speaker.clone());
-            let (user_name, email) = {
+            let (user_name, email, enabled_apps) = {
                 let s = core.settings.read();
-                (s.user_name.clone(), s.email.clone())
+                (s.user_name.clone(), s.email.clone(), s.meeting_apps.clone())
             };
             std::thread::spawn(move || {
                 // Calls often start a minute or two before the scheduled calendar time, or Outlook
                 // COM is slow on cold start: try immediately, fall back to a 1-on-1 call window
-                // title right away if Outlook is empty, then retry Outlook once after 60 s.
+                // title of an ACTUALLY ACTIVE call app if Outlook is empty, then retry Outlook once after 60 s.
                 let mut found = crate::outlook::current(&user_name, &email);
                 if found.is_none() && run_ol.load(Ordering::SeqCst) && !manual_ol.load(Ordering::SeqCst) {
-                    if let Some(person) = crate::detect::active_call_window_person(&user_name) {
+                    if let Some(person) = crate::detect::active_call_window_person(&user_name, &enabled_apps) {
                         let mut a = appt.lock();
                         if a.people.is_empty() {
                             a.people.push(person.clone());
@@ -522,18 +526,27 @@ impl Meeting {
             let base_vocab = core.vocab();
             let mut vocab = base_vocab.clone();
             let mut vocab_people: Vec<String> = Vec::new();
-            let mut speaker_state = LiveSpeakerState::default();
+            let mut speaker_state = LiveSpeakerState::new(&user_name);
+            let mut clean_hints: Vec<String> = Vec::new();
             let (mut mic, them) = (mic, them);
             let mut aec = reference.map(|_| Aec::new(skip_render + AEC_LEAD));
             if let Some(dev) = &reference_name {
                 log::log(format!("meeting: echo cancellation on (reference: {dev})"));
             }
-            let mut add = |new: Vec<Segment>, core: &Core| {
+            let mut add = |new: Vec<(Segment, f32)>, clean_hints: &mut Vec<String>, core: &Core| {
                 let manual_locked = manual_for_lines.load(Ordering::SeqCst);
                 let mut all = segs.lock();
-                for mut s in new {
+                for (mut s, conf) in new {
                     if s.who == "You" && is_echo(&s, &all) {
                         continue;
+                    }
+                    // Only high-confidence, coherent multi-word sentences enter Whisper's rolling
+                    // context hint so a single garbled VoIP word never cascades into later turns.
+                    if conf >= 0.72 && s.text.split_whitespace().count() >= 4 {
+                        clean_hints.push(s.text.clone());
+                        if clean_hints.len() > 3 {
+                            clean_hints.drain(..clean_hints.len() - 3);
+                        }
                     }
                     let event = {
                         let mut appt = appt_for_lines.lock();
@@ -584,32 +597,20 @@ impl Meeting {
                     _ => new,
                 };
                 // "Them" first, so the echo check can see what they said.
-                let hint = {
-                    let subj = appt_for_lines.lock().subject.clone();
-                    let all = segs.lock();
-                    recent_context_hint(&subj, &all)
-                };
+                let hint = recent_context_hint(&appt_for_lines.lock().subject, &clean_hints);
                 for (t, f) in them.iter_mut().zip(fresh) {
                     t.take(f);
                     let segs = t.transcribe(&core, &language, &vocab, &hint, false);
-                    add(segs, &core);
+                    add(segs, &mut clean_hints, &core);
                 }
                 mic.take(new);
-                let hint_mic = {
-                    let subj = appt_for_lines.lock().subject.clone();
-                    let all = segs.lock();
-                    recent_context_hint(&subj, &all)
-                };
+                let hint_mic = recent_context_hint(&appt_for_lines.lock().subject, &clean_hints);
                 let segs = mic.transcribe(&core, &language, &vocab, &hint_mic, false);
-                add(segs, &core);
+                add(segs, &mut clean_hints, &core);
             }
             // The last words: stop ALL recorders FIRST (mic + every speaker) so the mic-in-use
             // indicator turns off immediately and speaker/mic AEC tails remain aligned, then transcribe.
-            let final_hint = {
-                let subj = appt_for_lines.lock().subject.clone();
-                let all = segs.lock();
-                recent_context_hint(&subj, &all)
-            };
+            let final_hint = recent_context_hint(&appt_for_lines.lock().subject, &clean_hints);
             let mut speaker_tails: Vec<Vec<f32>> = Vec::with_capacity(them.len());
             for t in them.iter_mut() {
                 if let Some(Ok(rest)) = t.rec.take().map(|r| r.stop()) {
@@ -622,7 +623,7 @@ impl Meeting {
             for (mut t, rest) in them.into_iter().zip(speaker_tails.iter()) {
                 t.take(rest.clone());
                 let segs = t.transcribe(&core, &language, &vocab, &final_hint, true);
-                add(segs, &core);
+                add(segs, &mut clean_hints, &core);
                 t.finish();
             }
             let speakers = match reference {
@@ -635,7 +636,7 @@ impl Meeting {
             };
             mic.take(rest);
             let segs = mic.transcribe(&core, &language, &vocab, &final_hint, true);
-            add(segs, &core);
+            add(segs, &mut clean_hints, &core);
             mic.finish();
         });
         let started = Instant::now();
@@ -714,9 +715,10 @@ impl Meeting {
                         let t = Instant::now();
                         let user = core_notes.settings.read().user_name.clone();
                         let appt = appt_for_notes.lock().clone();
-                        let vocab = merge_vocab(&core_notes.vocab(), &appt.people);
-                        let body = with_context(&transcript_for_llm(&chunk), &appt.subject, &appt.people);
-                        let note = core_notes.llm.lock().as_mut().map(|l| l.meeting_part(&body, main_language(&chunk), &user, &vocab));
+                        let roster = analyze_participants(&all, &user, &appt.people);
+                        let vocab = merge_vocab(&core_notes.vocab(), &roster.others);
+                        let body = with_participants(&transcript_for_llm_named(&chunk, &roster), &appt.subject, &roster);
+                        let note = core_notes.llm.lock().as_mut().map(|l| l.meeting_part(&body, main_language(&chunk), &roster.me_display, &vocab));
                         match note {
                             Some(Ok(n)) => {
                                 let mut st = live_state.lock();
@@ -825,16 +827,18 @@ impl Meeting {
         (clean_transcript(&combined), notepad, secs, has_new)
     }
 
-    /// Stops recording; returns the full transcript in time order, and the notes written so far.
-    pub fn stop(self) -> (Vec<Segment>, LiveNotes) {
+    /// Stops recording; returns the full transcript in time order, the notes written so far, and
+    /// the final resolved appointment (including any speaker discovered in the final tail).
+    pub fn stop(self) -> (Vec<Segment>, LiveNotes, crate::smart::Appointment) {
         self.running.store(false, Ordering::SeqCst);
         let _ = self.worker.join();
         // The final save comes after this, so an older checkpoint must not land on top of it.
         let _ = self.checkpoint.join();
         // A resumed meeting: the earlier transcript plus what was said now.
         let segs: Vec<Segment> = self.prev.iter().cloned().chain(self.segments.lock().iter().cloned()).collect();
+        let appt = self.appointment.lock().clone();
         // Live, a "You" line can arrive before the "Them" line it echoes: check again with everything.
-        (clean_transcript(&segs), self.live)
+        (clean_transcript(&segs), self.live, appt)
     }
 }
 
@@ -848,11 +852,13 @@ fn label_segments(segments: &mut [Segment], people: &[String]) {
 }
 
 /// Live speaker attribution state machine: upgrades `"Them"` to real names as soon as someone
-/// introduces themselves or is greeted, and attributes turns in multi-speaker calls.
+/// introduces themselves or is greeted, tracks the user's own spoken aliases so the client is
+/// NEVER named after the user, and attributes turns in multi-speaker calls.
 #[derive(Default)]
 struct LiveSpeakerState {
     active_remote: Option<(String, f32)>,
     addressed_remote: Option<(String, f32)>,
+    my_aliases: Vec<String>,
 }
 
 struct SpeakerEvent {
@@ -861,6 +867,26 @@ struct SpeakerEvent {
 }
 
 impl LiveSpeakerState {
+    fn new(user_name: &str) -> Self {
+        let mut st = Self::default();
+        st.add_my_alias(user_name);
+        st
+    }
+
+    fn add_my_alias(&mut self, alias: &str) {
+        let clean = alias.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if !self.my_aliases.iter().any(|a| a.eq_ignore_ascii_case(clean)) {
+            self.my_aliases.push(clean.to_string());
+        }
+        let first = crate::smart::display_name(clean);
+        if !first.is_empty() && !self.my_aliases.iter().any(|a| a.eq_ignore_ascii_case(&first)) {
+            self.my_aliases.push(first);
+        }
+    }
+
     fn canonical_in(name: &str, people: &[String]) -> Option<String> {
         people.iter().find_map(|p| {
             let short = crate::smart::display_name(p);
@@ -876,9 +902,14 @@ impl LiveSpeakerState {
         my_name: &str,
         manual_locked: bool,
     ) -> Option<SpeakerEvent> {
+        self.add_my_alias(my_name);
         let raw_who = seg.who.clone();
         let seg_end = seg.end.max(seg.start);
-        let discovered = crate::smart::discover_spoken_name(&raw_who, &seg.text, my_name);
+        // Learn the user's own spoken name/nickname first so it can NEVER be assigned to "Them"!
+        if let Some(mine) = crate::smart::discover_my_name(&raw_who, &seg.text) {
+            self.add_my_alias(&mine);
+        }
+        let discovered = crate::smart::discover_spoken_name_excluding(&raw_who, &seg.text, &self.my_aliases);
 
         if appt.people.is_empty() {
             if !manual_locked {
@@ -976,19 +1007,174 @@ impl LiveSpeakerState {
     }
 }
 
-fn with_context(transcript: &str, subject: &str, others: &[String]) -> String {
+/// Pre-LLM speaker & participant roster derived deterministically from hardware tracks,
+/// `settings.user_name`, calendar/manual attendees, and verified spoken introductions.
+#[derive(Clone, Debug, Default)]
+pub struct ParticipantRoster {
+    /// Display name for the user (microphone track), e.g. "Moe Mobasheri" or "Moe", or "" if unknown.
+    pub me_display: String,
+    /// Short name / full name / spoken aliases of the user that must NEVER be used for the client.
+    pub my_aliases: Vec<String>,
+    /// Verified remote speaker names (other side of the call), never containing any user alias.
+    pub others: Vec<String>,
+}
+
+impl ParticipantRoster {
+    fn is_me_alias(&self, candidate: &str) -> bool {
+        let low = candidate.trim().to_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        self.my_aliases.iter().any(|a| {
+            let al = a.to_lowercase();
+            al == low || crate::smart::display_name(a).eq_ignore_ascii_case(&low)
+        })
+    }
+
+    pub fn me_tag(&self) -> String {
+        if self.me_display.is_empty() {
+            "Me".to_string()
+        } else {
+            format!("{} (Me)", self.me_display)
+        }
+    }
+
+    fn remote_tag(&self, seg_who: &str) -> String {
+        let trimmed = seg_who.trim();
+        // Scrub any leaked user alias on a remote segment back to "Other speaker".
+        if trimmed.is_empty() || trimmed == "Them" || self.is_me_alias(trimmed) {
+            if self.others.len() == 1 {
+                let short = crate::smart::display_name(&self.others[0]);
+                if !short.is_empty() {
+                    return format!("{short} (Other speaker)");
+                }
+            }
+            return "Other speaker".to_string();
+        }
+        format!("{trimmed} (Other speaker)")
+    }
+}
+
+/// Analyze a transcript + metadata BEFORE calling the LLM so every speaker role is unmistakable
+/// and the user's own name can NEVER leak onto the client/other speaker.
+pub fn analyze_participants(segs: &[Segment], user_name: &str, others: &[String]) -> ParticipantRoster {
+    let mut my_aliases: Vec<String> = Vec::new();
+    let mut push_alias = |s: &str| {
+        let clean = s.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if !my_aliases.iter().any(|a| a.eq_ignore_ascii_case(clean)) {
+            my_aliases.push(clean.to_string());
+        }
+        let first = crate::smart::display_name(clean);
+        if !first.is_empty() && !my_aliases.iter().any(|a| a.eq_ignore_ascii_case(&first)) {
+            my_aliases.push(first);
+        }
+    };
+    push_alias(user_name);
+    for seg in segs {
+        if let Some(mine) = crate::smart::discover_my_name(&seg.who, &seg.text) {
+            push_alias(&mine);
+        }
+    }
+    let me_display = if !user_name.trim().is_empty() {
+        user_name.trim().to_string()
+    } else {
+        my_aliases.first().cloned().unwrap_or_default()
+    };
+
+    let mut clean_others: Vec<String> = Vec::new();
+    let is_alias = |cand: &str, aliases: &[String]| {
+        let low = cand.trim().to_lowercase();
+        let cand_first = crate::smart::display_name(cand).to_lowercase();
+        aliases.iter().any(|a| {
+            let al = a.to_lowercase();
+            al == low || (!cand_first.is_empty() && al == cand_first)
+        })
+    };
+    for p in others {
+        let trimmed = p.trim();
+        if !trimmed.is_empty()
+            && !is_alias(trimmed, &my_aliases)
+            && !clean_others.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+        {
+            clean_others.push(trimmed.to_string());
+        }
+    }
+    // Also recover any verified spoken remote name if `others` was empty (e.g. Rewrite on older call).
+    if clean_others.is_empty() {
+        for seg in segs {
+            if let Some(sn) = crate::smart::discover_spoken_name_excluding(&seg.who, &seg.text, &my_aliases) {
+                if !is_alias(&sn.name, &my_aliases) && !clean_others.iter().any(|e| e.eq_ignore_ascii_case(&sn.name)) {
+                    clean_others.push(sn.name);
+                }
+            }
+        }
+    }
+    ParticipantRoster { me_display, my_aliases, others: clean_others }
+}
+
+/// Prepend an explicit participant roster + calendar title right above the transcript so even
+/// small local models (2B–4B) never confuse the user with the client or invent bogus names.
+pub fn with_participants(transcript: &str, subject: &str, roster: &ParticipantRoster) -> String {
     let mut header = String::new();
     let subject = subject.trim();
     if !subject.is_empty() {
         header.push_str(&format!("Calendar title: {subject}\n"));
     }
-    let people = crate::smart::people_header(others);
-    if !people.is_empty() {
-        header.push_str(&people);
-    } else if !header.is_empty() {
-        header.push('\n');
+    header.push_str("Participants (from separate microphone vs. call-audio tracks — trust these speaker labels strictly):\n");
+    if roster.me_display.is_empty() {
+        header.push_str("- Me (microphone track): the person running Seda.\n");
+    } else {
+        header.push_str(&format!(
+            "- {} (Me — microphone track): the person running Seda. NEVER assign this name to the client or other speaker.\n",
+            roster.me_display
+        ));
     }
-    if header.is_empty() { transcript.to_string() } else { format!("{header}{transcript}") }
+    match roster.others.as_slice() {
+        [] => header.push_str(
+            "- Other speaker (call-audio track): real name NOT confirmed. Do NOT guess a name from garbled words or slang; refer to them by role (e.g. client/caller) and omit any person's name from the title unless unmistakably stated.\n\n",
+        ),
+        [one] => header.push_str(&format!(
+            "- {one} (Other speaker — call-audio track): the person on the other end of the call.\n\n"
+        )),
+        many => header.push_str(&format!(
+            "- Other speakers (call-audio track): {}. Attribute a specific name only when the transcript makes it clear who spoke.\n\n",
+            many.join(", ")
+        )),
+    }
+    format!("{header}{transcript}")
+}
+
+/// Coalesced transcript with explicit role-locked speaker tags (`Moe (Me):` / `Nikos (Other speaker):`
+/// / `Other speaker:`) so the LLM never misattributes client issues or actions to the user.
+pub fn transcript_for_llm_named(segs: &[Segment], roster: &ParticipantRoster) -> String {
+    let mut turns: Vec<(String, f32, f32, String)> = Vec::new();
+    for s in segs {
+        let text = s.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let label = if s.who == "You" { roster.me_tag() } else { roster.remote_tag(&s.who) };
+        let end = s.end.max(s.start);
+        let merge = turns.last().is_some_and(|(who, _, prev_end, body)| {
+            who == &label && (s.start - *prev_end) <= 5.0 && body.chars().count() + text.chars().count() + 1 <= 400
+        });
+        if merge {
+            let last = turns.last_mut().unwrap();
+            last.2 = last.2.max(end);
+            last.3.push(' ');
+            last.3.push_str(text);
+        } else {
+            turns.push((label, s.start, end, text.to_string()));
+        }
+    }
+    turns
+        .into_iter()
+        .map(|(who, start, _, text)| format!("[{:02}:{:02}] {}: {}", start as u32 / 60, start as u32 % 60, who, text))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The finished notes: short-to-medium meetings in one pass; long ones from the part notes written
@@ -1016,7 +1202,8 @@ pub fn write_notes(
         None => (Vec::new(), 0.0),
     };
     let user = core.settings.read().user_name.clone();
-    let vocab = merge_vocab(&core.vocab(), others);
+    let roster = analyze_participants(segs, &user, others);
+    let vocab = merge_vocab(&core.vocab(), &roster.others);
     let language = main_language(segs);
     let end = segs
         .iter()
@@ -1028,14 +1215,14 @@ pub fn write_notes(
         .fold(0.0f32, f32::max)
         .min(86_400.0);
     let minutes = (end / 60.0).round() as u32;
-    let full = with_context(&transcript_for_llm(segs), subject, others);
+    let full = with_participants(&transcript_for_llm_named(segs, &roster), subject, &roster);
     // One note from the whole call, including a resume. Saved part notes are only for a long call
     // that does not fit in one pass. A short resume must not keep the thin notes from the first half.
     let single = if is_dense_script_str(&full) { SINGLE_PASS_CHARS_DENSE } else { SINGLE_PASS_CHARS };
     if full.chars().count() <= single {
         let mut guard = core.llm.lock();
         let llm = guard.as_mut().ok_or_else(|| anyhow::anyhow!("the writing AI isn't running"))?;
-        return Ok((llm.meeting_single(&full, language, my_notes, &user, &vocab, minutes, template)?, Vec::new(), 0.0));
+        return Ok((llm.meeting_single(&full, language, my_notes, &roster.me_display, &vocab, minutes, template)?, Vec::new(), 0.0));
     }
     // Acquire `core.llm` per individual HTTP step so dictations, Fix, Ask, and settings toggles are
     // not starved for 10-30 minutes across a long multi-part meeting. Use a bounded integer window
@@ -1050,17 +1237,17 @@ pub fn write_notes(
         let chunk = window(segs, a, a + WINDOW_SECS);
         if !chunk.is_empty() {
             log::log(format!("meeting notes: part {}", parts.len() + 1));
-            let body = with_context(&transcript_for_llm(&chunk), subject, others);
+            let body = with_participants(&transcript_for_llm_named(&chunk, &roster), subject, &roster);
             let mut guard = core.llm.lock();
             let llm = guard.as_mut().ok_or_else(|| anyhow::anyhow!("the writing AI isn't running"))?;
-            parts.push(llm.meeting_part(&body, language, &user, &vocab)?);
+            parts.push(llm.meeting_part(&body, language, &roster.me_display, &vocab)?);
         }
     }
     log::log(format!("meeting notes: merging {} parts", parts.len()));
     let notes = {
         let mut guard = core.llm.lock();
         let llm = guard.as_mut().ok_or_else(|| anyhow::anyhow!("the writing AI isn't running"))?;
-        llm.meeting_merge(&parts, language, my_notes, &user, &vocab, minutes, template)?
+        llm.meeting_merge(&parts, language, my_notes, &roster.me_display, &vocab, minutes, template)?
     };
     // Covered up to where the talk actually ended, so a resumed meeting's new words start a new stretch.
     Ok((notes, parts, end))
@@ -1139,16 +1326,15 @@ fn merge_vocab(base: &[String], people: &[String]) -> Vec<String> {
     out
 }
 
-/// Build a concise rolling topic + recent-speech hint for Whisper's `initial_prompt` during a call.
-fn recent_context_hint(subject: &str, segs: &[Segment]) -> String {
+/// Build a concise rolling topic + recent high-confidence speech hint for Whisper's `initial_prompt`.
+fn recent_context_hint(subject: &str, clean_hints: &[String]) -> String {
     let mut parts = Vec::new();
     let subj = subject.trim();
     if !subj.is_empty() {
         parts.push(subj.to_string());
     }
-    let tail: Vec<&str> = segs.iter().rev().take(3).collect::<Vec<_>>().into_iter().rev().map(|s| s.text.trim()).filter(|t| !t.is_empty()).collect();
-    if !tail.is_empty() {
-        parts.push(tail.join(" "));
+    if !clean_hints.is_empty() {
+        parts.push(clean_hints.join(" "));
     }
     parts.join(". ")
 }
@@ -1665,5 +1851,25 @@ mod tests {
         let mut s7 = Segment { who: "Them".into(), start: 50.0, end: 52.0, text: "Sounds good to me.".into() };
         assert!(st.apply_segment(&mut s7, &mut history, &mut appt, "Moe", false).is_none());
         assert_eq!(s7.who, "Them");
+    }
+
+    #[test]
+    fn participant_roster_never_labels_client_as_user_and_scrubs_leaked_aliases() {
+        // Real bug scenario: user_name is blank or formal, user says "Hello, Moe speaking",
+        // client says garbled "I'm a kid, man", and old saved metadata accidentally put "Moe" in others.
+        let segs = vec![
+            Segment { who: "You".into(), start: 1.0, end: 3.0, text: "Hello, Moe speaking from support.".into() },
+            Segment { who: "Moe".into(), start: 4.0, end: 6.0, text: "I'm a kid, man. My login keeps signing me out.".into() },
+            Segment { who: "You".into(), start: 7.0, end: 9.0, text: "Let me remote in and fix that.".into() },
+        ];
+        let roster = analyze_participants(&segs, "Moe Mobasheri", &["Moe".into()]);
+        assert_eq!(roster.me_display, "Moe Mobasheri");
+        assert!(roster.others.is_empty(), "user alias must never stay in others: {:?}", roster.others);
+        let formatted = transcript_for_llm_named(&segs, &roster);
+        assert!(formatted.contains("[00:01] Moe Mobasheri (Me): Hello, Moe speaking"), "{formatted}");
+        assert!(formatted.contains("[00:04] Other speaker: I'm a kid, man."), "{formatted}");
+        let header = with_participants(&formatted, "", &roster);
+        assert!(header.contains("NEVER assign this name to the client or other speaker"));
+        assert!(header.contains("real name NOT confirmed"));
     }
 }

@@ -171,6 +171,7 @@ export const api = {
   meetingSplit: (id: number) => invoke<number[]>("meeting_split", { id }),
   meetingSetMyNotes: (text: string) => invoke<void>("meeting_set_my_notes", { text }),
   meetingRenameSpeaker: (name: string, from?: string) => invoke<string>("meeting_rename_speaker", { name, from: from ?? null }),
+  meetingSetPeople: (id: number, people: string) => invoke<string>("meeting_set_people", { id, people }),
   meetingUpdateMyNotes: (id: number, text: string) => invoke<void>("meeting_update_my_notes", { id, text }),
   meetingSaveNotes: (id: number, title: string, notes: string) => invoke<void>("meeting_save_notes", { id, title, notes }),
   meetingAsk: (id: number, question: string) => invoke<ChatTurn[]>("meeting_ask", { id, question }),

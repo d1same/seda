@@ -189,7 +189,10 @@ impl Core {
                 out.push(trimmed.to_string());
             }
         };
-        push(self.settings.read().user_name.clone());
+        let user_name = self.settings.read().user_name.clone();
+        let first_name = smart::display_name(&user_name);
+        push(first_name);
+        push(user_name);
         for t in self.store.vocab() {
             push(t);
         }
@@ -2044,13 +2047,20 @@ fn stop_meeting(core: &Arc<Core>) -> Option<i64> {
         c.dismissed = detect::active(&enabled).iter().map(|a| a.id).collect();
     }
     let (secs, id) = (m.offset as f64 + m.started.elapsed().as_secs_f64(), m.id);
-    let appt = m.appointment.lock().clone();
     let notepad = m.my_notes.clone();
     let _ = core.app.emit("meeting-state", false);
-    let (mut segs, live) = m.stop();
+    let (mut segs, live, appt) = m.stop();
     let mine = notepad.lock().clone();
+    let user_name = core.settings.read().user_name.clone();
+    let roster = meeting::analyze_participants(&segs, &user_name, &appt.people);
     for seg in &mut segs {
-        seg.who = smart::label_who(&seg.who, &appt.people);
+        if seg.who != "You" {
+            let leaked_self = roster.my_aliases.iter().any(|a| a.eq_ignore_ascii_case(seg.who.trim()));
+            if leaked_self {
+                seg.who = "Them".into();
+            }
+            seg.who = smart::label_who(&seg.who, &roster.others);
+        }
     }
     let transcript = serde_json::to_string(&segs).unwrap_or_default();
     // The row has existed since the start (checkpointed while recording). A resumed meeting grows;
@@ -2058,10 +2068,10 @@ fn stop_meeting(core: &Arc<Core>) -> Option<i64> {
     core.store.update_meeting_recording(id, secs, &transcript, &mine);
     core.store.set_meeting_notes(id, "", "");
     core.store.set_meeting_live(id, false);
-    if !appt.subject.is_empty() || !appt.people.is_empty() {
+    if !appt.subject.is_empty() || !roster.others.is_empty() {
         // The title stays empty until the notes are written, so the page still shows that it is working.
         // The calendar subject is stored separately and the list uses it as the name in the meantime.
-        core.store.set_meeting_meta(id, &appt.people.join(" | "), &appt.subject);
+        core.store.set_meeting_meta(id, &roster.others.join(" | "), &appt.subject);
     }
     log::log(format!("meeting saved: {:.0} min, {} lines", secs / 60.0, segs.len()));
     let _ = core.app.emit("meetings-changed", ());
@@ -2432,10 +2442,16 @@ fn write_meeting_notes_gen(core: &Arc<Core>, id: i64, live: Option<meeting::Live
         return true;
     }
     let t = Instant::now();
-    let others: Vec<String> = m.people.split(" | ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let raw_others: Vec<String> = m.people.split(" | ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let user_name = core.settings.read().user_name.clone();
+    let roster = meeting::analyze_participants(&segs, &user_name, &raw_others);
+    // Clean any accidentally leaked user name out of saved meeting metadata (fixes Rewrite on older calls too).
+    if roster.others != raw_others {
+        core.store.set_meeting_meta(id, &roster.others.join(" | "), &m.cal);
+    }
     // A recovered or rewritten meeting keeps the template chosen for it (a removed one reads as Auto).
     let template = templates::resolve(&core.settings.read().templates, &m.template);
-    let notes = meeting::write_notes(core, &segs, live, &m.my_notes, &m.cal, &others, &template);
+    let notes = meeting::write_notes(core, &segs, live, &m.my_notes, &m.cal, &roster.others, &template);
     if !is_current_note_gen(core, id, epoch) || core.meeting.lock().as_ref().is_some_and(|r| r.id == id) {
         log::log(format!("meeting {id}: discarding superseded note generation"));
         return false;
@@ -2528,6 +2544,52 @@ fn meeting_rename_speaker(core: CoreState, window: tauri::WebviewWindow, name: S
         return Err("No meeting is running.".into());
     };
     m.rename_speaker(&core, &name, from.as_deref())
+}
+
+/// Update the client/attendee name(s) on a saved meeting and sync single-speaker transcript labels.
+#[tauri::command]
+fn meeting_set_people(core: CoreState, window: tauri::WebviewWindow, id: i64, people: String) -> Result<String, String> {
+    only(&window, "main")?;
+    let Some(m) = core.store.meeting(id) else {
+        return Err("Meeting not found.".into());
+    };
+    let clean_list: Vec<String> = people
+        .split([',', '|'])
+        .map(|part| {
+            part.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(60)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .collect();
+    let meta_people = clean_list.join(" | ");
+    core.store.set_meeting_meta(id, &meta_people, &m.cal);
+    // If a single client/person is specified, update remote transcript labels cleanly too.
+    if clean_list.len() == 1 {
+        let short = smart::display_name(&clean_list[0]);
+        if !short.is_empty() {
+            if let Ok(mut segs) = serde_json::from_str::<Vec<meeting::Segment>>(&m.transcript) {
+                for s in &mut segs {
+                    if s.who != "You" {
+                        s.who = short.clone();
+                    }
+                }
+                if let Ok(json) = serde_json::to_string(&segs) {
+                    core.store.update_meeting_recording(id, m.secs, &json, &m.my_notes);
+                }
+            }
+        }
+    }
+    let _ = core.app.emit("meetings-changed", ());
+    core.inner().schedule_sync();
+    Ok(meta_people)
 }
 
 /// "My notes" edited after the meeting (then "Rebuild notes" rewrites the notes around them).
@@ -3993,7 +4055,7 @@ fn tauri_main() {
             open_data_folder, test_file, fix_rewrite, fix_accept, fix_cancel, setup_info, setup_download, setup_cancel,
             mic_test_start, mic_test_stop, list_mics, open_mic_privacy, test_pill, finish_onboarding, diagnostics, open_log,
             meeting_start, meeting_stop, meeting_status, meetings_list, meeting_get, meeting_delete, meeting_renotes, meeting_split,
-            meeting_set_my_notes, meeting_rename_speaker, meeting_update_my_notes, meeting_save_notes, meeting_ask, meeting_clear_chat,
+            meeting_set_my_notes, meeting_rename_speaker, meeting_set_people, meeting_update_my_notes, meeting_save_notes, meeting_ask, meeting_clear_chat,
             meetings_search, meeting_templates, meeting_set_template, meeting_rebuild, meetings_ask, meetings_ask_log,
             meetings_ask_clear, meeting_copy, meeting_export, meetings_export_all, exports_info, open_exports_folder,
             call_start, call_dismiss, call_hide, call_open, call_apps, get_call_state, local_hotkey, dot_click, dot_nudge, dot_save,

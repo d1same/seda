@@ -303,15 +303,17 @@ const NOTE_RULES: &str = "Rules:
 - If the call is strictly a single focused IT troubleshooting incident where one thing broke and people stepped through fixes, you may use ## Problem, ## What we tried, and ## Solution (with what fixed it, or \"Still broken:\" and what remains). When a call covers multiple separate issues or topics, use specific topic headings instead.
 - ## Decisions: ONLY concrete agreements, approvals, or choices explicitly settled on the call. If none were made, OMIT the ## Decisions heading completely—never write \"No decisions were made\" or \"None\".
 - ## Next steps: ONLY work or ongoing habits still open when the call ends. Format every item as a checkbox with a bold imperative verb and the owner (and timing/deadline if mentioned) in parentheses:
-  - [ ] **Send the revised quote** (Sam — by Wednesday)
-  Include every open commitment, follow-up, or agreed recurring action (\"I'll follow up with Alex\", \"sign out and back in every other day\", \"prep for Monday's meeting\"). Never list something already finished on the call, and never list call chatter (\"hold on\", \"share your screen\", \"can you hear me\", \"let me check\").
+  - [ ] **<imperative task>** (<owner> — <timing if mentioned>)
+  Include every open commitment, follow-up, or agreed recurring action (\"I'll follow up with …\", \"sign out and back in every other day\", \"prep for Monday's meeting\"). Attribute ownership strictly: if the client/other speaker asks \"Can you check X?\" and (Me) agrees, the owner is (Me)—NOT the client. Never list something already finished on the call, and never list call chatter (\"hold on\", \"share your screen\", \"can you hear me\", \"let me check\").
 - ## Open questions: ONLY genuine questions still unanswered at the end of the call (not general observations like \"root cause remains unclear\", and omit anything answered later or already in Next steps). If none remain, OMIT the heading completely.
-- Real names: \"You\" in the transcript is the speaker running Seda and \"Them\" is the other speaker(s). Whenever a speaker's actual first name is spoken in the call, use their real name everywhere (including title and Next steps)—never write \"Them\", \"the user\", or \"the other party\" when a name was spoken.
-- Never invent facts, names, dates, or numbers that were not said. Speakers on calls often have diverse accents or compressed phone/VoIP audio, so speech recognition occasionally produces phonetic mishearings: silently resolve clearly intended technical terms, names, and phrases using the calendar title, attendee list, and surrounding conversation, or leave a genuinely unintelligible word out—never keep a garbled word with a guess in parentheses.
+- Strict speaker & name accuracy:
+  - Lines tagged \"(Me)\" come from the user's microphone track; lines tagged \"(Other speaker)\" or \"Other speaker\" come from the call-audio track (the client, caller, or colleague on the other end). NEVER swap them, NEVER assign the user's name to the client/other speaker, and NEVER attribute a problem reported by the client as the user's own problem.
+  - Only write a person's name if it is explicitly listed in the Participants header, typed in My own notes, or unmistakably spoken as a real proper name. NEVER turn slang, common nouns, or garbled speech recognition into a person's name (for example, \"I'm a kid, man\" is NOT a person named Kid; \"This is Mon\" when the user is Moe is Moe). If the other person's real name is not clearly confirmed, omit any person's name from the # title and refer to them cleanly by role (e.g., \"the client\", \"the caller\") only where needed.
+- Never invent facts, names, dates, or numbers that were not said. Speakers on calls often have diverse accents or compressed phone/VoIP audio, so speech recognition occasionally produces phonetic mishearings or clipped 1-2 word noise fragments: silently ignore garbled fragments and resolve clearly intended technical terms, company names, and phrases using the Participants header, My own notes, calendar title, and surrounding conversation—never keep a garbled word with a guess in parentheses.
 - Preserve spoken languages: each bullet stays in the language it was spoken. Never translate one spoken language into another (keep English in English, Spanish in Spanish, Persian in Persian, Arabic in Arabic, etc.). English words that arrived phonetically in another script (یس، فرسی، دیپلوی) are English—write them in English letters.
 
-Example of the target depth, structure, and tone:
-# Q4 Renewal & Staging Rollout with Jordan
+Example of the target depth, structure, and tone (FORMAT EXAMPLE ONLY — never copy names, numbers, or facts from this example):
+# Q4 Renewal & Staging Rollout with Client
 ## Renewal Pricing & Contract Terms
 - Renewing for 12 months at 45 seats (up from 30), starting December 1
   - Annual total increases from $18,000 to $25,500 with a 15% volume discount
@@ -325,9 +327,9 @@ Example of the target depth, structure, and tone:
 - Approved the 15% volume discount on the 45-seat annual renewal
 - Confirmed November 21 as the new launch date
 ## Next steps
-- [ ] **Send the revised $25,500 renewal quote with net-45 terms** (Sam — by Wednesday)
-- [ ] **Complete and return the security questionnaire** (Jordan — by Friday)
-- [ ] **Investigate staging database timeouts with the infra team** (Alex)
+- [ ] **Send the revised $25,500 renewal quote with net-45 terms** (Me — by Wednesday)
+- [ ] **Complete and return the security questionnaire** (Client — by Friday)
+- [ ] **Investigate staging database timeouts with the infra team** (Infra team)
 ## Open questions
 - Whether the EU subsidiary will bill under the same contract or separately";
 
@@ -424,14 +426,14 @@ const TEMPLATE_RULES: &str = "Rules:
 - Keep bullets clean and flat: top-level \"- \" bullets for main points, and 2-space indented \"  - \" sub-bullets only for tight supporting details (never 3 levels deep).
 - Next steps are ONLY open commitments or agreed follow-ups still not done when the call ends, formatted as checkboxes:
   - [ ] **<imperative task>** (<owner, plus timing/due date if mentioned>)
-  Include every open commitment (\"I'll send the photo\", \"Sam, can you…\"). Never list something already finished, and never list chatter (\"wait a moment\", \"share your screen\", \"can you hear me\", \"let me check\").
+  Attribute ownership strictly: if the client/other speaker requests something and (Me) agrees, the owner is (Me)—NOT the client. Include every open commitment; never list something already finished, and never list chatter (\"wait a moment\", \"share your screen\", \"can you hear me\", \"let me check\").
 - Omit any section that has nothing concrete—never write \"None\" or \"No decisions were made\". Leave out an open question that was answered later or is already a next step.
-- Use speakers' real first names whenever spoken in the transcript instead of \"Them\", \"the user\", or \"the other party\".
-- Never invent anything that was not said. Speakers on calls may have diverse accents or compressed VoIP audio: silently resolve phonetic speech-recognition mishearings using the calendar title, attendees, and surrounding context, or leave a genuinely unintelligible word out. Never keep the bad word with a guess in parentheses.
+- Strict speaker & name accuracy: lines tagged \"(Me)\" are the user's microphone track; lines tagged \"(Other speaker)\" or \"Other speaker\" are the call-audio track (client/caller/colleague). NEVER assign the user's name to the client/other speaker, and NEVER turn slang, common nouns, or garbled ASR words (like \"a kid\") into a person's name. If the other person's real name is not confirmed in Participants, My own notes, or an unmistakable introduction, omit any person's name from the # title and refer to them by role (e.g. client/caller) only where needed.
+- Never invent anything that was not said. Speakers on calls may have diverse accents or compressed VoIP audio: silently ignore clipped gibberish and resolve phonetic mishearings using the Participants header, My own notes, calendar title, and surrounding context. Never keep a garbled word with a guess in parentheses.
 - Preserve spoken languages: each bullet stays in the language it was spoken. Never translate one spoken language into another. English written phonetically in another script (یس، فرسی) is English—write it in English letters.
 - Section headings stay exactly as given, in the language they are given in, even when the bullets under them are in another language.
 
-Example (for sections Updates, Blockers, Next steps):
+Example (FORMAT EXAMPLE ONLY — never copy names or facts from this example):
 # Q3 Report Finalised & Launch Moves to Nov 21
 ## Updates
 - Q3 financial report is complete and sent to finance ($1.42M revenue, 6% above forecast)
@@ -439,7 +441,7 @@ Example (for sections Updates, Blockers, Next steps):
 ## Blockers
 - Staging server is still offline, blocking QA sign-off on the new login flow
 ## Next steps
-- [ ] **Request a replacement staging server from IT** (Sam — by Monday)";
+- [ ] **Request a replacement staging server from IT** (Me — by Monday)";
 
 /// The standard section lines a template gets when it has no section of that kind.
 const STANDARD_LINES: [(Kind, &str, &str); 3] = [
@@ -591,13 +593,16 @@ fn keywords_prompt(language: &str) -> String {
     format!("You help search a user's meeting notes. From the question, list up to 8 search keywords: the important nouns, names and technical terms. Give each keyword in English{extra}. Output one line only: the keywords separated by commas. No verbs, no explanations, no numbering.")
 }
 
-/// Tells the AI who "You" is, so "Alex, can you send…" becomes Alex's task.
+/// Tells the AI who the microphone track "(Me)" is, so commitments are attributed accurately and
+/// the user's name is never assigned to the client/other speaker.
 fn who_is_you(user: &str) -> String {
     let n = sanitize_prompt_term(user);
     if n.is_empty() {
-        return String::new();
+        return "\n\nLines tagged \"Me\" are the person running Seda (microphone track); lines tagged \"Other speaker\" are the other person(s) on the call (call-audio track). Never swap who reported an issue vs. who committed to an action.".into();
     }
-    format!("\n\nThe user (\"You\" in the transcript) is called {n}. When someone addresses {n} (for example \"{n}, can you…\"), that is a task for {n}. Write it as **…** ({n}). Refer to the user as {n}, never as \"You\" or \"the user\".")
+    format!(
+        "\n\nThe user running Seda is {n} (lines tagged \"{n} (Me)\" in the transcript). Refer to {n} by name ({n}), never as \"You\" or \"the user\". NEVER assign {n}'s name to the client or other speaker on the call-audio track (\"Other speaker\"). When someone asks {n} to do something and {n} agrees, write the Next step owner as ({n})."
+    )
 }
 
 /// A free port on this PC, picked by Windows.
@@ -1258,9 +1263,9 @@ const MERGE_BUDGET: usize = 11_000;
 /// survive verbatim.
 /// On the template path the template's sections are the skeleton; the user's lines are still kept
 /// verbatim, each under the section where it fits.
-const MY_NOTES_RULE_T: &str = "\n\nThe user typed their own notes during the meeting (given first, under 'My own notes'). Copy each of their lines into your notes exactly as written (fix typos only), as a bullet under the section where it fits best, before the bullets you add. Their headings are not sections here: only the sections listed above are. A line of theirs that fits no section goes under '## Other notes'. Never drop or reword one of their lines.";
+const MY_NOTES_RULE_T: &str = "\n\nThe user typed their own notes during the meeting (given first, under 'My own notes'). Treat any client names, person names, company names, ticket IDs, or facts in their notes as ground truth that overrides speech-recognition mishearings. Copy each of their lines into your notes exactly as written (fix typos only), as a bullet under the section where it fits best, before the bullets you add. Their headings are not sections here: only the sections listed above are. A line of theirs that fits no section goes under '## Other notes'. Never drop or reword one of their lines.";
 
-const MY_NOTES_RULE: &str = "\n\nThe user typed their own notes during the meeting (given first, under 'My own notes'). They are the skeleton of your notes: keep their headings ('#' or '##' lines) as ## sections, in their order. Copy each of their bullet lines exactly as written (fix typos only). Under each of their headings add the details from the meeting as more bullets. Topics they did not write about go after their sections. Never drop or reword one of their lines.";
+const MY_NOTES_RULE: &str = "\n\nThe user typed their own notes during the meeting (given first, under 'My own notes'). Treat any client names, person names, company names, ticket IDs, or facts in their notes as ground truth that overrides speech-recognition mishearings. Their notes are the skeleton of your notes: keep their headings ('#' or '##' lines) as ## sections, in their order. Copy each of their bullet lines exactly as written (fix typos only). Under each of their headings add the details from the meeting as more bullets. Topics they did not write about go after their sections. Never drop or reword one of their lines.";
 
 fn heading_is(line: &str, names: &[&str]) -> bool {
     line.strip_prefix("## ").is_some_and(|h| names.iter().any(|n| h.trim().trim_end_matches(':').eq_ignore_ascii_case(n)))

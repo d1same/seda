@@ -164,6 +164,19 @@ export function mockInvoke(cmd: string, args: any): any {
       emitLocal("meeting-named", { title: "", people: clean, who: short, replace_from: from, template: "" });
       return short;
     }
+    case "meeting_set_people": {
+      const m = meetings.find((x) => x.id === args?.id);
+      if (!m) return Promise.reject("Meeting not found.");
+      const list = String(args?.people || "").split(/[,|]/).map((s: string) => s.trim()).filter(Boolean);
+      m.people = list.join(" | ");
+      if (list.length === 1) {
+        const short = list[0].split(/\s+/)[0] || list[0];
+        const segs = segsOf(m).map((s) => (s.who !== "You" ? { ...s, who: short } : s));
+        m.transcript = JSON.stringify(segs);
+      }
+      emitLocal("meetings-changed", null);
+      return m.people;
+    }
     // Like the core, every turn carries `sources` (empty for a single meeting); the answer here also edited the notes.
     case "meeting_ask": return later(700, () => [...JSON.parse(meetings[0].chat), { role: "you", text: args.question }, { role: "ai", text: "Mock answer: Sam sends the proposal by Friday.", edited: true }]
       .map((t: ChatTurn) => ({ ...t, sources: t.sources ?? [] })));

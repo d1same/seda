@@ -46,19 +46,33 @@ try {
       if ($descFallback -and $item.End -lt $from) { break }
       if ($item.End -lt $from) { continue }
       if ($item.Start -le $now -and $item.End -ge $now -and -not $item.AllDayEvent) {
-        # Reject canceled meetings (MeetingStatus 5/7) and unaccepted/tentative/declined external invites
-        # (ResponseStatus 2=Tentative, 4=Declined, 5=NotResponded). Accept only self-organized (1),
-        # explicitly accepted (3), or personal non-meeting appointments (MeetingStatus 0).
+        # Reject canceled meetings (MeetingStatus 5/7), unaccepted/tentative/declined invites
+        # (ResponseStatus 2/4/5), and solo personal blocks (no recipients) so Focus Time never
+        # attaches to a real call.
         $ms = 0
         $rs = 0
         try { $ms = [int]$item.MeetingStatus } catch {}
         try { $rs = [int]$item.ResponseStatus } catch {}
         if ($ms -eq 5 -or $ms -eq 7) { continue }
         if ($ms -ne 0 -and $rs -ne 1 -and $rs -ne 3) { continue }
+        $rcpts = @($item.Recipients)
+        if ($ms -eq 0 -and $rcpts.Count -eq 0) { continue }
+        $meName = ""
+        $meAddr = ""
+        try {
+          if ($ns.CurrentUser) {
+            if ($ns.CurrentUser.Name) { $meName = [string]$ns.CurrentUser.Name }
+            if ($ns.CurrentUser.Address) { $meAddr = [string]$ns.CurrentUser.Address }
+            try {
+              $ex = $ns.CurrentUser.AddressEntry.GetExchangeUser()
+              if ($ex -and $ex.PrimarySmtpAddress) { $meAddr = [string]$ex.PrimarySmtpAddress }
+            } catch {}
+          }
+        } catch {}
         $names = @()
         if ($item.Organizer) { $names += [string]$item.Organizer }
-        foreach ($r in @($item.Recipients)) { if ($r.Name) { $names += [string]$r.Name } }
-        [pscustomobject]@{ subject = [string]$item.Subject; people = $names } | ConvertTo-Json -Compress
+        foreach ($r in $rcpts) { if ($r.Name) { $names += [string]$r.Name } }
+        [pscustomobject]@{ subject = [string]$item.Subject; people = $names; me_name = $meName; me_email = $meAddr } | ConvertTo-Json -Compress
         exit 0
       }
     } catch {}
@@ -101,7 +115,15 @@ pub fn current(user_name: &str, email: &str) -> Option<Appointment> {
                     return None;
                 }
                 let parsed = smart::parse_appointment(&out)?;
-                let people = smart::other_people(&parsed.people, user_name, email);
+                // Also exclude the signed-in Outlook user (MAPI CurrentUser) so empty/nickname
+                // settings.user_name can NEVER leave the user themselves inside `people`!
+                let val: Option<serde_json::Value> = serde_json::from_str(out.trim().trim_start_matches('\u{feff}')).ok();
+                let ol_me_name = val.as_ref().and_then(|v| v.get("me_name")).and_then(|v| v.as_str()).unwrap_or("");
+                let ol_me_email = val.as_ref().and_then(|v| v.get("me_email")).and_then(|v| v.as_str()).unwrap_or("");
+                let mut people = smart::other_people(&parsed.people, user_name, email);
+                if !ol_me_name.is_empty() || !ol_me_email.is_empty() {
+                    people = smart::other_people(&people, ol_me_name, ol_me_email);
+                }
                 if parsed.subject.is_empty() && people.is_empty() {
                     return None;
                 }

@@ -118,10 +118,11 @@ impl Asr {
         self.pause_cut_tuned(audio, 2.5, 0.7, 0.35, 1.5, 500)
     }
 
-    /// Low-latency pause cut for live meetings: cuts as soon as a 0.45 s pause follows >= 1.2 s
-    /// of speech so live chat bubbles appear within ~1–2 s instead of waiting 3–25 s.
+    /// Balanced low-latency pause cut for live meetings: cuts once a 0.60 s pause follows >= 2.0 s
+    /// of speech so live bubbles still appear within ~2–3 s without slicing VoIP/phone sentences
+    /// into tiny 1-second fragments that cause Whisper hallucinations.
     pub fn pause_cut_meeting(&self, audio: &[f32]) -> Option<usize> {
-        self.pause_cut_tuned(audio, 1.2, 0.45, 0.22, 0.9, 320)
+        self.pause_cut_tuned(audio, 2.0, 0.60, 0.30, 1.5, 420)
     }
 
     fn pause_cut_tuned(
