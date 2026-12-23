@@ -293,23 +293,24 @@ pub fn rewrite_prompt(mode: &str) -> String {
 
 /// Shared rules for Auto meeting and phone-call notes.
 const NOTE_RULES: &str = "Rules:
-- Read the ENTIRE transcript from start to finish, especially the final minutes. Outcomes, resolutions, final numbers, and agreements often happen at the very end—never stop at the opening context.
+- Read the ENTIRE transcript from start to finish—beginning, middle, AND the final wrap-up minutes. Outcomes, resolutions, final numbers, refunds, side issues, and next-meeting scheduling often happen in the middle or very end—never drop them.
 - Write crisp, active, scannable, outcome-first bullets—not bureaucratic reports. Write \"Moved stuck messages from Outbox to Drafts and resent; recipient confirmed delivery\" or \"Added work account to phone Mail app via Exchange; resolved sign-in prompt manually\". NEVER write passive or robotic wording like \"the user\", \"the other party\", \"participants\", \"guidance was provided\", \"instructions were given\", \"attempted to\", \"issues were noted\", \"they discussed\", or \"the user said\".
-- Capture real substance: keep every concrete fact, system/app name, number, dollar amount, date, deadline, reference/order/account number, name, trade-off, recommendation, and reason (\"why\"). Never compress a topic into vague filler like \"discussed pricing\" or \"encountered difficulties\".
+- High recall for real substance: capture EVERY distinct topic, side issue, bug, second location, tool/platform/account name, exact number, fee/rate, percentage, staff count, payroll/billing cadence, date, deadline, refund/billing detail, reference number, trade-off, recommendation, and scheduling window (days/times). Never compress a rich discussion into vague filler like \"discussed pricing\" or drop secondary topics that took 2–3 minutes of the call.
 - Close every loop: for every issue, setup step, or question discussed, always state the final outcome or resolution (fixed, verified, resolved manually, or still open)—never stop at \"encountered difficulties\" if it was resolved later in the call.
-- Organise cleanly by distinct topic: give each separate issue, tool, or subject its own specific ## heading (in logical or chronological order). Never lump unrelated issues under one heading, never use generic headings like \"Summary\", \"Discussion\", \"Overview\", \"Session\", \"General\", or \"Business Updates\", and never add filler wrapper bullets like \"Troubleshooting steps taken for…\".
-- Keep bullets clean and flat: use top-level \"- \" bullets for main points, and use 2-space indented sub-bullets (\"  - \") only for tight supporting details (numbers, steps, context, or rationale). Never nest 3 levels deep.
-- Skip small talk, greetings, hold music, filler, and repeated speech-recognition mishears.
+- Organise cleanly by distinct topic: give each separate issue, system, or subject its own specific ## heading (in logical or chronological order). Never lump unrelated issues under one heading, never use generic headings like \"Summary\", \"Discussion\", \"Overview\", \"Session\", \"General\", or \"Business Updates\", and never add filler wrapper bullets like \"Troubleshooting steps taken for…\".
+- Keep bullets clean and flat: use top-level \"- \" bullets for main points, and use 2-space indented sub-bullets (\"  - \") for tight supporting details (exact fees, intervals, security mechanics, or rationale). Never nest 3 levels deep.
+- Skip small talk, greetings, camera/mic/Zoom/Meet/Teams audio checks, hold music, filler, and repeated speech-recognition mishears. NEVER waste a bullet on \"Confirmed familiarity with Zoom/Meet/Teams\".
 - If the call is strictly a single focused IT troubleshooting incident where one thing broke and people stepped through fixes, you may use ## Problem, ## What we tried, and ## Solution (with what fixed it, or \"Still broken:\" and what remains). When a call covers multiple separate issues or topics, use specific topic headings instead.
 - ## Decisions: ONLY concrete agreements, approvals, or choices explicitly settled on the call. If none were made, OMIT the ## Decisions heading completely—never write \"No decisions were made\" or \"None\".
-- ## Next steps: ONLY work or ongoing habits still open when the call ends. Format every item as a checkbox with a bold imperative verb and the owner (and timing/deadline if mentioned) in parentheses:
+- ## Next steps: ONLY concrete work, confirmations, refunds, scheduling, or ongoing habits still open when the call ends. Format every item as a checkbox with a bold imperative verb and the owner (and timing/deadline if mentioned) in parentheses, with an optional 2-space indented sub-bullet for key specifics (what to include, exact date, preferred days/times):
   - [ ] **<imperative task>** (<owner> — <timing if mentioned>)
-  Include every open commitment, follow-up, or agreed recurring action (\"I'll follow up with …\", \"sign out and back in every other day\", \"prep for Monday's meeting\"). Attribute ownership strictly: if the client/other speaker asks \"Can you check X?\" and (Me) agrees, the owner is (Me)—NOT the client. Never list something already finished on the call, and never list call chatter (\"hold on\", \"share your screen\", \"can you hear me\", \"let me check\").
+    - <specific detail, date, or preference if helpful>
+  Include every open commitment, follow-up, refund check, bug fix, or next-meeting scheduling window. Attribute ownership strictly: if the client/other speaker asks \"Can you check X?\" and (Me) agrees, the owner is (Me)—NOT the client. Never list something already finished on the call, never write vague tasks like \"Start developing the system\" when specific deliverables were agreed, and never list call chatter (\"hold on\", \"share your screen\", \"can you hear me\", \"let me check\").
 - ## Open questions: ONLY genuine questions still unanswered at the end of the call (not general observations like \"root cause remains unclear\", and omit anything answered later or already in Next steps). If none remain, OMIT the heading completely.
 - Strict speaker & name accuracy:
   - Lines tagged \"(Me)\" come from the user's microphone track; lines tagged \"(Other speaker)\" or \"Other speaker\" come from the call-audio track (the client, caller, or colleague on the other end). NEVER swap them, NEVER assign the user's name to the client/other speaker, and NEVER attribute a problem reported by the client as the user's own problem.
   - Only write a person's name if it is explicitly listed in the Participants header, typed in My own notes, or unmistakably spoken as a real proper name. NEVER turn slang, common nouns, or garbled speech recognition into a person's name (for example, \"I'm a kid, man\" is NOT a person named Kid; \"This is Mon\" when the user is Moe is Moe). If the other person's real name is not clearly confirmed, omit any person's name from the # title and refer to them cleanly by role (e.g., \"the client\", \"the caller\") only where needed.
-- Never invent facts, names, dates, or numbers that were not said. Speakers on calls often have diverse accents or compressed phone/VoIP audio, so speech recognition occasionally produces phonetic mishearings or clipped 1-2 word noise fragments: silently ignore garbled fragments and resolve clearly intended technical terms, company names, and phrases using the Participants header, My own notes, calendar title, and surrounding conversation—never keep a garbled word with a guess in parentheses.
+- Phonetic & bilingual speech-recognition repair: never invent facts, names, dates, or numbers that were not said—BUT on accented, compressed phone/VoIP, or mixed-language (e.g. Persian/Greek/Spanish + English) calls, speech recognition often writes real English business/medical/tech terms phonetically (such as \"EMRM\"→\"EMR\", \"botaks\"→\"Botox\", \"scalpache\"→\"Sculptra\", \"SQL\"/\"SQR\" in a payment context→\"Square\", \"Do data\"→\"due date\", \"barcode scanner\", \"Office 365\", \"ClickSend\"). Silently reconstruct clearly intended real terms from surrounding context and silently ignore clipped 1–2 word noise fragments—never copy garbled phonetic spellings into the notes and never add a guess in parentheses.
 - Preserve spoken languages: each bullet stays in the language it was spoken. Never translate one spoken language into another (keep English in English, Spanish in Spanish, Persian in Persian, Arabic in Arabic, etc.). English words that arrived phonetically in another script (یس، فرسی، دیپلوی) are English—write them in English letters.
 
 Example of the target depth, structure, and tone (FORMAT EXAMPLE ONLY — never copy names, numbers, or facts from this example):
@@ -345,17 +346,18 @@ One ## section per distinct topic or issue (up to {N} topic sections), each with
 Leave out empty sections completely—never write \"None\" or \"No decisions were made\". Always capture final resolutions, key numbers, decisions, and commitments.
 {RULES}";
 
-const MEETING_PART: &str = "You take thorough, structured notes on one ~10-minute segment of a longer call or meeting (lines start with [mm:ss] and the speaker). Later parts continue the same call. Output Markdown only:
+const MEETING_PART: &str = "You extract a high-recall structured fact sheet for one segment of a longer call or meeting (lines start with [mm:ss] and the speaker). Later parts continue the same call and will be merged at the end, so DO NOT over-compress or drop secondary topics! Output Markdown only:
 ## <specific topic>
-- <concrete fact, number, date, or update>
+- <concrete fact, number, fee, percentage, tool/platform, bug, location, date, or update>
   - <supporting detail, context, or reason>
 ## Decisions
 - <decision made in this part>
 ## Next steps
-- [ ] **<imperative task>** (<owner, plus due date if mentioned>)
+- [ ] **<imperative task>** (<owner, plus timing/due date if mentioned>)
+  - <key specifics if mentioned>
 ## Open questions
 - <question raised in this part>
-If this part is technical troubleshooting, you may also use ## Problem, ## What we tried, and ## Solution. Leave out empty sections. Capture every concrete detail, number, name, decision, step tried, and commitment so nothing is lost when parts are combined.
+If this part is technical troubleshooting, you may also use ## Problem, ## What we tried, and ## Solution. Leave out empty sections. Preserve EVERY concrete detail—numbers, fees, percentages, software names, side-bugs, second locations, refunds, dates, scheduling preferences, and commitments—so nothing is lost during the final merge.
 {RULES}";
 
 const MEETING_MERGE: &str = "You receive the structured notes of consecutive parts of one call or meeting, in chronological order. Synthesise them into ONE cohesive, executive-grade set of notes. Output Markdown only:
@@ -419,17 +421,17 @@ Merge sections about the same subject into ONE section (at most 6 topic sections
 /// NOTE_RULES for the template path: the content rules, without the topic-choosing rule
 /// or Auto examples that would pull the model away from the template's sections.
 const TEMPLATE_RULES: &str = "Rules:
-- Read the ENTIRE transcript from start to finish, especially the final minutes. Outcomes, resolutions, final numbers, and agreements often happen at the very end.
+- Read the ENTIRE transcript from start to finish—beginning, middle, AND final wrap-up minutes. Outcomes, resolutions, final numbers, refunds, side issues, and next-meeting scheduling often happen in the middle or very end.
 - Write crisp, active, outcome-first bullets. NEVER write passive or robotic wording like \"the user\", \"the other party\", \"participants\", \"guidance was provided\", \"instructions were given\", \"attempted to\", \"they discussed\", or \"the user said\".
-- Capture real substance: keep every concrete fact, system/app name, number, dollar amount, date, deadline, reference number, name, trade-off, resolution, and reason (\"why\"). Always state the final outcome of any issue or setup step.
-- Skip greetings, hold music, small talk, and repeated speech-recognition mishears.
-- Keep bullets clean and flat: top-level \"- \" bullets for main points, and 2-space indented \"  - \" sub-bullets only for tight supporting details (never 3 levels deep).
-- Next steps are ONLY open commitments or agreed follow-ups still not done when the call ends, formatted as checkboxes:
+- High recall for real substance: capture EVERY distinct topic, side bug, second location, system/app name, exact number, fee/rate, percentage, staff count, payroll/billing cadence, date, deadline, refund detail, scheduling window, resolution, and reason (\"why\"). Always state the final outcome of any issue or setup step.
+- Skip greetings, camera/mic/Zoom/Meet/Teams audio checks, hold music, small talk, and repeated speech-recognition mishears.
+- Keep bullets clean and flat: top-level \"- \" bullets for main points, and 2-space indented \"  - \" sub-bullets for tight supporting details (never 3 levels deep).
+- Next steps are ONLY open commitments, refund checks, bug fixes, scheduling, or agreed follow-ups still not done when the call ends, formatted as checkboxes (with an optional 2-space indented sub-bullet for key details):
   - [ ] **<imperative task>** (<owner, plus timing/due date if mentioned>)
   Attribute ownership strictly: if the client/other speaker requests something and (Me) agrees, the owner is (Me)—NOT the client. Include every open commitment; never list something already finished, and never list chatter (\"wait a moment\", \"share your screen\", \"can you hear me\", \"let me check\").
 - Omit any section that has nothing concrete—never write \"None\" or \"No decisions were made\". Leave out an open question that was answered later or is already a next step.
 - Strict speaker & name accuracy: lines tagged \"(Me)\" are the user's microphone track; lines tagged \"(Other speaker)\" or \"Other speaker\" are the call-audio track (client/caller/colleague). NEVER assign the user's name to the client/other speaker, and NEVER turn slang, common nouns, or garbled ASR words (like \"a kid\") into a person's name. If the other person's real name is not confirmed in Participants, My own notes, or an unmistakable introduction, omit any person's name from the # title and refer to them by role (e.g. client/caller) only where needed.
-- Never invent anything that was not said. Speakers on calls may have diverse accents or compressed VoIP audio: silently ignore clipped gibberish and resolve phonetic mishearings using the Participants header, My own notes, calendar title, and surrounding context. Never keep a garbled word with a guess in parentheses.
+- Phonetic & bilingual speech-recognition repair: never invent anything that was not said—BUT on accented, compressed VoIP, or mixed-language calls, silently reconstruct clearly intended business/medical/tech terms (e.g. \"EMRM\"→\"EMR\", \"botaks\"→\"Botox\", \"scalpache\"→\"Sculptra\", \"SQL\"/\"SQR\" in a payment context→\"Square\", \"Do data\"→\"due date\") from surrounding context and silently ignore clipped 1–2 word noise fragments. Never keep a garbled phonetic word in the notes or add a guess in parentheses.
 - Preserve spoken languages: each bullet stays in the language it was spoken. Never translate one spoken language into another. English written phonetically in another script (یس، فرسی) is English—write it in English letters.
 - Section headings stay exactly as given, in the language they are given in, even when the bullets under them are in another language.
 
@@ -664,7 +666,7 @@ impl Llm {
             "--port", &port.to_string(),
             "--host", "127.0.0.1",
             "-ngl", layers,
-            "-c", "16384",
+            "-c", "24576",
             "-np", "1",
             "-fa", "on",
             "-ctk", "q8_0",
@@ -1073,7 +1075,7 @@ impl Llm {
         let mine = my_notes.trim();
         let system = Self::single_system(t, language, user, vocab, !mine.is_empty(), minutes);
         let capped: String = mine.chars().take(4_000).collect();
-        let out = self.chat_with(&system, &notes_body(&capped, transcript), 2400, Duration::from_secs(600))?;
+        let out = self.chat_with(&system, &notes_body(&capped, transcript), 3600, Duration::from_secs(600))?;
         match templates::shape(t) {
             Shape::Sections(t) => Ok(templates::keep_my_lines(templates::assemble(t, &out, &[]), mine)),
             _ => {
@@ -1087,7 +1089,7 @@ impl Llm {
     /// Never depends on the template, so a template chosen later only redoes the merge.
     pub fn meeting_part(&mut self, transcript: &str, language: Option<&str>, user: &str, vocab: &[String]) -> Result<String> {
         let system = Self::part_system(language, user, vocab);
-        let out = self.chat_with(&system, transcript, 1400, Duration::from_secs(600))?;
+        let out = self.chat_with(&system, transcript, 2000, Duration::from_secs(600))?;
         Ok(clean_notes_markdown(&out))
     }
 
@@ -1140,7 +1142,7 @@ impl Llm {
         // The notepad also counts against the context: keep a very long one to its start.
         let capped: String = mine.chars().take(4_000).collect();
         let body = notes_body(&capped, &joined);
-        let mut notes = clean_notes_markdown(&self.chat_with(&system, &body, 2400, Duration::from_secs(600))?);
+        let mut notes = clean_notes_markdown(&self.chat_with(&system, &body, 3600, Duration::from_secs(600))?);
         // Safety net: if parts recorded Decisions or Next steps and the merge dropped the whole
         // section, append the collected items so commitments are never silently lost.
         for (heading, aliases) in [("Decisions", &["decisions"][..]), ("Next steps", &["next steps", "action items"][..])] {
@@ -1173,7 +1175,7 @@ impl Llm {
             Self::meeting_extra_t(language, user, vocab, !mine.is_empty())
         );
         let capped: String = mine.chars().take(4_000).collect();
-        let out = self.chat_with(&system, &notes_body(&capped, &join_parts(&topics)), 2200, Duration::from_secs(600))?;
+        let out = self.chat_with(&system, &notes_body(&capped, &join_parts(&topics)), 3200, Duration::from_secs(600))?;
         Ok(templates::keep_my_lines(templates::assemble(t, &out, parts), mine))
     }
 }
@@ -1254,9 +1256,9 @@ fn merge_sections(t: &Template) -> String {
     lines.join("\n")
 }
 
-/// Most part-note text sent in one merge request (characters). Leaves room in the 16k-token context
-/// for the rules, notepad, and the 2,400-token answer, also for Persian (denser tokens per char).
-const MERGE_BUDGET: usize = 11_000;
+/// Most part-note text sent in one merge request (characters). Leaves ample room in the 24k-token
+/// context for the rules, notepad, and the 3,600-token answer, also for Persian/Greek/CJK.
+const MERGE_BUDGET: usize = 22_000;
 
 /// Structured notes: what the user typed is the skeleton and stays in their words. The window
 /// shows the user's lines in ink and the AI's additions in gray by matching them, so they must

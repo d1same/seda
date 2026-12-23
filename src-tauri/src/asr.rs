@@ -352,8 +352,8 @@ impl Asr {
         let no_speech = min_no_speech.unwrap_or(1.0);
         let conf = if n == 0 { 0.0 } else { sum / n as f32 };
         let text = parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = collapse_repeats(&text);
-        if is_hallucination(&text, conf, no_speech) || is_prompt_echo(&text, &prompt, conf, no_speech) {
+        let text = clean_transcript_text(&collapse_repeats(&text));
+        if text.is_empty() || is_hallucination(&text, conf, no_speech) || is_prompt_echo(&text, &prompt, conf, no_speech) {
             return Ok(Decoded { text: String::new(), conf: 0.0, no_speech: 1.0 });
         }
         Ok(Decoded { text, conf, no_speech })
@@ -370,6 +370,45 @@ pub(crate) fn audio_ctx_for(secs: f32, auto_lang: bool) -> Option<i32> {
     }
     let min_ctx = if auto_lang { 448 } else { 256 };
     Some(((secs * 50.0) as i32 + 200).clamp(min_ctx, 1500))
+}
+
+/// Strip Whisper ellipsis artifacts (`...`, `..`, `…`) and drop punctuation-only segments so a
+/// single `...` never pollutes the transcript or conditions Whisper into ellipsis-spam loops.
+pub(crate) fn clean_transcript_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut dots = 0usize;
+    for ch in text.chars() {
+        if ch == '…' {
+            if dots > 0 {
+                dots = 0;
+            }
+            out.push(' ');
+            continue;
+        }
+        if ch == '.' {
+            dots += 1;
+            continue;
+        }
+        if dots == 1 {
+            out.push('.');
+        } else if dots >= 2 {
+            out.push(' ');
+        }
+        dots = 0;
+        out.push(ch);
+    }
+    if dots == 1 {
+        out.push('.');
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_start_matches(|c: char| matches!(c, '.' | ',' | '،' | ';' | ':' | '-' | '–' | '—') || c.is_whitespace())
+        .trim();
+    if trimmed.chars().any(char::is_alphanumeric) {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Build a bounded `initial_prompt` combining personal vocabulary/attendee names with a short tail
@@ -393,7 +432,7 @@ pub(crate) fn build_initial_prompt(language: &str, vocab: &[String], context_hin
         vocab_part.push_str(t);
     }
 
-    let hint_clean: String = context_hint.replace('\0', "").split_whitespace().collect::<Vec<_>>().join(" ");
+    let hint_clean = clean_transcript_text(&context_hint.replace('\0', ""));
     let hint_tail = if hint_clean.chars().count() > 160 {
         // Keep complete words at the tail of the recent context.
         let skipped: String = hint_clean.chars().skip(hint_clean.chars().count() - 160).collect();
@@ -818,5 +857,15 @@ mod tests {
         assert_eq!(audio_ctx_for(2.0, false), Some(300));
         assert_eq!(audio_ctx_for(8.0, true), Some(600));
         assert_eq!(audio_ctx_for(26.0, true), None);
+    }
+
+    #[test]
+    fn ellipsis_contamination_and_punctuation_only_segments_are_stripped() {
+        assert_eq!(clean_transcript_text("... ..."), "");
+        assert_eq!(clean_transcript_text("… . ..."), "");
+        assert_eq!(clean_transcript_text("... و برای سانی میدیکا ... ..."), "و برای سانی میدیکا");
+        assert_eq!(clean_transcript_text("... Square charges $2.65 + $0.15."), "Square charges $2.65 + $0.15.");
+        let p = build_initial_prompt("fa", &["Moe".into()], "... ... سلام ... فردا ...");
+        assert!(!p.contains("..."), "ellipsis must never enter initial_prompt: {p}");
     }
 }

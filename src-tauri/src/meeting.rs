@@ -57,15 +57,15 @@ pub struct Resume {
     pub until: f32,
 }
 
-/// Notes for long meetings are written in ~10-minute stretches while the meeting is still going,
-/// so when it ends only the last stretch and a final merge are left.
-pub const WINDOW_SECS: f32 = 600.0;
-/// Up to this much transcript (~25–30 minutes of talk, after coalescing short pauses) notes are
-/// written holistically in a single pass inside the 16k-token context.
-const SINGLE_PASS_CHARS: usize = 22_000;
+/// Notes for marathon 60+ minute meetings are written in ~20-minute stretches while the meeting
+/// is still going, so each part keeps rich context and fewer merges are needed.
+pub const WINDOW_SECS: f32 = 1200.0;
+/// Up to this much transcript (~55–65 minutes of talk, after coalescing short pauses) notes are
+/// written holistically in a single pass inside the 24k-token context — preventing lossy merge drops.
+const SINGLE_PASS_CHARS: usize = 38_000;
 /// Non-Latin scripts (Persian, Arabic, CJK, Cyrillic, Devanagari, Hebrew, etc.) use ~1.5-2x more
-/// model tokens per character, so less text fits safely in one pass.
-const SINGLE_PASS_CHARS_DENSE: usize = 14_000;
+/// model tokens per character, so ~45–55 minutes fits cleanly in one holistic pass inside 24k context.
+const SINGLE_PASS_CHARS_DENSE: usize = 26_000;
 /// How often a running meeting is saved to the database.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(15);
 
@@ -540,12 +540,13 @@ impl Meeting {
                     if s.who == "You" && is_echo(&s, &all) {
                         continue;
                     }
-                    // Only high-confidence, coherent multi-word sentences enter Whisper's rolling
-                    // context hint so a single garbled VoIP word never cascades into later turns.
-                    if conf >= 0.72 && s.text.split_whitespace().count() >= 4 {
-                        clean_hints.push(s.text.clone());
-                        if clean_hints.len() > 3 {
-                            clean_hints.drain(..clean_hints.len() - 3);
+                    // Only high-confidence, coherent multi-word sentences (stripped of ellipses) enter
+                    // Whisper's rolling context hint so one garbled VoIP word never cascades.
+                    let clean_hint_text = crate::asr::clean_transcript_text(&s.text);
+                    if conf >= 0.78 && clean_hint_text.split_whitespace().count() >= 5 {
+                        clean_hints.push(clean_hint_text);
+                        if clean_hints.len() > 2 {
+                            clean_hints.drain(..clean_hints.len() - 2);
                         }
                     }
                     let event = {
@@ -596,20 +597,36 @@ impl Meeting {
                     }
                     _ => new,
                 };
+                // When configured to "auto", lock onto a clear dominant non-Latin call language
+                // (e.g. Persian, Greek, Chinese) once established so Whisper never drifts into
+                // English hallucination mode on faint VoIP audio (English code-switching still
+                // works automatically via `prefer_english_fa` / `prefer_english_other`).
+                let active_lang = if language == "auto" {
+                    let all = segs.lock();
+                    detect_meeting_language_lock(&all).unwrap_or("auto")
+                } else {
+                    language.as_str()
+                };
                 // "Them" first, so the echo check can see what they said.
                 let hint = recent_context_hint(&appt_for_lines.lock().subject, &clean_hints);
                 for (t, f) in them.iter_mut().zip(fresh) {
                     t.take(f);
-                    let segs = t.transcribe(&core, &language, &vocab, &hint, false);
+                    let segs = t.transcribe(&core, active_lang, &vocab, &hint, false);
                     add(segs, &mut clean_hints, &core);
                 }
                 mic.take(new);
                 let hint_mic = recent_context_hint(&appt_for_lines.lock().subject, &clean_hints);
-                let segs = mic.transcribe(&core, &language, &vocab, &hint_mic, false);
+                let segs = mic.transcribe(&core, active_lang, &vocab, &hint_mic, false);
                 add(segs, &mut clean_hints, &core);
             }
             // The last words: stop ALL recorders FIRST (mic + every speaker) so the mic-in-use
             // indicator turns off immediately and speaker/mic AEC tails remain aligned, then transcribe.
+            let final_lang = if language == "auto" {
+                let all = segs.lock();
+                detect_meeting_language_lock(&all).unwrap_or("auto")
+            } else {
+                language.as_str()
+            };
             let final_hint = recent_context_hint(&appt_for_lines.lock().subject, &clean_hints);
             let mut speaker_tails: Vec<Vec<f32>> = Vec::with_capacity(them.len());
             for t in them.iter_mut() {
@@ -622,7 +639,7 @@ impl Meeting {
             let mic_rest = mic.rec.take().map(|r| r.stop()).and_then(Result::ok).unwrap_or_default();
             for (mut t, rest) in them.into_iter().zip(speaker_tails.iter()) {
                 t.take(rest.clone());
-                let segs = t.transcribe(&core, &language, &vocab, &final_hint, true);
+                let segs = t.transcribe(&core, final_lang, &vocab, &final_hint, true);
                 add(segs, &mut clean_hints, &core);
                 t.finish();
             }
@@ -635,7 +652,7 @@ impl Meeting {
                 None => mic_rest,
             };
             mic.take(rest);
-            let segs = mic.transcribe(&core, &language, &vocab, &final_hint, true);
+            let segs = mic.transcribe(&core, final_lang, &vocab, &final_hint, true);
             add(segs, &mut clean_hints, &core);
             mic.finish();
         });
@@ -701,12 +718,12 @@ impl Meeting {
                     }
                     // Earlier session (if resumed) + what's been said now: stretches not covered yet get notes.
                     let all: Vec<Segment> = prev.iter().cloned().chain(segs.lock().iter().cloned()).collect();
-                    // Don't waste GPU time on Part 1 during a short 11-18 min call that will fit in
+                    // Don't waste GPU time on Part 1 during a call under ~45 min that will fit in
                     // single-pass holistic notes at Stop; wait until we're near the single-pass budget.
-                    if from == 0.0 && elapsed < 18.0 * 60.0 {
+                    if from == 0.0 && elapsed < 45.0 * 60.0 {
                         let total_chars: usize = all.iter().map(|s| s.text.chars().count() + 16).sum();
                         let budget = if is_dense_script_segs(&all) { SINGLE_PASS_CHARS_DENSE } else { SINGLE_PASS_CHARS };
-                        if total_chars < budget * 7 / 10 {
+                        if total_chars < budget * 8 / 10 {
                             continue;
                         }
                     }
@@ -1148,26 +1165,26 @@ pub fn with_participants(transcript: &str, subject: &str, roster: &ParticipantRo
 }
 
 /// Coalesced transcript with explicit role-locked speaker tags (`Moe (Me):` / `Nikos (Other speaker):`
-/// / `Other speaker:`) so the LLM never misattributes client issues or actions to the user.
+/// / `Other speaker:`) and ellipsis/noise scrubbing so even older transcripts rewrite cleanly.
 pub fn transcript_for_llm_named(segs: &[Segment], roster: &ParticipantRoster) -> String {
     let mut turns: Vec<(String, f32, f32, String)> = Vec::new();
     for s in segs {
-        let text = s.text.trim();
+        let text = crate::asr::clean_transcript_text(&s.text);
         if text.is_empty() {
             continue;
         }
         let label = if s.who == "You" { roster.me_tag() } else { roster.remote_tag(&s.who) };
         let end = s.end.max(s.start);
         let merge = turns.last().is_some_and(|(who, _, prev_end, body)| {
-            who == &label && (s.start - *prev_end) <= 5.0 && body.chars().count() + text.chars().count() + 1 <= 400
+            who == &label && (s.start - *prev_end) <= 6.0 && body.chars().count() + text.chars().count() + 1 <= 500
         });
         if merge {
             let last = turns.last_mut().unwrap();
             last.2 = last.2.max(end);
             last.3.push(' ');
-            last.3.push_str(text);
+            last.3.push_str(&text);
         } else {
-            turns.push((label, s.start, end, text.to_string()));
+            turns.push((label, s.start, end, text));
         }
     }
     turns
@@ -1398,6 +1415,37 @@ fn is_dense_script_segs(segs: &[Segment]) -> bool {
         }
     }
     total > 0 && dense * 4 >= total
+}
+
+/// Detect a clear dominant non-Latin call language over the recent segments so `language = "auto"`
+/// locks onto Persian/Greek/Chinese/Arabic/etc. instead of randomly drifting into English
+/// hallucination mode on faint VoIP audio (English code-switching still works automatically).
+fn detect_meeting_language_lock(segs: &[Segment]) -> Option<&'static str> {
+    if segs.len() < 4 {
+        return None;
+    }
+    let window_start = segs.len().saturating_sub(14);
+    let recent = &segs[window_start..];
+    let dense_letters: usize = recent
+        .iter()
+        .flat_map(|s| s.text.chars())
+        .filter(|&c| is_dense_script_char(c))
+        .count();
+    if dense_letters < 100 {
+        return None;
+    }
+    match main_language(recent)? {
+        "Persian" => Some("fa"),
+        "Greek" => Some("el"),
+        "Chinese" => Some("zh"),
+        "Arabic" => Some("ar"),
+        "Japanese" => Some("ja"),
+        "Korean" => Some("ko"),
+        "Russian" => Some("ru"),
+        "Hindi" => Some("hi"),
+        "Hebrew" => Some("he"),
+        _ => None,
+    }
 }
 
 /// Detect the dominant non-Latin language of a transcript accurately (distinguishing Persian from
@@ -1871,5 +1919,21 @@ mod tests {
         let header = with_participants(&formatted, "", &roster);
         assert!(header.contains("NEVER assign this name to the client or other speaker"));
         assert!(header.contains("real name NOT confirmed"));
+    }
+
+    #[test]
+    fn meeting_language_lock_and_ellipsis_scrub_work_on_bilingual_calls() {
+        let segs = vec![
+            Segment { who: "You".into(), start: 1.0, end: 3.0, text: "... ...".into() },
+            Segment { who: "You".into(), start: 4.0, end: 8.0, text: "... سلام، امروز درباره‌ی سیستم انونتوری و پیمنت Square صحبت می‌کنیم ...".into() },
+            Segment { who: "Them".into(), start: 9.0, end: 13.0, text: "... برای بوتاکس هر سه تا چهار ماه ریمایندر بذاریم و اسکالپچر سالانه ...".into() },
+            Segment { who: "You".into(), start: 14.0, end: 18.0, text: "بله، با اکانت Office 365 لاگین می‌کنن که اگه کسی رفت دسترسیش بسته بشه.".into() },
+            Segment { who: "Them".into(), start: 19.0, end: 23.0, text: "خیلی خوبه، فردا فایل اکسل رو از آفیس می‌فرستم و بادی کانتورینگ هم اضافه می‌کنیم.".into() },
+        ];
+        assert_eq!(detect_meeting_language_lock(&segs), Some("fa"));
+        let roster = analyze_participants(&segs, "Moe", &[]);
+        let formatted = transcript_for_llm_named(&segs, &roster);
+        assert!(!formatted.contains("..."), "ellipses must be scrubbed before LLM: {formatted}");
+        assert_eq!(formatted.lines().count(), 4, "punctuation-only segment must be dropped: {formatted}");
     }
 }
